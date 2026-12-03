@@ -1,0 +1,11 @@
+id: B6.4
+baf: B6
+level: own
+messages:
+- Реализуй merge_ranges(ranges) в normalize.py по spec.md. Используй только стандартную библиотеку
+  Python.
+answer_file: normalize.py
+timeout_s: 180
+fixture_files:
+- spec.md
+check: Скрытые тесты на пересечение, смежность, вложенность и пустой вход.

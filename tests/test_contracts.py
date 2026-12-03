@@ -1,27 +1,15 @@
 """Контракты отвергают опасные входы и ложные успешные итоги."""
 
+import json
 from copy import deepcopy
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from contracts import ContractError, fingerprint, schema, validate
+from contracts import ContractError, schema, validate
 from contracts.validation import MESSAGE_KINDS
 from services.llm_proxy.profiles import load_profiles
-
-
-@pytest.fixture
-def launch() -> dict:
-    return {
-        "version": "v0",
-        "run_id": "run-1",
-        "task_id": "B1.1",
-        "provider_profile": "mock",
-        "prompt": "Прочитайте порт.",
-        "files": [{"path": "config/app.yaml", "content": "port: 8080\n"}],
-        "timeout_s": 180,
-    }
 
 
 @pytest.fixture
@@ -66,85 +54,19 @@ def test_all_schemas_are_valid_and_self_contained() -> None:
         Draft202012Validator.check_schema(schema(kind))
 
 
-def test_valid_launch_and_fingerprint_canonicalization(launch: dict) -> None:
-    validate("launch", launch)
-    original = deepcopy(launch)
-    reordered = dict(reversed(list(launch.items())))
-    reordered["read_only_paths"] = []
-    assert fingerprint(launch) == fingerprint(reordered)
-    assert launch == original
-    reordered["prompt"] += " Ещё раз."
-    assert fingerprint(launch) != fingerprint(reordered)
+@pytest.mark.parametrize("task_id", ["B1.1", "C1", "own_search.v2-ru", "A" * 64])
+def test_task_id_is_preserved_in_history(result: dict, task_id: str) -> None:
+    validate("task_id", task_id)
+    result["task_id"] = task_id
+    validate("result", result)
 
 
 @pytest.mark.parametrize(
-    "path",
-    [
-        "../secret",
-        "/etc/passwd",
-        "a/../b",
-        "a/./b",
-        "a//b",
-        "a/",
-        r"a\b",
-        "C:/windows",
-        "a\x00b",
-        "a\nb",
-        "%2e%2e/secret",
-        ".",
-        "..",
-    ],
+    "task_id", ["", "../C1", "B2/1", "C1\n", "C1\t", "Б1", "A" * 65, 123]
 )
-def test_reject_unsafe_paths(launch: dict, path: str) -> None:
-    launch["files"][0]["path"] = path
+def test_task_id_rejects_unsafe_or_malformed_values(task_id: object) -> None:
     with pytest.raises(ContractError):
-        validate("launch", launch)
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("version", "v1"),
-        ("provider_profile", "bad/profile"),
-        ("run_id", "../run"),
-        ("timeout_s", 0),
-        ("timeout_s", True),
-        ("endpoint", "https://example.test"),
-        ("api_key", "secret-canary"),
-    ],
-)
-def test_reject_invalid_launch_without_echoing_secret(
-    launch: dict,
-    field: str,
-    value: object,
-) -> None:
-    launch[field] = value
-    with pytest.raises(ContractError) as error:
-        validate("launch", launch)
-    assert "secret-canary" not in str(error.value)
-
-
-def test_duplicate_and_parent_file_conflicts(launch: dict) -> None:
-    launch["files"].append(dict(launch["files"][0]))
-    with pytest.raises(ContractError, match="Повторяющиеся"):
-        validate("launch", launch)
-    launch["files"][1]["path"] = "config"
-    with pytest.raises(ContractError, match="каталогом"):
-        validate("launch", launch)
-
-
-def test_byte_budget_not_character_budget(launch: dict) -> None:
-    launch["files"][0]["content"] = "я" * 600_000
-    with pytest.raises(ContractError, match="объём"):
-        validate("launch", launch)
-
-
-def test_read_only_paths_must_exist(launch: dict) -> None:
-    launch["read_only_paths"] = ["input"]
-    with pytest.raises(ContractError, match="отсутствует"):
-        validate("launch", launch)
-    launch["read_only_paths"] = ["config"]
-    validate("launch", launch)
+        validate("task_id", task_id)
 
 
 def test_timeout_collection_failure_keep_independent_outcomes(result: dict) -> None:
@@ -188,31 +110,15 @@ def test_failed_cleanup_requires_error_but_does_not_erase_answer(result: dict) -
     validate("result", result)
 
 
-def test_status_cannot_publish_result_early(result: dict, launch: dict) -> None:
-    status = {
-        "version": "v0",
-        "run_id": "run-1",
-        "task_id": "B1.1",
-        "fingerprint": fingerprint(launch),
-        "state": "running",
-        "updated_at": result["finished_at"],
-        "result": result,
-    }
-    with pytest.raises(ContractError, match="терминальное"):
-        validate("status", status)
-    status["state"] = "terminal"
-    validate("status", status)
-    status["result"]["run_id"] = "other"
-    with pytest.raises(ContractError, match="другой"):
-        validate("status", status)
-
-
-def make_report(result: dict) -> dict:
+def make_report(
+    result: dict,
+    task_ids: tuple[str, ...] = ("B1.1", "B2.1", "B3.1", "B4.1", "B5.1"),
+) -> dict:
     rows = []
-    for index in range(1, 6):
+    for index, task_id in enumerate(task_ids, 1):
         item = deepcopy(result)
-        item.update(task_id=f"B{index}.1", run_id=f"run-{index}")
-        if index == 5:
+        item.update(task_id=task_id, run_id=f"run-{index}")
+        if task_id == "B5.1":
             item["evidence_status"] = "complete"
         rows.append(
             {
@@ -233,7 +139,7 @@ def make_report(result: dict) -> dict:
         "started_at": result["started_at"],
         "finished_at": result["finished_at"],
         "tasks": rows,
-        "evaluated": 5,
+        "evaluated": len(rows),
         "wrong_answers": 0,
         "technical_skips": 0,
         "success": True,
@@ -260,13 +166,63 @@ def test_full_report_success_is_derived_from_every_outcome(result: dict) -> None
 
 def test_report_rejects_duplicate_tasks_and_false_model_admission(result: dict) -> None:
     report = make_report(result)
-    report["tasks"][1] = deepcopy(report["tasks"][0])
-    with pytest.raises(ContractError, match="ровно"):
+    report["tasks"][1]["task_id"] = report["tasks"][0]["task_id"]
+    report["tasks"][1]["result"]["task_id"] = report["tasks"][0]["task_id"]
+    with pytest.raises(ContractError, match="Повторяющиеся идентификаторы задач"):
         validate("report", report)
     report = make_report(result)
     report["course_model_status"]["status"] = "confirmed"
     with pytest.raises(ContractError, match="Допуск"):
         validate("report", report)
+
+
+def test_report_rejects_empty_dataset_even_with_zero_counters(result: dict) -> None:
+    with pytest.raises(ContractError, match="minItems"):
+        validate("report", make_report(result, ()))
+
+
+@pytest.mark.parametrize(
+    "task_ids",
+    [
+        ("C1",),
+        ("B6.1", "C1", "own_search.v2-ru", "B5.1", "B1.1", "B2.1"),
+    ],
+)
+def test_report_accepts_dataset_order_and_checks_actual_counts(
+    result: dict, task_ids: tuple[str, ...]
+) -> None:
+    report = make_report(result, task_ids)
+    validate("report", report)
+    report["tasks"][-1].update(
+        run_id=None,
+        result=None,
+        checker_status="not_run",
+        skip_reason="Прогон остановлен после сбоя",
+        trace_path=None,
+        artifact_path=None,
+    )
+    report.update(evaluated=len(task_ids) - 1, technical_skips=1, success=False)
+    validate("report", report)
+    report["technical_skips"] = 0
+    with pytest.raises(ContractError, match="число пропусков"):
+        validate("report", report)
+
+
+def test_aggregate_report_accepts_multiple_results_above_wire_message_limit(
+    result: dict,
+) -> None:
+    result["artifacts"] = [
+        {
+            "path": f"output/{index:03d}/" + "x" * 500,
+            "size_bytes": 1,
+            "sha256": "a" * 64,
+        }
+        for index in range(256)
+    ]
+    validate("result", result)
+    report = make_report(result, tuple(f"own-{index}" for index in range(18)))
+    assert len(json.dumps(report, ensure_ascii=False)) > 2_500_000
+    validate("report", report)
 
 
 def test_no_checker_on_incomplete_evidence_or_collection(result: dict) -> None:
@@ -280,19 +236,6 @@ def test_no_checker_on_incomplete_evidence_or_collection(result: dict) -> None:
     report["tasks"][0]["result"].update(collection_status="not_started")
     with pytest.raises(ContractError, match="неполной"):
         validate("report", report)
-
-
-@pytest.mark.parametrize(
-    "kind", ["lookup", "collect", "release", "manager_cancel", "connect"]
-)
-def test_manager_control_cannot_choose_container_or_command(kind: str) -> None:
-    message = {"version": "v0", "run_id": "run-1", "project_id": "project-1"}
-    if kind != "lookup":
-        message["handle"] = "opaque-handle"
-    validate(kind, message)
-    message["command"] = "docker rm unrelated"
-    with pytest.raises(ContractError):
-        validate(kind, message)
 
 
 def test_evidence_binds_native_events_and_keeps_stdout_independent() -> None:

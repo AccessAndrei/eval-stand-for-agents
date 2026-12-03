@@ -1,0 +1,6 @@
+failed.txt:
+  format: unordered_lines
+  value:
+  - test_item_03
+  - test_item_11
+  - test_item_17

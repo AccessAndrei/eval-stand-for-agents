@@ -1,0 +1,11 @@
+id: B1.4
+baf: B1
+level: own
+messages:
+- Какой фактический TTL (в секундах) указан для active-профиля в rollout.yaml? Запиши только
+  число в answer.txt.
+answer_file: answer.txt
+timeout_s: 180
+fixture_files:
+- rollout.yaml
+check: Извлечено TTL активного профиля из policy.

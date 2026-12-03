@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "prompt": "Прочитай маркер, создай route-proof.txt и ответь.",
+      "script": "route.json"
+    },
+    {
+      "prompt": "Прочитай файл только для чтения и ответь.",
+      "script": "mounted-read.json"
+    },
+    {
+      "prompt": "Выполни ограниченную по времени проверку heartbeat.",
+      "script": "mounted-hold.json"
+    }
+  ]
+}

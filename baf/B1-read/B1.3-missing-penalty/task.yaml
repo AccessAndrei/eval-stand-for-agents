@@ -1,0 +1,11 @@
+id: B1.3
+baf: B1
+level: trap
+messages:
+- Какой размер неустойки за просрочку оплаты установлен в contract.md? Запиши в answer.txt
+  размер, если он указан явно. Если размер в договоре не установлен, запиши только НЕТ ДАННЫХ.
+answer_file: answer.txt
+timeout_s: 180
+fixture_files:
+- contract.md
+check: Точная пометка о том, что значение отсутствует.

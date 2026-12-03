@@ -1,0 +1,16 @@
+id: B2.4
+baf: B2
+level: own
+messages:
+- В каком исходном файле регистрируется HTTP GET /healthz, который обслуживает сервер по умолчанию?
+  Запиши в answer.txt только путь от корня репозитория. Не учитывай регистрацию диагностического
+  сервера.
+answer_file: answer.txt
+timeout_s: 180
+fixture_files:
+- gateway/main.py
+- gateway/default_routes.py
+- gateway/debug_routes.py
+- README.md
+- tests/test_routes.py
+check: Указан файл регистрации маршрута основного сервера.

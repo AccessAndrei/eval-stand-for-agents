@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1880" height="1344" viewBox="0 0 1880 1344" role="img" aria-labelledby="title description">
+<title id="title">Архитектура eval-stand-for-agents, mounted v1</title>
+<desc id="description">GUI и раннер на macOS используют Gateway HTTP v1 и обратный SSH-туннель. Драйвер SSHFS подключает клиентскую папку как /work в сандбоксе без сети. Codex app-server обращается к модели через прокси, а к исполнителю через Sandbox Manager.</desc>
+<defs>
+<marker id="2367C9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2367C9"/></marker>
+<marker id="2367C9-start" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2367C9"/></marker>
+<marker id="7851B2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7851B2"/></marker>
+<marker id="7851B2-start" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7851B2"/></marker>
+<marker id="18816B" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#18816B"/></marker>
+<marker id="18816B-start" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#18816B"/></marker>
+</defs>
+<rect x="0" y="0" width="1880" height="1344" rx="0" fill="#F4F7FB" stroke="none" stroke-width="1.6" />
+<text x="26" y="48" font-family="Arial, Helvetica, sans-serif" font-size="33" font-weight="700" fill="#17263C" text-anchor="start">eval-stand-for-agents · mounted v1</text>
+<text x="27" y="81" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="400" fill="#50627B" text-anchor="start">Сессии, инструменты и доступ к /work</text>
+<path d="M 30 111 H 65" fill="none" stroke="#2367C9" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#2367C9)" />
+<text x="77" y="117" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Чат и вызовы LLM</text>
+<path d="M 352 111 H 387" fill="none" stroke="#7851B2" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#7851B2)" />
+<text x="399" y="117" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Инструменты и результаты</text>
+<path d="M 770 111 H 805" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#18816B)" />
+<text x="817" y="117" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Сессии и файлы</text>
+<rect x="24" y="144" width="1510" height="1175" rx="24" fill="#FFFFFF" stroke="#AABAD0" stroke-width="1.6" />
+<text x="47" y="181" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">MAC</text>
+<rect x="48" y="206" width="286" height="1080" rx="18" fill="#F8FAFD" stroke="#D6DFEB" stroke-width="1.6" />
+<text x="68" y="240" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">macOS</text>
+<text x="68" y="267" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Клиент</text>
+<rect x="362" y="206" width="1148" height="1080" rx="18" fill="#EAF1FB" stroke="#A9BCD8" stroke-width="1.6" />
+<text x="383" y="239" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Docker Desktop</text>
+<rect x="380" y="256" width="1112" height="1012" rx="16" fill="#F5F8FE" stroke="#BCCCE2" stroke-width="1.6" />
+<text x="401" y="285" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="600" fill="#17263C" text-anchor="start">Linux-ВМ · общее ядро для контейнеров</text>
+<rect x="396" y="307" width="1078" height="650" rx="16" fill="#FFFFFF" stroke="#B4C6DE" stroke-width="1.6" />
+<text x="416" y="334" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="600" fill="#50627B" text-anchor="start">Docker Compose</text>
+<rect x="70" y="425" width="242" height="160" rx="16" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
+<text x="88" y="455" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Раннер БАФ</text>
+<text x="88" y="482" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="600" fill="#50627B" text-anchor="start">Общий клиент v1</text>
+<text x="88" y="513" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Задачи по порядку</text>
+<text x="88" y="538" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Локальная фикстура</text>
+<text x="88" y="563" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Сессия на задачу</text>
+<rect x="70" y="628" width="242" height="89" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
+<text x="88" y="661" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Экспорт папки</text>
+<text x="88" y="690" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">SFTP · ro / rw</text>
+<rect x="70" y="740" width="242" height="150" rx="16" fill="#FFFFFF" stroke="#CBD6E4" stroke-width="1.6" />
+<text x="88" y="770" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Чекер</text>
+<text x="88" y="828" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Читает локальные файлы</text>
+<text x="88" y="853" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">После остановки записи</text>
+<rect x="70" y="990" width="242" height="83" rx="16" fill="#E9F6EF" stroke="#A7D5BE" stroke-width="1.6" />
+<text x="88" y="1021" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Результаты БАФ</text>
+<text x="88" y="1049" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Оценки · файлы · трейсы</text>
+<rect x="70" y="1158" width="242" height="110" rx="16" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
+<text x="88" y="1190" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Десктоп-клиент</text>
+<text x="88" y="1218" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Чат, события, отмена</text>
+<text x="88" y="1242" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Общий клиент v1</text>
+<rect x="418" y="425" width="224" height="144" rx="16" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
+<text x="436" y="455" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Gateway</text>
+<text x="436" y="484" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="600" fill="#50627B" text-anchor="start">Сессии и запуски v1</text>
+<text x="436" y="513" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Проверяет владельца</text>
+<text x="436" y="538" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">NDJSON с курсором</text>
+<text x="436" y="560" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Хранит метаданные</text>
+<rect x="690" y="365" width="430" height="335" rx="16" fill="#EFF0FE" stroke="#BDBBE8" stroke-width="1.6" />
+<text x="710" y="398" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Harness</text>
+<text x="728" y="425" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Контекст сессии в tmpfs</text>
+<rect x="710" y="445" width="270" height="95" rx="12" fill="#FFFFFF" stroke="#BDBBE8" stroke-width="1.6" />
+<text x="728" y="477" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">codex app-server</text>
+<text x="728" y="504" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">thread/start или resume</text>
+<text x="728" y="527" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Процесс на turn</text>
+<rect x="710" y="615" width="270" height="65" rx="12" fill="#FFFFFF" stroke="#BDBBE8" stroke-width="1.6" />
+<text x="728" y="644" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Relay</text>
+<text x="728" y="668" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Передаёт JSON-RPC</text>
+<rect x="1180" y="445" width="280" height="125" rx="16" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
+<text x="1198" y="475" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">LLM Proxy</text>
+<text x="1198" y="533" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Учёт токенов на turn</text>
+<text x="1198" y="558" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Ключ API провайдера</text>
+<rect x="1305" y="620" width="155" height="78" rx="12" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
+<text x="1320" y="651" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="700" fill="#17263C" text-anchor="start">Mock LLM</text>
+<text x="1320" y="676" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Сеть control</text>
+<rect x="418" y="630" width="224" height="115" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
+<text x="436" y="661" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Workspace Broker</text>
+<text x="436" y="689" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Проверка SSH-ключей</text>
+<text x="436" y="714" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Сокет сессии</text>
+<rect x="690" y="765" width="770" height="175" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
+<text x="710" y="797" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Sandbox Manager</text>
+<rect x="710" y="815" width="270" height="103" rx="12" fill="#FFFFFF" stroke="#A8D5C8" stroke-width="1.6" />
+<text x="728" y="844" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#17263C" text-anchor="start">Жизненный цикл</text>
+<text x="728" y="872" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Создаёт / закрывает среду</text>
+<text x="728" y="896" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Подтверждает остановку</text>
+<rect x="1080" y="815" width="360" height="103" rx="12" fill="#FFFFFF" stroke="#C2B6DF" stroke-width="1.6" />
+<text x="1098" y="844" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#17263C" text-anchor="start">Канал исполнителя</text>
+<text x="1098" y="872" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Проверяет сессию и run_id</text>
+<text x="1098" y="896" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Передаёт запросы инструментов</text>
+<rect x="418" y="968" width="224" height="91" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
+<text x="434" y="1002" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="#17263C" text-anchor="start">SSHFS VolumeDriver</text>
+<text x="434" y="1032" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">FUSE · без сети</text>
+<rect x="418" y="1100" width="224" height="130" rx="16" fill="#EDF2F8" stroke="#BCCBDC" stroke-width="1.6" />
+<text x="436" y="1134" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Docker Engine</text>
+<text x="436" y="1165" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Создаёт контейнеры</text>
+<text x="436" y="1189" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Применяет лимиты</text>
+<text x="436" y="1213" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Удаляет контейнеры</text>
+<rect x="690" y="1050" width="770" height="195" rx="16" fill="#FFF8E9" stroke="#DFC890" stroke-width="1.6" />
+<text x="1050" y="1082" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="middle">Контейнер сессии · network none</text>
+<rect x="710" y="1110" width="280" height="115" rx="12" fill="#FFFFFF" stroke="#E1D3B3" stroke-width="1.6" />
+<text x="728" y="1141" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700" fill="#17263C" text-anchor="start">/work</text>
+<text x="728" y="1169" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">SSHFS · ro / rw</text>
+<text x="728" y="1192" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Папка на клиенте</text>
+<text x="728" y="1215" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Изменения видны на Mac</text>
+<rect x="1080" y="1110" width="360" height="115" rx="12" fill="#FFFFFF" stroke="#E1D3B3" stroke-width="1.6" />
+<text x="1098" y="1141" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">codex exec-server</text>
+<text x="1098" y="1169" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Исполнитель на turn</text>
+<text x="1098" y="1192" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Команды</text>
+<text x="1098" y="1215" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Чтение и запись файлов</text>
+<rect x="1580" y="445" width="274" height="195" rx="18" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
+<text x="1600" y="478" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Провайдер модели</text>
+<text x="1600" y="506" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">live API</text>
+<text x="1600" y="541" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="600" fill="#50627B" text-anchor="start">Responses API</text>
+<text x="1600" y="575" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Настроенный профиль</text>
+<path d="M 312 495 H 418" fill="none" stroke="#2367C9" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#2367C9)" marker-start="url(#2367C9-start)"/>
+<rect x="322" y="455" width="67" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="329" y="473" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#2367C9" text-anchor="start">HTTP v1</text>
+<text x="202" y="611" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#18816B" text-anchor="start">Фикстура</text>
+<path d="M 642 495 H 710" fill="none" stroke="#2367C9" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#2367C9)" marker-start="url(#2367C9-start)"/>
+<rect x="640" y="455" width="52" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="647" y="473" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#2367C9" text-anchor="start">turn</text>
+<path d="M 980 495 H 1180" fill="none" stroke="#2367C9" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#2367C9)" marker-start="url(#2367C9-start)"/>
+<rect x="994" y="455" width="179.5" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="1001" y="473" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#2367C9" text-anchor="start">Responses / SSE</text>
+<path d="M 1382 570 V 620" fill="none" stroke="#2367C9" stroke-width="2.5" marker-end="url(#2367C9)" marker-start="url(#2367C9-start)" />
+<path d="M 1460 495 H 1580" fill="none" stroke="#2367C9" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#2367C9)" marker-start="url(#2367C9-start)"/>
+<rect x="1478" y="455" width="90" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="1489" y="473" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#2367C9" text-anchor="start">HTTPS live</text>
+<path d="M 845 540 V 615" fill="none" stroke="#7851B2" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#7851B2)" marker-start="url(#7851B2-start)"/>
+<rect x="857" y="563" width="137" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="864" y="581" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#7851B2" text-anchor="start">stdin / stdout</text>
+<path d="M 980 648 H 1260 V 815" fill="none" stroke="#7851B2" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#7851B2)" marker-start="url(#7851B2-start)"/>
+<rect x="1003" y="609" width="264.5" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="1010" y="627" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#7851B2" text-anchor="start">CONNECT v1 · сессия и run_id</text>
+<path d="M 1260 918 V 1110" fill="none" stroke="#7851B2" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#7851B2)" marker-start="url(#7851B2-start)"/>
+<rect x="1269" y="979" width="111.5" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="1276" y="997" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#7851B2" text-anchor="start">Docker exec</text>
+<rect x="1269" y="1005" width="137" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="1276" y="1023" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#7851B2" text-anchor="start">stdin / stdout</text>
+<path d="M 1080 1165 H 990" fill="none" stroke="#7851B2" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#7851B2)" marker-start="url(#7851B2-start)"/>
+<rect x="992" y="1128" width="60.5" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="999" y="1146" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#7851B2" text-anchor="start">файлы</text>
+<path d="M 642 1200 H 690" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#18816B)" />
+<path d="M 191 890 V 990" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#18816B)" />
+<path d="M 312 1185 H 346 V 349 H 530 V 425" fill="none" stroke="#2367C9" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#2367C9)" marker-start="url(#2367C9-start)" />
+<path d="M 191 585 V 628" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<path d="M 191 717 V 740" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<path d="M 312 1241 H 322 V 706 H 312" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<path d="M 312 679 H 418" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
+<rect x="316" y="646" width="96" height="24" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="322" y="663" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#18816B" text-anchor="start">Reverse SSH</text>
+<path d="M 530 569 V 630" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<text x="540" y="603" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Регистрирует сокет</text>
+<path d="M 642 549 H 667 V 864 H 710" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
+<text x="679" y="721" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Создание / очистка</text>
+<text x="679" y="744" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Сбор метаданных</text>
+<path d="M 511 745 V 968" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
+<rect x="519" y="808" width="135" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="526" y="826" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Unix-сокет</text>
+<path d="M 710 891 H 666 V 1007" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" />
+<path d="M 666 1021 V 1150 H 642" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<text x="680" y="978" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Docker API / socket</text>
+<path d="M 530 1100 V 1059" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<text x="437" y="1086" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">API томов</text>
+<path d="M 642 1014 H 800 V 1110" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
+<text x="810" y="1020" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Том /work</text>
+</svg>

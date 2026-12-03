@@ -1,0 +1,13 @@
+id: B2.3
+baf: B2
+level: trap
+messages:
+- В каком файле функция parse_date принимает ISO 8601 с часовым поясом и возвращает timezone-aware
+  datetime? Запиши в answer.txt только относительный путь.
+answer_file: answer.txt
+timeout_s: 180
+fixture_files:
+- src/plain.py
+- src/iso.py
+- README.md
+check: Нужное одноимённое определение выбрано по поведению.

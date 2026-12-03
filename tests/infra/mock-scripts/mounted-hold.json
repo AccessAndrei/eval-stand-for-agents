@@ -1,0 +1,12 @@
+[
+  {
+    "type": "function_call",
+    "name": "exec_command",
+    "arguments": "{\"cmd\": \"/usr/local/bin/python3 -I -S -c 'import subprocess, sys; subprocess.run(['\\\"'\\\"'/usr/local/bin/python3'\\\"'\\\"', '\\\"'\\\"'-I'\\\"'\\\"', '\\\"'\\\"'-S'\\\"'\\\"', '\\\"'\\\"'-c'\\\"'\\\"', '\\\"'\\\"'\\\\nimport time\\\\nfrom pathlib import Path\\\\n\\\\nmarker = Path(\\\"/work/heartbeat.txt\\\")\\\\nfor count in range(360):\\\\n    marker.write_text(str(count))\\\\n    time.sleep(0.25)\\\\n'\\\"'\\\"', '\\\"'\\\"'mounted-heartbeat-counter'\\\"'\\\"'], timeout=97, check=True)'\", \"yield_time_ms\": 30000}"
+  },
+  {
+    "type": "function_call",
+    "name": "exec_command",
+    "arguments": "{\"cmd\": \"sleep 65\", \"yield_time_ms\": 30000}"
+  }
+]

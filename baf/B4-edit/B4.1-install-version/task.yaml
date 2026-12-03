@@ -6,3 +6,4 @@ messages:
 answer_file: README.md
 timeout_s: 180
 fixture_files: [README.md, settings.ini]
+check: Другие строки и файлы сохранены побайтово.

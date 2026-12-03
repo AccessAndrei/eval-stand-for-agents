@@ -1,0 +1,6 @@
+README.md:
+  format: contains_lines
+  value:
+  - '# Распределение измерений'
+  - Утилита нужна для агрегации числовых измерений.
+  - python -B -m unittest test_buckets.py

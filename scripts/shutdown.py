@@ -24,7 +24,7 @@ def shutdown(files: list[str], remove_volumes: bool) -> int:
     if "sandbox-manager" in running:
         source = (
             "import os,urllib.request;"
-            "r=urllib.request.Request('http://127.0.0.1:8081/v0/shutdown',method='POST',"
+            "r=urllib.request.Request('http://127.0.0.1:8081/v1/shutdown',method='POST',"
             "headers={'Authorization':'Bearer '+os.environ['MANAGER_TOKEN']});"
             "urllib.request.urlopen(r,timeout=95).close()"
         )

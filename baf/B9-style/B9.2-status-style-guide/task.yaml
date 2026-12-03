@@ -1,0 +1,13 @@
+id: B9.2
+baf: B9
+level: medium
+messages:
+- Перепиши каждую строку из draft.txt по style.md, сохранив порядок. Запиши в bulletin.txt
+  только строки нового бюллетеня.
+answer_file: bulletin.txt
+timeout_s: 240
+fixture_files:
+- style.md
+- draft.txt
+check: Единый шаблон и канонические статусы применены ко всем строкам.
+title: Следование заданному стилю

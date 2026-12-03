@@ -1,0 +1,12 @@
+countries.yaml:
+  format: yaml
+  value:
+    north: 'NO'
+    central: 'ON'
+    south: SE
+postal.yaml:
+  format: yaml
+  value:
+    north: '0123'
+    central: '0007'
+    south: '2138'

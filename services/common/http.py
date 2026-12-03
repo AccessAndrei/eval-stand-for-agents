@@ -33,8 +33,8 @@ def authenticated(token: str) -> Callable:
             raise web.HTTPUnauthorized()
         try:
             return await handler(request)
-        except ContractError as error:
-            raise web.HTTPBadRequest(text="Нарушение контракта v0") from error
+        except ContractError:
+            return web.json_response({"error": "invalid_request"}, status=400)
         except (KeyError, ValueError) as error:
             raise web.HTTPBadRequest(text="Некорректный запрос") from error
 

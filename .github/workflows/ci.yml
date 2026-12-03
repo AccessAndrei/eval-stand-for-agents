@@ -1,0 +1,43 @@
+name: Mounted CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: [self-hosted, Linux, X64, eval-stand-ci]
+    timeout-minutes: 120
+    env:
+      COMPOSE_PROJECT_NAME: eval-stand-ci
+      PROJECT_ID: eval-stand-ci
+      COMPOSE_DISABLE_ENV_FILE: "1"
+      COMPOSE_ENV_FILES: /dev/null
+      COMPOSE_PARALLEL_LIMIT: "1"
+      DOCKER_PLATFORM: linux/amd64
+      DOCKER_DEFAULT_PLATFORM: linux/amd64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare Python and images from this commit
+        run: |
+          uv sync --locked
+          .venv/bin/python -m scripts.preflight --before-build
+          build_status=0
+          docker compose -f docker-compose.yml -f docker/compose.mock.yml \
+            -f docker/compose.single-cpu.yml build --builder eval-stand-compose || build_status=$?
+          stop_status=0
+          docker buildx stop eval-stand-compose || stop_status=$?
+          if [ "$build_status" -ne 0 ]; then exit "$build_status"; fi
+          exit "$stop_status"
+      - name: Run offline suites
+        run: make test-ci
+      - name: Save reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mounted-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/offline-suite-*/
+          if-no-files-found: ignore

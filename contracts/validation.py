@@ -1,8 +1,7 @@
-"""Структурные и межполевые ограничения контрактов первого чекпоинта."""
+"""Структурные и межполевые ограничения контрактов прогонов БАФ."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from datetime import datetime
@@ -12,24 +11,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-MAX_FILES_BYTES = 1_048_576
-TASK_IDS = ("B1.1", "B2.1", "B3.1", "B4.1", "B5.1")
 MESSAGE_KINDS = frozenset(
     (
-        "launch",
-        "status",
-        "event",
+        "task_id",
         "result",
         "report",
-        "provision",
         "lookup",
-        "collect",
-        "release",
-        "cancel",
-        "manager_cancel",
-        "connect",
         "manager_status",
         "evidence",
+        "provenance",
     )
 )
 
@@ -65,17 +55,14 @@ def validate(kind: str, payload: Any) -> None:
         encoded.encode("utf-8")
     except (TypeError, ValueError, UnicodeError) as exc:
         raise ContractError("Ожидалось корректное UTF-8 JSON-сообщение") from exc
-    _require(len(encoded) <= 2_500_000, "Сообщение превышает предел размера")
+    if kind != "report":
+        _require(len(encoded) <= 2_500_000, "Сообщение превышает предел размера")
     error = next(_validator(kind).iter_errors(payload), None)
     if error is not None:
         # ValidationError.message может содержать секрет из отклонённого поля.
         raise ContractError(f"Нарушено ограничение схемы: {error.validator}")
-    if kind in {"launch", "provision"}:
-        _validate_files(payload)
-    elif kind == "result":
+    if kind == "result":
         _validate_result(payload)
-    elif kind == "status":
-        _validate_status(payload)
     elif kind == "report":
         _validate_report(payload)
     elif kind == "manager_status":
@@ -83,45 +70,6 @@ def validate(kind: str, payload: Any) -> None:
             _require(payload["cleanup_status"] == "success", "Release не подтверждён")
     elif kind == "evidence":
         _validate_evidence(payload)
-
-
-def fingerprint(launch: dict[str, Any]) -> str:
-    """Канонический fingerprint валидного запроса; порядок файлов незначим."""
-    validate("launch", launch)
-    canonical = {
-        **launch,
-        "files": sorted(launch["files"], key=lambda item: item["path"]),
-        "read_only_paths": sorted(launch.get("read_only_paths", [])),
-    }
-    encoded = json.dumps(
-        canonical,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _validate_files(payload: dict[str, Any]) -> None:
-    paths = [item["path"] for item in payload["files"]]
-    _require(len(paths) == len(set(paths)), "Повторяющиеся пути файлов")
-    _require(
-        sum(len(item["content"].encode("utf-8")) for item in payload["files"])
-        <= MAX_FILES_BYTES,
-        "Превышен суммарный объём исходных файлов",
-    )
-    _require(
-        all(not any(q.startswith(p + "/") for q in paths) for p in paths),
-        "Файл одновременно является каталогом",
-    )
-    read_only = payload.get("read_only_paths", [])
-    _require(len(read_only) == len(set(read_only)), "Повторяющаяся защищённая область")
-    for path in read_only:
-        _require(
-            any(p == path or p.startswith(path + "/") for p in paths),
-            "Защищённая область отсутствует в исходных файлах",
-        )
 
 
 def _validate_tokens(tokens: dict[str, Any]) -> None:
@@ -224,24 +172,9 @@ def _validate_result(result: dict[str, Any]) -> None:
         )
 
 
-def _validate_status(status: dict[str, Any]) -> None:
-    result = status["result"]
-    _require(
-        (status["state"] == "terminal") == (result is not None),
-        "Только терминальное состояние содержит результат",
-    )
-    if result is not None:
-        _validate_result(result)
-        _require(
-            all(status[key] == result[key] for key in ("run_id", "task_id")),
-            "Результат относится к другой попытке",
-        )
-
-
 def _validate_evidence(evidence: dict[str, Any]) -> None:
-    started: set[str] = set()
-    completed: set[str] = set()
     commands: dict[str, tuple[str, str]] = {}
+    completed: set[str] = set()
     for event in evidence["events"]:
         _require(
             all(
@@ -253,18 +186,19 @@ def _validate_evidence(evidence: dict[str, Any]) -> None:
         item_id = event["item_id"]
         command = (event["command"], event["cwd"])
         if event["phase"] == "started":
-            _require(item_id not in started, "Повторное начало вызова")
-            started.add(item_id)
+            _require(item_id not in commands, "Повторное начало вызова")
             commands[item_id] = command
         else:
             _require(item_id not in completed, "Повторное завершение вызова")
             completed.add(item_id)
             _require(
-                item_id in started and commands[item_id] == command,
+                commands.get(item_id) == command,
                 "Завершение не соответствует началу вызова",
             )
     if evidence["complete"]:
-        _require(started == completed, "В полном доказательстве потеряно завершение")
+        _require(
+            commands.keys() == completed, "В полном доказательстве потеряно завершение"
+        )
 
 
 def _validate_task_report(row: dict[str, Any]) -> None:
@@ -312,10 +246,27 @@ def _task_success(row: dict[str, Any]) -> bool:
     )
 
 
+def validate_course_model_status(model: dict[str, Any]) -> None:
+    """Подтверждённый допуск требует версии, индекса и даты проверки."""
+    if model["status"] == "confirmed":
+        _require(
+            all(
+                model[key] is not None
+                for key in ("model_version", "intelligence_index", "checked_at")
+            ),
+            "Допуск модели не подтверждён данными",
+        )
+    else:
+        _require(model["reason"] is not None, "Неподтверждённый допуск требует причины")
+
+
 def _validate_report(report: dict[str, Any]) -> None:
     _validate_times(report)
     rows = report["tasks"]
-    _require(tuple(row["task_id"] for row in rows) == TASK_IDS, "Нужны ровно B1.1–B5.1")
+    _require(
+        len({row["task_id"] for row in rows}) == len(rows),
+        "Повторяющиеся идентификаторы задач",
+    )
     for row in rows:
         _validate_task_report(row)
         if row["result"] is not None:
@@ -327,16 +278,9 @@ def _validate_report(report: dict[str, Any]) -> None:
     wrong = sum(row["checker_status"] == "failed" for row in rows)
     _require(report["evaluated"] == evaluated, "Неверное число оценённых ответов")
     _require(report["wrong_answers"] == wrong, "Неверное число неправильных ответов")
-    _require(report["technical_skips"] == 5 - evaluated, "Неверное число пропусков")
+    _require(
+        report["technical_skips"] == len(rows) - evaluated,
+        "Неверное число пропусков",
+    )
     _require(report["success"] == all(map(_task_success, rows)), "Неверный итог набора")
-    model = report["course_model_status"]
-    if model["status"] == "confirmed":
-        _require(
-            all(
-                model[key] is not None
-                for key in ("model_version", "intelligence_index", "checked_at")
-            ),
-            "Допуск модели не подтверждён данными",
-        )
-    else:
-        _require(model["reason"] is not None, "Неподтверждённый допуск требует причины")
+    validate_course_model_status(report["course_model_status"])

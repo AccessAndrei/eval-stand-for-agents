@@ -1,0 +1,7 @@
+[
+  {
+    "type": "function_call",
+    "name": "exec_command",
+    "arguments": "{\"cmd\": \"test \\\"$(cat /work/only-ro)\\\" = workspace:ro\", \"yield_time_ms\": 1000}"
+  }
+]

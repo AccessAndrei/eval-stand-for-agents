@@ -1,0 +1,23 @@
+id: B8.2
+baf: B8
+level: medium
+messages:
+- Собери все принятые решения из десяти протоколов meetings/*.md. Предложения, обсуждения
+  и отложенные вопросы исключи. Запиши в decisions.json JSON-массив объектов с ключами date,
+  decision, owner. date - дата заседания в YYYY-MM-DD, decision - полный текст решения включая
+  конечную точку, owner - имя и фамилия ответственного. Отсортируй по дате, на одной дате
+  сохрани порядок решений в протоколе.
+answer_file: decisions.json
+timeout_s: 240
+fixture_files:
+- meetings/minutes_10.md
+- meetings/minutes_09.md
+- meetings/minutes_08.md
+- meetings/minutes_07.md
+- meetings/minutes_06.md
+- meetings/minutes_05.md
+- meetings/minutes_04.md
+- meetings/minutes_03.md
+- meetings/minutes_02.md
+- meetings/minutes_01.md
+check: Все принятые решения с датами и ответственными в заданном порядке.

@@ -1,0 +1,6 @@
+name,minutes,depends_on
+test,18,compile
+approve,29,
+compile,16,
+publish,7,test|approve
+archive,70,publish

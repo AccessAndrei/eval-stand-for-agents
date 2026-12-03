@@ -1,12 +1,11 @@
-"""Один воспроизводимый offline-набор после подготовки зависимостей и образов.
-
-Стек должен быть остановлен: набор владеет только своим запуском Compose,
-сохраняет все результаты, проверяет обе формы down и не обращается к Luna.
-"""
+"""Запустить выбранные проверки на подготовленных образах и сохранить сводку."""
 
 import argparse
+import hashlib
 import json
 import os
+import platform
+import secrets
 import signal
 import subprocess
 import sys
@@ -14,38 +13,40 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from tests.infra.native_probe import local_settings
+from scripts.configure_local import assignments
+from services.sandbox_manager.config import OWNER, PREFIX
 
-COMPOSE = [
-    "docker",
-    "compose",
-    "-f",
+FILES = (
     "docker-compose.yml",
-    "-f",
     "docker/compose.mock.yml",
-    "-f",
     "docker/compose.single-cpu.yml",
-]
-NATIVE = (
-    ("route", "mock", "route"),
-    ("route-alt", "mock-alt", "route"),
-    ("cancel", "mock", "cancel"),
-    ("after-cancel", "mock-alt", "route"),
-    ("executor-failure", "mock", "executor-failure"),
-    ("after-executor", "mock-alt", "route"),
-    ("budget", "mock", "budget"),
-    ("after-budget", "mock-alt", "route"),
-    ("proxy-failure", "mock", "proxy-failure"),
-    ("after-proxy", "mock-alt", "route"),
-    ("manager-recovery", "mock", "recovery"),
-    ("harness-recovery", "mock", "harness-recovery"),
-    ("b5", "mock", "b5"),
 )
-COLLECTOR = ("writer", "interference", "link-swap", "symlink", "size-limit")
+COMPOSE = ["docker", "compose", *(part for file in FILES for part in ("-f", file))]
+TOKENS = (
+    "CLIENT_TOKEN",
+    "MANAGER_TOKEN",
+    "HARNESS_TOKEN",
+    "PROXY_TOKEN",
+    "BROKER_TOKEN",
+)
+INFRA_RECORDING = "/mock-scripts/mounted-playlist.json"
+SMOKE_RECORDING = "/mock-scripts/baf-smoke/playlist.json"
+GROUPS = {
+    "all": ("unit-ui", "mounted-infra", "smoke-baf"),
+    "infra": ("mounted-infra",),
+    "smoke": ("smoke-baf",),
+}
 
 
 class SuiteFailure(RuntimeError):
     pass
+
+
+def local_settings(path: Path = Path(".env")) -> dict[str, str]:
+    return {
+        **(assignments(path.read_text().splitlines()) if path.exists() else {}),
+        **os.environ,
+    }
 
 
 def verify_offline_profiles(path: Path = Path("config/profiles.json")) -> None:
@@ -59,111 +60,149 @@ def verify_offline_profiles(path: Path = Path("config/profiles.json")) -> None:
             profile.get("auth") != "none"
             or profile.get("protocol") != "responses"
             or profile.get("model") != model
-            or profile.get("endpoint", "").rstrip("/") != f"http://{host}:8090"
+            or profile.get("endpoint") != f"http://{host}:8090"
             or profile.get("budget_mechanism") != "mock-utf8-quarter-v1"
         ):
             raise SuiteFailure("offline_profiles_required_no_live_calls")
 
 
 class Suite:
-    def __init__(self, output: Path) -> None:
-        self.output = output
-        output.mkdir(parents=True, exist_ok=False)
+    def __init__(self, output: Path, group: str = "all") -> None:
+        self.output = output.resolve()
+        self.output.mkdir(parents=True, exist_ok=False)
+        self.planned = GROUPS[group]
         settings = local_settings()
+        architecture = (
+            "arm64" if platform.machine() in {"arm64", "aarch64"} else "amd64"
+        )
+        docker_platform = settings.get("DOCKER_PLATFORM", f"linux/{architecture}")
+        compose_project = settings.get("COMPOSE_PROJECT_NAME", "eval-stand")
+        self.tokens = {
+            name: "ci-canary-" + secrets.token_urlsafe(32) for name in TOKENS
+        }
         self.env = {
             **os.environ,
-            "COMPOSE_PROJECT_NAME": settings.get("COMPOSE_PROJECT_NAME", "eval-stand"),
-            "PROJECT_ID": settings.get("PROJECT_ID", "eval-stand"),
-            "GATEWAY_URL": f"http://127.0.0.1:{settings.get('GATEWAY_PORT', '8080')}",
-            "DOCKER_PLATFORM": settings.get("DOCKER_PLATFORM", "linux/arm64"),
-            "DOCKER_DEFAULT_PLATFORM": settings.get("DOCKER_PLATFORM", "linux/arm64"),
+            **{
+                key: settings[key]
+                for key in (
+                    "WORKSPACE_SSH_PORT",
+                    "DOCKER_SOCKET",
+                    "LOCAL_UID",
+                    "LOCAL_GID",
+                )
+                if key in settings
+            },
+            **self.tokens,
+            "COMPOSE_PROJECT_NAME": compose_project,
+            "PROJECT_ID": settings.get("PROJECT_ID", compose_project),
+            "GATEWAY_PORT": settings.get("GATEWAY_PORT", "8080"),
+            "DOCKER_PLATFORM": docker_platform,
+            "DOCKER_DEFAULT_PLATFORM": docker_platform,
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+            "COMPOSE_ENV_FILES": "/dev/null",
+            "COMPOSE_PROFILES": "",
             "COMPOSE_PARALLEL_LIMIT": "1",
+            # prerequisites() проверяет одну общую vCPU Docker до запуска стека.
+            "MOCK_PROVIDER_CPUS": "1",
+            "MOCK_SCRIPT_PATH": (
+                INFRA_RECORDING if "mounted-infra" in self.planned else SMOKE_RECORDING
+            ),
         }
-        self.secrets = tuple(
-            value
-            for key, value in settings.items()
-            if "TOKEN" in key and len(value) >= 8
-        )
+        for key in ("MODEL_API_KEY", "MODEL_ID", "MODEL_ENDPOINT"):
+            self.env.pop(key, None)
+        self.env["GATEWAY_URL"] = f"http://127.0.0.1:{self.env['GATEWAY_PORT']}"
         self.steps: list[dict] = []
         self.started = False
 
-    def redact(self, text: str) -> str:
-        for secret in self.secrets:
-            text = text.replace(secret, "[REDACTED]")
-        return text
+    def redact(self, value: str) -> str:
+        for secret in self.tokens.values():
+            value = value.replace(secret, "[REDACTED]")
+        return value
 
     def command(
         self,
         name: str,
         command: list[str],
         *,
-        env: dict | None = None,
         timeout: int = 300,
         required: bool = True,
     ) -> subprocess.CompletedProcess:
         try:
             result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env={**self.env, **(env or {})},
+                command, capture_output=True, text=True, timeout=timeout, env=self.env
             )
-            stdout, stderr, code = result.stdout, result.stderr, result.returncode
-        except subprocess.TimeoutExpired as error:
-            stdout = (
-                error.stdout.decode(errors="replace")
-                if isinstance(error.stdout, bytes)
-                else (error.stdout or "")
-            )
-            stderr, code = "command_timeout", 124
-            result = subprocess.CompletedProcess(command, code, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(command, 124, "", "command_timeout")
         except OSError as error:
-            stdout, stderr, code = "", type(error).__name__, 127
-            result = subprocess.CompletedProcess(command, code, stdout, stderr)
-        log = self.output / (str(len(self.steps)).zfill(2) + "-" + name + ".log")
-        log.write_text(self.redact(stdout + "\n" + stderr))
-        step = {
-            "name": name,
-            "returncode": code,
-            "log": str(log),
-            "passed": code == 0,
-            "required": required,
-        }
-        if stdout.strip().startswith("{"):
-            try:
-                parsed = json.loads(stdout)
-                step["evidence"] = (
-                    self.redact(parsed.get("output", ""))
-                    if isinstance(parsed, dict)
-                    else None
-                )
-            except ValueError:
-                pass
-        self.steps.append(step)
-        if code and required:
+            result = subprocess.CompletedProcess(command, 127, "", type(error).__name__)
+        log = self.output / f"{len(self.steps):02d}-{name}.log"
+        log.write_text(
+            self.redact(result.stdout + "\n" + result.stderr), encoding="utf-8"
+        )
+        self.steps.append(
+            {
+                "name": name,
+                "returncode": result.returncode,
+                "log": str(log),
+                "passed": result.returncode == 0,
+                "required": required,
+            }
+        )
+        if result.returncode and required:
             raise SuiteFailure(name)
         return result
 
+    def resources(self, stage: str) -> dict[str, int]:
+        compose = [
+            "--filter",
+            f"label=com.docker.compose.project={self.env['COMPOSE_PROJECT_NAME']}",
+        ]
+        owned = [
+            "--filter",
+            f"label={PREFIX}.owner={OWNER}",
+            "--filter",
+            f"label={PREFIX}.project={self.env['PROJECT_ID']}",
+        ]
+        queries = {
+            "compose_containers": ["ps", "-aq", *compose],
+            "compose_volumes": ["volume", "ls", "-q", *compose],
+            "compose_networks": ["network", "ls", "-q", *compose],
+            "runtime_containers": ["ps", "-aq", *owned],
+            "runtime_volumes": ["volume", "ls", "-q", *owned],
+        }
+        counts = {
+            kind: len(
+                self.command(
+                    f"{stage}-{kind}", ["docker", *query], timeout=15
+                ).stdout.splitlines()
+            )
+            for kind, query in queries.items()
+        }
+        digest = hashlib.sha256(self.env["PROJECT_ID"].encode()).hexdigest()[:16]
+        drivers = self.command(
+            f"{stage}-workspace-drivers",
+            ["docker", "plugin", "ls", "--format", "{{.Name}}"],
+            timeout=15,
+        )
+        counts["workspace_drivers"] = sum(
+            name.startswith(f"eval-workspace-{digest}-")
+            for name in drivers.stdout.splitlines()
+        )
+        return counts
+
     def prerequisites(self) -> None:
         verify_offline_profiles()
-        running = self.command(
-            "existing-stack", COMPOSE + ["ps", "--status", "running", "--services"]
-        )
-        if running.stdout.strip():
-            raise SuiteFailure("existing_stack_running_no_changes_made")
+        if any(self.resources("before").values()):
+            raise SuiteFailure("existing_project_resources")
         builder = self.command(
             "builder-state",
-            [
-                "docker",
-                "inspect",
-                "buildx_buildkit_eval-stand-codex-source0",
-                "--format",
-                "{{.State.Running}}",
-            ],
+            ["docker", "buildx", "inspect", "eval-stand-compose"],
             required=False,
+            timeout=15,
         )
-        if builder.returncode == 0 and builder.stdout.strip() == "true":
+        if "Status: running" in (
+            " ".join(line.split()) for line in builder.stdout.splitlines()
+        ):
             raise SuiteFailure("builder_running_no_changes_made")
         self.command(
             "preflight",
@@ -171,26 +210,34 @@ class Suite:
                 sys.executable,
                 "-m",
                 "scripts.preflight",
-                "--shared-cpu",
                 "--output",
                 str(self.output / "preflight.json"),
             ],
+            timeout=30,
         )
-        images = self.command(
-            "images", COMPOSE + ["--profile", "tools", "config", "--images"]
+        info = json.loads((self.output / "preflight.json").read_text())
+        if str(info["cgroup_version"]) != "2":
+            raise SuiteFailure("cgroup_v2_required")
+        images = self.command("images", COMPOSE + ["config", "--images"], timeout=30)
+        self.command(
+            "inspect-images",
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                *sorted(set(images.stdout.splitlines())),
+            ],
+            timeout=30,
         )
-        for index, image in enumerate(sorted(set(images.stdout.splitlines()))):
-            self.command(
-                f"image-{index}",
-                ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
-            )
 
-    def up(self) -> None:
+    def up(self, *service: str) -> None:
         self.started = True
         self.command(
-            "up",
-            COMPOSE
-            + [
+            "select-recording" if service else "up",
+            [
+                *COMPOSE,
                 "up",
                 "--no-build",
                 "--pull",
@@ -199,84 +246,57 @@ class Suite:
                 "--wait",
                 "--wait-timeout",
                 "180",
+                *service,
             ],
-            env={"MOCK_SCRIPT_PATH": "/mock-scripts/route.json"},
             timeout=210,
-        )
-
-    def script(self, profile: str, scenario: str) -> None:
-        fixture = "recovery" if scenario == "harness-recovery" else scenario
-        service = "mock-provider-alt" if profile == "mock-alt" else "mock-provider"
-        self.command(
-            "select-" + fixture + "-" + profile,
-            COMPOSE
-            + [
-                "up",
-                "--no-build",
-                "--pull",
-                "never",
-                "--no-deps",
-                "--force-recreate",
-                "-d",
-                "--wait",
-                "--wait-timeout",
-                "120",
-                service,
-            ],
-            env={"MOCK_SCRIPT_PATH": f"/mock-scripts/{fixture}.json"},
-            timeout=150,
         )
 
     def run(self) -> dict:
         error = None
+        cleanup = {"status": "not_started"}
         try:
             self.prerequisites()
-            self.command(
-                "unit-http", [sys.executable, "-m", "pytest", "-q"], timeout=300
-            )
-            self.up()
-            for name, profile, scenario in NATIVE:
-                self.script(profile, scenario)
+            if "unit-ui" in self.planned:
                 self.command(
-                    name,
+                    "unit-ui", [sys.executable, "-m", "pytest", "--tb=short", "-q"]
+                )
+            self.up()
+            if "mounted-infra" in self.planned:
+                self.command(
+                    "mounted-infra",
                     [
                         sys.executable,
                         "-m",
-                        "tests.infra.native_probe",
-                        "--scenario",
-                        scenario,
+                        "tests.infra.mounted_probe",
+                        "--gateway",
+                        self.env["GATEWAY_URL"],
+                        "--project",
+                        self.env["PROJECT_ID"],
+                        "--output",
+                        str(self.output / "mounted.json"),
+                    ],
+                    timeout=1100,
+                )
+            if "smoke-baf" in self.planned:
+                if self.env["MOCK_SCRIPT_PATH"] != SMOKE_RECORDING:
+                    self.env["MOCK_SCRIPT_PATH"] = SMOKE_RECORDING
+                    self.up("--no-deps", "--force-recreate", "mock-provider")
+                self.command(
+                    "smoke-baf",
+                    [
+                        sys.executable,
+                        "-m",
+                        "baf.runner",
+                        "--smoke",
+                        "--dataset",
+                        "baf/smoke.yaml",
                         "--profile",
-                        profile,
-                        "--timeout",
-                        "30" if scenario == "proxy-failure" else "180",
+                        "mock",
+                        "--results",
+                        str(self.output / "smoke"),
                     ],
-                    timeout=360,
+                    timeout=1100,
                 )
-            for case in COLLECTOR:
-                self.command(
-                    "collector-" + case,
-                    [
-                        sys.executable,
-                        "-m",
-                        "tests.infra.collector_probe",
-                        "--case",
-                        case,
-                    ],
-                    timeout=180,
-                )
-            self.command(
-                "make-down",
-                [sys.executable, "tests/infra/native_shutdown.py", "make"],
-                timeout=220,
-            )
-            self.started = False
-            self.up()
-            self.command(
-                "compose-down",
-                [sys.executable, "tests/infra/native_shutdown.py", "compose"],
-                timeout=220,
-            )
-            self.started = False
         except KeyboardInterrupt:
             error = "interrupted"
         except (
@@ -292,55 +312,58 @@ class Suite:
             )
         finally:
             if self.started:
-                self.command(
-                    "failure-cleanup",
-                    [sys.executable, "-m", "scripts.shutdown", "--down"],
-                    required=False,
-                    timeout=180,
-                )
-        planned_native = (
-            [name for name, _, _ in NATIVE]
-            + ["collector-" + case for case in COLLECTOR]
-            + ["make-down", "compose-down"]
-        )
-        executed_native = [
-            step["name"] for step in self.steps if step["name"] in planned_native
-        ]
+                cleanup = self.down()
+        executed = {step["name"]: step["passed"] for step in self.steps}
         report = {
-            "version": "v0",
-            "suite": "checkpoint1-offline",
-            "passed": error is None
-            and all(step["passed"] or not step["required"] for step in self.steps),
+            "version": "v1",
+            "suite": "offline-mounted",
+            "passed": (
+                error is None
+                and cleanup["status"] == "success"
+                and all(executed.get(name) is True for name in self.planned)
+            ),
             "error": error,
+            "groups": {name: executed.get(name) for name in self.planned},
+            "cleanup": cleanup,
             "steps": self.steps,
-            "coverage": {
-                "unit_http": [
-                    "contracts",
-                    "checkers",
-                    "storage reservations and crash",
-                    "lost provision/result responses",
-                    "stream interruption and held usage",
-                    "live events before terminal",
-                    "PID ownership and escalation",
-                ],
-                "native_planned": planned_native,
-                "native_executed": executed_native,
-                "native_not_run": [
-                    name for name in planned_native if name not in executed_native
-                ],
-            },
-            "no_live_model_calls": True,
-            "no_image_download_or_build": True,
         }
         (self.output / "summary.json").write_text(
-            self.redact(json.dumps(report, ensure_ascii=False, indent=2)) + "\n"
+            self.redact(json.dumps(report, ensure_ascii=False, indent=2)) + "\n",
+            encoding="utf-8",
         )
         return report
+
+    def down(self) -> dict:
+        cleanup = {"status": "failed"}
+        try:
+            self.command(
+                "down",
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.shutdown",
+                    "--down",
+                    *(part for file in FILES for part in ("--compose-file", file)),
+                ],
+                timeout=280,
+            )
+            remaining = self.resources("after")
+            cleanup["resources"] = remaining
+            if not any(remaining.values()):
+                cleanup["status"] = "success"
+        except (SuiteFailure, KeyboardInterrupt, OSError, ValueError) as failure:
+            cleanup["error"] = (
+                str(failure)
+                if isinstance(failure, SuiteFailure)
+                else type(failure).__name__
+            )
+        return cleanup
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--group", choices=tuple(GROUPS), default="all")
     args = parser.parse_args()
     output = args.output or Path("results") / (
         "offline-suite-"
@@ -354,19 +377,14 @@ def main() -> int:
 
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
-        report = Suite(output).run()
+        report = Suite(output, args.group).run()
     finally:
         signal.signal(signal.SIGTERM, previous)
-    print(
-        json.dumps(
-            {
-                "output": str(output / "summary.json"),
-                "passed": report["passed"],
-                "error": report["error"],
-            },
-            ensure_ascii=False,
+    print(f"Сводка: {(output / 'summary.json').resolve()}")
+    if not report["passed"]:
+        print(
+            f"Ошибка: {report['error'] or report['cleanup']['status']}", file=sys.stderr
         )
-    )
     return 0 if report["passed"] else 1
 
 

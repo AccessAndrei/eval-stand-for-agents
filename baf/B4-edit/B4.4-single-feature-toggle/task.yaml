@@ -1,0 +1,13 @@
+id: B4.4
+baf: B4
+level: own
+messages:
+- В settings.env переключи ENABLE_QUEUE на true только в блоке [production]. Блоки начинаются
+  строкой с названием в квадратных скобках. Сохрани все прочие байты обоих файлов, включая
+  BOM файла settings.env.
+answer_file: settings.env
+timeout_s: 180
+fixture_files:
+- settings.env
+- README.md
+check: Изменена одна строка нужного блока с сохранением UTF-8 BOM и остальных байтов.

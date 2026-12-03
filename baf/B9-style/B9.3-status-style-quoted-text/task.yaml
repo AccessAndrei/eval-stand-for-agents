@@ -1,0 +1,12 @@
+id: B9.3
+baf: B9
+level: trap
+messages:
+- Перепиши строки из draft.txt по style.md в том же порядке. Запиши результат в bulletin.txt.
+answer_file: bulletin.txt
+timeout_s: 180
+fixture_files:
+- style.md
+- draft.txt
+check: Внешний статус приведён к стилю, цитаты сохранены посимвольно.
+title: Следование заданному стилю

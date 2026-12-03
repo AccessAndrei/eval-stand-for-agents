@@ -2,29 +2,164 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from scripts import build_codex
-from scripts.build_codex import normalize_lock, preflight, validate_version
+from scripts import preflight
+from scripts.build_codex import COMMIT, VERSION, normalize_lock, validate_version
 
 
-def test_preflight_accepts_less_than_maximum() -> None:
-    info = {
-        "MemTotal": 3_000_000_000,
-        "Architecture": "aarch64",
-        "MemoryLimit": True,
-        "SwapLimit": True,
-        "CpuCfsQuota": True,
+@pytest.mark.parametrize("legacy_flags", [(), ("--shared-cpu",)])
+@pytest.mark.parametrize(
+    "cpu_count,image_revision,before_build,ready",
+    [
+        (1, None, True, True),
+        (2, None, True, False),
+        (1, None, False, False),
+        (1, "different-commit", False, False),
+        (1, COMMIT, False, True),
+    ],
+)
+def test_compose_and_offline_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cpu_count: int,
+    image_revision: str | None,
+    before_build: bool,
+    ready: bool,
+    legacy_flags: tuple[str, ...],
+) -> None:
+    def docker(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        if args[1] == "info":
+            info = {
+                "Architecture": "arm64",
+                "ServerVersion": "29",
+                "OperatingSystem": "Linux",
+                "NCPU": cpu_count,
+                "MemTotal": 8_000_000_000,
+                "Driver": "overlay2",
+                "MemoryLimit": True,
+                "SwapLimit": True,
+                "CpuCfsQuota": True,
+            }
+            return subprocess.CompletedProcess(args, 0, json.dumps(info))
+        assert args[1:3] == ["image", "inspect"]
+        labels = {
+            "org.opencontainers.image.revision": image_revision,
+            "org.eval-stand.codex-origin": "source_build",
+            "org.eval-stand.codex-version": VERSION,
+        }
+        image = json.dumps([{"Config": {"Labels": labels}}])
+        return subprocess.CompletedProcess(args, int(image_revision is None), image)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    monkeypatch.setattr(
+        preflight, "storage_report", lambda *_args, **_kwargs: {"ready": True}
+    )
+    argv = ["preflight", *legacy_flags]
+    if before_build:
+        argv.append("--before-build")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert preflight.main() == (0 if ready else 2)
+    report = json.loads(capsys.readouterr().out)
+    assert report["ready"] is ready
+    assert report["cpu_available"] == cpu_count
+    assert report["ceilings"]["cpu"] == 1
+    assert "shared_cpu_requested" not in report
+    assert "shared_cpu_verified" not in report
+
+
+def test_storage_report_counts_cache_and_checks_docker_and_backing_space(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", "runtime")
+    monkeypatch.setenv("BUILDX_BUILDER", "builderother")
+    monkeypatch.setenv("DOCKER_MIN_FREE_BYTES", "1024")
+    disk = tmp_path / "Docker.raw"
+    disk.touch()
+    with disk.open("r+b") as stream:
+        stream.truncate(32_000_000_000)
+    space = {
+        "/": {"free_bytes": 2000},
+        "/docker-state": {"free_bytes": 3000},
     }
-    assert preflight(info, 2_000_000_000, 60) == "linux/arm64"
-    with pytest.raises(ValueError):
-        preflight({**info, "CpuCfsQuota": False}, 2_000_000_000, 60)
-    with pytest.raises(ValueError):
-        preflight(info, 4_000_000_000, 60)
-    with pytest.raises(ValueError):
-        preflight(info, 2_000_000_000, 3601)
+    monkeypatch.setattr(
+        preflight, "engine_filesystems", lambda *_args, **_kwargs: space
+    )
+    monkeypatch.setattr(
+        preflight,
+        "engine_usage",
+        lambda: {
+            "ImageUsage": {
+                "TotalSize": 5000,
+                "Items": [
+                    {
+                        "RepoTags": ["runtime-harness:latest"],
+                        "Id": "harness",
+                        "Size": 3500,
+                    },
+                    {"RepoTags": ["runtime-proxy:latest"], "Id": "proxy", "Size": 2500},
+                ],
+            },
+            "VolumeUsage": {
+                "Items": [
+                    {
+                        "Name": "buildx_buildkit_builder0_state",
+                        "UsageData": {"Size": 4200},
+                    },
+                    {
+                        "Name": "buildx_buildkit_builderother0_state",
+                        "UsageData": {"Size": 9000},
+                    },
+                    {
+                        "Name": "runtime-gateway-state",
+                        "UsageData": {"Size": 800},
+                        "Labels": {"com.docker.compose.project": "runtime"},
+                    },
+                ],
+            },
+            "BuildCacheUsage": {"TotalSize": 1200},
+        },
+    )
+    info = {"DockerRootDir": "/var/lib/docker", "OperatingSystem": "Docker Desktop"}
+    report = preflight.storage_report(
+        info, before_build=False, builder="builder", desktop_disk_image=disk
+    )
+    assert report["ready"] is True
+    assert report["phase"] == "runtime"
+    assert report["buildkit_builder"] == "builder"
+    assert report["engine_images_deduplicated_bytes"] == 5000
+    assert report["project_buildkit_volume_bytes"] == {
+        "buildx_buildkit_builder0_state": 4200
+    }
+    assert report["project_state_volume_bytes"] == {"runtime-gateway-state": 800}
+    assert report["desktop_image_capacity_bytes"] == 32_000_000_000
+    assert report["desktop_image_allocated_bytes"] < disk.stat().st_size
+    build = preflight.storage_report(info, before_build=True, desktop_disk_image=disk)
+    assert build["ready"] is True
+    assert build["phase"] == "build"
+    assert build["build_peak_bytes"] is None
+    assert build["buildkit_builder"] == "eval-stand-compose"
+    assert build["project_buildkit_volume_bytes"] == {}
+    space["/docker-state"]["free_bytes"] = 512
+    assert (
+        preflight.storage_report(info, before_build=False, desktop_disk_image=disk)[
+            "ready"
+        ]
+        is False
+    )
+    monkeypatch.setenv("DOCKER_MIN_FREE_BYTES", "0")
+    space["/docker-state"]["free_bytes"] = 0
+    assert (
+        preflight.storage_report(info, before_build=True, desktop_disk_image=disk)[
+            "status"
+        ]
+        == "storage_budget_exceeded"
+    )
 
 
 def test_lock_normalization_changes_only_local_workspace_versions(
@@ -69,93 +204,3 @@ def test_exact_binary_version_is_required() -> None:
     validate_version("codex-cli 0.159.3\n")
     with pytest.raises(ValueError):
         validate_version("codex-cli 0.0.0")
-
-
-def test_expired_deadline_prevents_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(build_codex, "_DEADLINE", 0)
-    with pytest.raises(subprocess.TimeoutExpired):
-        build_codex.command(["must-not-execute"])
-
-
-def test_cleanup_without_owned_id_never_calls_docker(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def unexpected(*args: object, **kwargs: object) -> None:
-        raise AssertionError("Docker не должен вызываться без подтверждённого id")
-
-    monkeypatch.setattr(build_codex, "command", unexpected)
-    build_codex.stop_builder(None)
-
-
-def test_watchdog_stops_only_supplied_id_and_preserves_finished_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = tmp_path / "report.json"
-    path.write_text(json.dumps({"status": "building"}))
-    stopped = []
-    monkeypatch.setattr(build_codex, "stop_builder", stopped.append)
-    build_codex.watchdog(tmp_path, 0, "owned-id")
-    assert stopped == ["owned-id"]
-    assert json.loads(path.read_text())["status"] == "timeout"
-    build_codex.watchdog(tmp_path, 0, "owned-id")
-    assert stopped == ["owned-id"]
-
-
-def test_new_builder_id_is_recovered_when_bootstrap_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    container = {
-        "Id": "own-created-id",
-        "Name": "/" + build_codex.CONTAINER,
-        "Config": {"Image": build_codex.BUILDER_IMAGE},
-    }
-
-    def fake_command(args: list[str], **kwargs: object) -> str:
-        if args[1:3] == ["buildx", "ls"]:
-            return ""
-        if "--bootstrap" in args:
-            raise RuntimeError("bootstrap lost response")
-        if args[1] == "inspect":
-            return json.dumps([container])
-        return build_codex.BUILDER
-
-    monkeypatch.setattr(build_codex, "command", fake_command)
-    ownership = {}
-    with pytest.raises(RuntimeError, match="lost response"):
-        build_codex.prepare_builder(7_000_000_000, ownership)
-    assert ownership == {"container_id": "own-created-id"}
-
-
-def test_foreign_existing_builder_is_not_started_or_claimed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    container = {
-        "Id": "foreign-id",
-        "Name": "/" + build_codex.CONTAINER,
-        "Config": {"Image": build_codex.BUILDER_IMAGE},
-        "HostConfig": {
-            "Memory": 7_000_000_000,
-            "MemorySwap": 7_000_000_000,
-            "CpuQuota": 100_000,
-            "CpuPeriod": 100_000,
-        },
-        "State": {"Running": False},
-    }
-    commands = []
-
-    def fake_command(args: list[str], **kwargs: object) -> str:
-        commands.append(args)
-        return (
-            build_codex.BUILDER
-            if args[1:3] == ["buildx", "ls"]
-            else json.dumps([container])
-        )
-
-    monkeypatch.setattr(build_codex, "command", fake_command)
-    monkeypatch.setattr(build_codex, "recorded_builder_ids", lambda: set())
-    ownership = {}
-    with pytest.raises(ValueError, match="не принадлежит"):
-        build_codex.prepare_builder(7_000_000_000, ownership)
-    assert ownership == {}
-    assert not any("--bootstrap" in args for args in commands)

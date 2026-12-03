@@ -1,5 +1,4 @@
 VENV ?= .venv
-PROFILE ?= api
 DOCKER_PLATFORM ?= $(if $(filter arm64 aarch64,$(shell uname -m)),linux/arm64,linux/amd64)
 export DOCKER_DEFAULT_PLATFORM = $(DOCKER_PLATFORM)
 export COMPOSE_PARALLEL_LIMIT = 1
@@ -21,12 +20,14 @@ check: lint format-check
 pre-commit:
 	$(VENV)/bin/pre-commit run --all-files
 
-.PHONY: checkpoint1 test-checkpoint1 test-offline preflight preflight-shared up down test-ci test-ui test-infra baf-smoke baf bench-fs bench-sandbox
-checkpoint1: preflight-shared
-	$(COMPOSE_LIVE) run --rm --no-deps --pull never runner --profile $(PROFILE) --results /results
-
-test-checkpoint1:
-	$(VENV)/bin/python -m pytest -q
+.PHONY: test-offline preflight preflight-shared up down test-ci test-ui test-infra baf-smoke baf bench-fs bench-sandbox
+baf: export BAF_DATASET := $(value DATASET)
+baf: export BAF_PROFILE := $(value PROFILE)
+baf:
+	@if [ -z "$$BAF_DATASET" ] || [ -z "$$BAF_PROFILE" ]; then \
+		echo "Укажите DATASET и PROFILE" >&2; exit 2; \
+	fi
+	$(VENV)/bin/python -m baf.runner --dataset "$$BAF_DATASET" --profile "$$BAF_PROFILE"
 
 # Совместимое имя; основная команда инфраструктурных проверок — из шаблона.
 test-offline: test-infra
@@ -34,33 +35,38 @@ test-offline: test-infra
 preflight:
 	$(VENV)/bin/python -m scripts.preflight
 
-preflight-shared:
-	$(VENV)/bin/python -m scripts.preflight --shared-cpu
+preflight-shared: preflight
 
-up: preflight-shared
+up:
+	$(VENV)/bin/python -m scripts.preflight --before-build
 	@running="$$( $(COMPOSE_LIVE) ps --status running --services )" || exit $$?; \
 	if test -n "$$running"; then \
 		echo "Перед сборкой остановите стек: тяжёлая сборка и прогоны выполняются по очереди" >&2; \
 		exit 2; \
 	fi
-	$(COMPOSE_LIVE) --profile tools build --builder eval-stand-codex-source
-	docker buildx stop eval-stand-codex-source
+	@build_status=0; $(COMPOSE_LIVE) build --builder eval-stand-compose || build_status=$$?; \
+	stop_status=0; docker buildx stop eval-stand-compose || stop_status=$$?; \
+	if [ "$$build_status" -ne 0 ]; then exit "$$build_status"; fi; \
+	exit "$$stop_status"
 	$(COMPOSE_LIVE) up --no-build --pull never -d --wait --wait-timeout 360
 
 down:
 	$(VENV)/bin/python -m scripts.shutdown --down
 
-test-ci: test-ui test-infra baf-smoke
-
-test-infra:
+test-ci:
 	$(VENV)/bin/python -m tests.infra.offline_suite
 
-# Интерфейс полного задания сохраняется; отложенные функции не дают ложный успех.
-test-ui: UNAVAILABLE = Десктоп-клиент и UI-тесты ещё не реализованы
-baf-smoke: UNAVAILABLE = Smoke по всем восьми БАФ ещё не реализован; checkpoint1 охватывает B1–B5
-baf: UNAVAILABLE = Полный каталог БАФ и сравнение пар ещё не реализованы
-bench-fs: UNAVAILABLE = Замеры файловой системы через клиентское монтирование ещё не реализованы
-bench-sandbox: UNAVAILABLE = Серия замеров cold start, exec и памяти ещё не реализована
-test-ui baf-smoke baf bench-fs bench-sandbox:
-	@echo "$@: $(UNAVAILABLE)" >&2
-	@exit 2
+test-ui:
+	$(VENV)/bin/python -m pytest --tb=short -q tests/test_mounted_gui.py tests/test_mounted_client.py
+
+test-infra:
+	$(VENV)/bin/python -m tests.infra.offline_suite --group infra
+
+baf-smoke:
+	$(VENV)/bin/python -m tests.infra.offline_suite --group smoke
+
+bench-fs:
+	$(VENV)/bin/python -m scripts.runtime_bench fs
+
+bench-sandbox:
+	$(VENV)/bin/python -m scripts.runtime_bench sandbox

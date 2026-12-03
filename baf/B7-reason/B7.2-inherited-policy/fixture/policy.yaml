@@ -1,0 +1,23 @@
+rules:
+  - Собери allow и deny роли и всех её предков рекурсивно.
+  - Для доступа нужно хотя бы одно allow. Любое deny запрещает доступ.
+  - Если нет ни allow, ни deny, доступ запрещён.
+roles:
+  reader:
+    allow: [catalog]
+  analyst:
+    inherits: [reader]
+    allow: [billing]
+  auditor:
+    inherits: [reader]
+    allow: [billing]
+  masked:
+    inherits: [analyst]
+    deny: [billing]
+  supervisor:
+    inherits: [analyst, auditor]
+  partner:
+    inherits: [masked, auditor]
+    allow: [billing]
+  trainee:
+    inherits: [reader]

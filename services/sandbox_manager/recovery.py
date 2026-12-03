@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING
 from contracts import ContractError, validate
 
 from .config import OWNER, PREFIX
-from .manager import ManagerError, resource_name
+from .manager import (
+    RESOURCE_TYPES,
+    WORKSPACE_REF,
+    ManagerError,
+    docker_name,
+    resource_name,
+)
 
 if TYPE_CHECKING:
     from .manager import Manager
@@ -48,7 +54,9 @@ async def discover_orphans(manager: Manager) -> list[dict]:
             path = manager._path(record["run_id"])
             if path.exists():
                 current = manager._load(record["run_id"])
-                if current["handle"] != record["handle"]:
+                if current["handle"] != record["handle"] or current.get(
+                    "workspace"
+                ) != record.get("workspace"):
                     raise ManagerError("orphan_handle_conflict")
             else:
                 try:
@@ -60,13 +68,7 @@ async def discover_orphans(manager: Manager) -> list[dict]:
 
 def _record(manager: Manager, name: str, kind: str, labels: dict) -> dict:
     role = labels[f"{PREFIX}.role"]
-    expected_kind = {
-        "sandbox": "container",
-        "prepare": "container",
-        "collector": "container",
-        "inputs": "volume",
-    }[role]
-    if expected_kind != kind:
+    if RESOURCE_TYPES[role] != kind:
         raise KeyError("resource_role")
     record = {
         "version": "v0",
@@ -81,13 +83,18 @@ def _record(manager: Manager, name: str, kind: str, labels: dict) -> dict:
     }
     validate("manager_status", record)
     record["name"] = resource_name(record["project_id"], record["run_id"])
-    suffix = {
-        "sandbox": "",
-        "prepare": "-prepare",
-        "collector": "-collector",
-        "inputs": "-inputs",
-    }[role]
-    if name != record["name"] + suffix or any(
+    workspace_ref = labels.get(f"{PREFIX}.workspace_ref")
+    mode = labels.get(f"{PREFIX}.workspace_mode")
+    if workspace_ref is not None or mode is not None or role == "workspace":
+        if (
+            role not in {"sandbox", "workspace"}
+            or mode not in {"rw", "ro"}
+            or not isinstance(workspace_ref, str)
+            or not WORKSPACE_REF.fullmatch(workspace_ref)
+        ):
+            raise KeyError("workspace_identity")
+        record["workspace"] = {"workspace_ref": workspace_ref, "mode": mode}
+    if name != docker_name(record["name"], role) or any(
         labels.get(key) != value for key, value in manager._labels(record, role).items()
     ):
         raise KeyError("resource_identity")

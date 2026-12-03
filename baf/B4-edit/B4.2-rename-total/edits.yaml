@@ -1,0 +1,14 @@
+encoding: ascii
+files:
+  billing/totals.py:
+    old: calc_total
+    new: compute_total
+  billing/report.py:
+    old: calc_total
+    new: compute_total
+  cli.py:
+    old: calc_total
+    new: compute_total
+  test_totals.py:
+    old: calc_total
+    new: compute_total

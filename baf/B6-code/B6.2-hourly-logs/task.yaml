@@ -1,0 +1,11 @@
+id: B6.2
+baf: B6
+level: medium
+messages:
+- Реализуй parse_logs(text) в parse_logs.py по spec.md. Используй только стандартную библиотеку
+  Python.
+answer_file: parse_logs.py
+timeout_s: 240
+fixture_files:
+- spec.md
+check: Скрытые тесты на несколько часов, подсчёт ошибок и пропуск неверных строк.

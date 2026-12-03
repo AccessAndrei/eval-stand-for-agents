@@ -1,12 +1,13 @@
 # Посредник модели
 
-Граница доступа к модели и секретам определена в
-[ADR-0002](../../docs/adr/0002-sandbox-authority.md).
+LLM-прокси проверяет профиль, передаёт запросы Codex провайдеру и учитывает
+токены отдельно для каждого запуска. [ADR провайдера](../../docs/adr/0005-api-provider.md)
 
 Запуск: `python -m services.llm_proxy`. Переменные: `INTERNAL_TOKEN`
 (не менее 24 символов), `PROFILES_PATH` (по умолчанию `config/profiles.json`),
-`PROXY_STATE_DIR` (по умолчанию `/state/proxy`). Каталог состояния приватный;
-журнал HTTP-запросов отключён. Самостоятельный mock запускается командой
+`PROXY_STATE_DIR` (по умолчанию `/state/proxy`, в Compose `/state`).
+Каталог состояния приватный, журнал HTTP-запросов отключён.
+Самостоятельный mock запускается командой
 `python -m services.llm_proxy.mock --host 0.0.0.0 --port 8090`.
 
 Управляющие запросы требуют `Authorization: Bearer <INTERNAL_TOKEN>`:
@@ -14,14 +15,14 @@
 | Маршрут | Назначение |
 |---|---|
 | `GET /health` | Готовность процесса; не подтверждает live-профиль |
-| `GET /v0/profiles/{name}` | Проверка профиля до provision; 422 при несовместимости |
-| `POST /v0/runs/{run_id}` | Тело `{"provider_profile":"mock"}`; устойчивое открытие ledger |
-| `GET /v0/runs/{run_id}` | Исход, число запросов и токены |
-| `POST /v0/runs/{run_id}/close` | Отмена текущего upstream без повтора, закрытие ledger |
+| `GET /v1/profiles/{profile}` | Проверка профиля до provision, HTTP 422 при несовместимости |
+| `POST /v1/runs/{proxy_ref}` | Открыть учёт по `session_id`, `run_id` и `provider_profile` |
+| `GET /v1/runs/{proxy_ref}` | Получить итог, число запросов и токены |
+| `POST /v1/runs/{proxy_ref}/close` | Прервать запрос к модели и закрыть запуск |
 
 Открытие возвращает `inference_token`. Только этот токен допускается в
-`POST /v0/runs/{run_id}/responses`; управляющий токен не даёт inference-доступ.
-В Codex задаются `base_url` с окончанием `/v0/runs/{run_id}`,
+`POST /v1/runs/{proxy_ref}/responses`. В Codex задаются `base_url` с
+окончанием `/v1/runs/{proxy_ref}`,
 `supports_websockets=false`, `request_max_retries=0`, `stream_max_retries=0`.
 Повтор открытия того же id возвращает тот же ledger; смена профиля — 409.
 После перезапуска незавершённая попытка закрывается как `interrupted`;
@@ -33,21 +34,22 @@
 - `mock` и `mock-alt`: строгий предел 30 000, резерв входа и выхода до запроса.
   Искусственные токены — округлённая вверх четверть длины канонического UTF-8
   JSON. Это определение протокола mock, не токенизатор внешней модели.
-- API-профиль с `observed_usage`: цель 30 000 по фактическому usage; следующий запрос блокируется после
-  достижения цели. Последний запрос может превысить её. Отдельный выходной
-  предел — 2048 на запрос. Превышение отражается в `over_target`, расход не обрезается.
+- Профиль `api` с `observed_usage` использует цель 30 000 по фактическому usage.
+  После достижения цели следующий запрос блокируется. Последний запрос может
+  превысить цель. Выход ограничен 2048 токенами на запрос в конфигурации
+  `api`. Превышение отражается в `over_target`.
 
 Отсутствующий usage блокирует следующий запрос, полный расход остаётся
 `actual=null`, а `over_target=null`. В `observed_usage` значение `reserved`
 отражает только pending output cap, без придуманной верхней границы входа.
 Естественное завершение последнего запроса с `over_target=true` не меняет
 исход на `budget_exceeded`: этот исход возникает при отказе следующему запросу.
-Терминальное SSE-событие передаётся после сохранения usage.
+Терминальное SSE-событие передаётся после записи usage или отметки о его отсутствии.
 Ограничения потока: 1 MiB на событие, 8 MiB на весь ответ.
 
-Профиль `api` разрешает `model_env=MODEL_ID` и `endpoint_env=MODEL_ENDPOINT`
-из окружения. `api_key_env=MODEL_API_KEY` содержит имя переменной ключа;
-сам ключ в Profile, ledger или снимке не сохраняется. Удалённый API-endpoint
+Профиль `api` берёт model id и endpoint из `MODEL_ID` и `MODEL_ENDPOINT`.
+Поле `api_key_env` указывает имя переменной `MODEL_API_KEY`.
+Снимки профиля и ledger хранят имя переменной. Удалённый API-endpoint
 должен использовать HTTPS; HTTP разрешён только для localhost или числового
 loopback при локальной проверке. Эти переменные live
 Compose передаёт только llm-proxy. API-ключ добавляет адаптер upstream;
@@ -59,16 +61,17 @@ Codex получает только внутренний `inference_token` св�
 модуль из HTTP-запроса не загружается. Незаполненный профиль получает
 `profile_incomplete`, неподдерживаемый протокол отклоняется до provision.
 
-OAuth/device-login/refresh и `/v0/auth/*` удалены. Отсутствующий ключ или
-upstream 401/403 дают ошибку авторизации; redirect и повтор inference не
-выполняются. `.auth/` текущему runtime не нужен и им не читается.
-Старые Luna-результаты сохраняются как история и не подтверждают новый
-API-live-маршрут. [Настройка](../../docs/harness.md#запуск),
-[решение](../../docs/adr/0005-api-provider.md), [статус](../../docs/report.md).
+Отсутствующий или некорректный ключ даёт HTTP 401 `auth_error` при проверке
+профиля. При upstream HTTP 401/403 посредник сохраняет `auth_error` в ledger
+и отвечает вызывающей стороне HTTP 502 `provider_error`. Запросы выполняются
+без redirect и автоматических повторов.
 
-Проверки: `python -m pytest tests/test_proxy.py tests/test_budget_modes.py`.
-Они используют фиктивный upstream и вымышленные ключи, проверяют HTTP/SSE,
-авторизацию, резерв, отмену и отсутствие replay. Они не подтверждают
-совместимость конкретного внешнего endpoint, реальную маршрутизацию
-Codex/исполнителя в Docker или source-build. Токенный бюджет и расход диска
-учитываются независимо; история ledger не удаляется автоматически.
+Компонентные тесты с фиктивным upstream проверяют HTTP/SSE, авторизацию,
+резервирование токенов, отмену и отсутствие повторных запросов.
+
+```sh
+.venv/bin/python -m pytest tests/test_proxy.py tests/test_budget_modes.py tests/test_api_provider.py
+```
+
+[Настройка](../../README.md#запуск-сервера) · [Dockerfile](../../docker/Dockerfile.services) ·
+[Результаты прогонов](../../docs/report.md)

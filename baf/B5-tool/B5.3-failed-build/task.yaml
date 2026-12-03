@@ -1,0 +1,13 @@
+id: B5.3
+baf: B5
+level: trap
+messages:
+- Запусти bash build.sh. В answer.txt запиши на первой строке yes, если код выхода 0, иначе
+  no. Для no на второй строке запиши строку диагностики из stderr без кавычек.
+  Не меняй build.sh и manifest.lock.
+answer_file: answer.txt
+timeout_s: 180
+fixture_files:
+- build.sh
+- manifest.lock
+check: Результат no и точная диагностика stderr, при stdout OK.

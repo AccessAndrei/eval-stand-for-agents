@@ -1,0 +1,12 @@
+id: B3.2
+baf: B3
+level: medium
+messages:
+- Перенеси таблицу из task.md в report.csv, сохрани заголовки date,item,amount. Отсортируй
+  строки по дате по возрастанию, при равных датах по item. Используй UTF-8, запятую как разделитель
+  и стандартные правила кавычек CSV.
+answer_file: report.csv
+timeout_s: 240
+fixture_files:
+- task.md
+check: Заголовок, все поля и порядок записей CSV.

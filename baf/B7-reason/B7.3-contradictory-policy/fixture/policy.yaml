@@ -1,0 +1,8 @@
+rule_selection: Применяются правила наибольшего числового приоритета. При
+  равном приоритете порядок файла не даёт преимущества.
+rules:
+  - {id: R1, role: contractor, resource: ledger, action: read, result: deny, priority: 1}
+  - {id: R2, role: contractor, resource: ledger, action: read, result: allow, priority: 5}
+  - {id: R3, role: accountant, resource: ledger, action: read, result: allow, priority: 7}
+  - {id: R4, role: contractor, resource: ledger, action: read, result: deny, priority: 5}
+  - {id: R5, role: contractor, resource: ledger, action: write, result: deny, priority: 6}
