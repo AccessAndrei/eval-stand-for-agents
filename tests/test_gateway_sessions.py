@@ -75,7 +75,7 @@ class Dependencies:
         timeout: float = 0,
     ) -> dict[str, Any]:
         self.calls.append((method, path))
-        if path == "/v0/profiles/mock":
+        if path == "/v1/profiles/mock":
             return {
                 "compatible": True,
                 "provider_profile": "mock",
@@ -188,7 +188,7 @@ class Dependencies:
                 self.proxy_run = {
                     key: body[key] for key in ("version", "session_id", "run_id")
                 }
-                profile = await self.request("GET", "/v0/profiles/mock")
+                profile = await self.request("GET", "/v1/profiles/mock")
                 return {
                     **self.proxy_run,
                     "model": profile["model"],
@@ -448,7 +448,7 @@ def test_shared_disk_limit_rejects_open_before_any_resource(tmp_path: Path) -> N
                 "version": "v1",
                 "error": "storage_budget_exceeded",
             }
-        assert dependencies.calls == [("GET", "/v0/profiles/mock")]
+        assert dependencies.calls == [("GET", "/v1/profiles/mock")]
         assert not list((tmp_path / ".mounted-sessions").glob("*"))
         assert not list(tmp_path.glob("*.reserve"))
 

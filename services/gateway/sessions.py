@@ -289,7 +289,7 @@ class MountedSessions:
 
     async def _preflight(self, profile: str) -> dict[str, Any]:
         reply = await self._remote(
-            self.proxy, "profile", "GET", f"/v0/profiles/{profile}"
+            self.proxy, "profile", "GET", f"/v1/profiles/{profile}"
         )
         if (
             reply.get("compatible") is not True

@@ -15,7 +15,7 @@ LLM-прокси проверяет профиль, передаёт запро�
 | Маршрут | Назначение |
 |---|---|
 | `GET /health` | Готовность процесса; не подтверждает live-профиль |
-| `GET /v0/profiles/{profile}` | Проверка профиля до provision, HTTP 422 при несовместимости |
+| `GET /v1/profiles/{profile}` | Проверка профиля до provision, HTTP 422 при несовместимости |
 | `POST /v1/runs/{proxy_ref}` | Открыть учёт по `session_id`, `run_id` и `provider_profile` |
 | `GET /v1/runs/{proxy_ref}` | Получить итог, число запросов и токены |
 | `POST /v1/runs/{proxy_ref}/close` | Прервать запрос к модели и закрыть запуск |

@@ -434,7 +434,7 @@ def create_app(
 
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get("/health", proxy.health)
-    app.router.add_get("/v0/profiles/{profile}", proxy.preflight)
+    app.router.add_get("/v1/profiles/{profile}", proxy.preflight)
     app.router.add_post("/v1/runs/{proxy_ref}", proxy.open_run)
     app.router.add_get("/v1/runs/{proxy_ref}", proxy.get_run)
     app.router.add_post("/v1/runs/{proxy_ref}/close", proxy.close_run)

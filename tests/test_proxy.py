@@ -195,11 +195,17 @@ def test_auth_preflight_conflict_idempotency_and_budget_before_upstream(
                 TestServer(create_app(path, tmp_path / "state", TOKEN))
             ) as client:
                 assert (await client.get("/health")).status == 401
+                accepted = await client.get("/v1/profiles/mock", headers=AUTH)
+                assert accepted.status == 200
+                assert (await accepted.json())["compatible"] is True
+                assert (
+                    await client.get("/v0/profiles/mock", headers=AUTH)
+                ).status == 404
                 for name, status in (
                     ("api", 422),
                     ("missing", 422),
                 ):
-                    response = await client.get("/v0/profiles/" + name, headers=AUTH)
+                    response = await client.get("/v1/profiles/" + name, headers=AUTH)
                     assert response.status == status
                 first = await open_run(client)
                 assert (await open_run(client))["inference_token"] == first[

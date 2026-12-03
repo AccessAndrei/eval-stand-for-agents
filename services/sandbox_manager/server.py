@@ -24,20 +24,19 @@ async def manager_errors(
     request: web.Request,
     handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
-    version = "v1" if request.path.startswith("/v1/") else "v0"
     try:
         return await handler(request)
     except ManagerError as error:
         return web.json_response(
-            {"version": version, "error": error.code}, status=error.http_status
+            {"version": "v1", "error": error.code}, status=error.http_status
         )
     except (DockerStorageError, OSError):
         return web.json_response(
-            {"version": version, "error": "storage_budget_exceeded"}, status=507
+            {"version": "v1", "error": "storage_budget_exceeded"}, status=507
         )
     except DockerError:
         return web.json_response(
-            {"version": version, "error": "docker_unavailable"}, status=502
+            {"version": "v1", "error": "docker_unavailable"}, status=502
         )
 
 
@@ -125,7 +124,7 @@ def create_app(
     )
     app[MANAGER] = manager
     app.router.add_get("/health", health)
-    app.router.add_post("/v0/shutdown", cleanup)
+    app.router.add_post("/v1/shutdown", cleanup)
     app.router.add_post("/v1/environments", provision_mounted)
     app.router.add_post("/v1/environments/admit", admission)
     app.router.add_delete("/v1/environments/admit", admission)

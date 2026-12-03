@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Coroutine, ParamSpec, TypeVar
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from services.sandbox_manager import manager as manager_module
 from services.sandbox_manager.docker import DockerError, DockerReply
@@ -18,7 +19,7 @@ from services.sandbox_manager.provenance import (
     CODEX_VERSION,
     publish_provenance,
 )
-from services.sandbox_manager.server import MANAGER, health
+from services.sandbox_manager.server import MANAGER, create_app, health
 from services.sandbox_manager.tunnel import _request, connection
 
 P = ParamSpec("P")
@@ -113,6 +114,24 @@ class FakeDocker:
 @pytest.fixture
 def manager(tmp_path: Path) -> Manager:
     return Manager(tmp_path, "test", "sandbox:test", docker=FakeDocker())
+
+
+@run_async
+async def test_shutdown_v1_requires_authentication_and_stops_admission(
+    manager: Manager,
+) -> None:
+    token = "management-test-token-not-secret-0000"
+    authorization = {"Authorization": f"Bearer {token}"}
+    async with TestClient(
+        TestServer(create_app(manager, token, tunnel_port=None))
+    ) as client:
+        assert (await client.post("/v1/shutdown")).status == 401
+        assert (await client.post("/v0/shutdown", headers=authorization)).status == 404
+        assert not manager.closing
+        response = await client.post("/v1/shutdown", headers=authorization)
+        assert response.status == 200
+        assert await response.json() == {"status": "stopped"}
+        assert manager.closing
 
 
 @pytest.fixture

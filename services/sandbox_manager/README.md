@@ -8,7 +8,9 @@
 Внутренний HTTP на 8081 с Bearer-токеном `MANAGER_TOKEN`. Через
 `/v1/environments/admit` Gateway занимает слот до выделения SSH и возвращает
 его после подтверждения очистки. Через `/v1/environments` Gateway готовит
-среду, резервирует turn, собирает метаданные и освобождает mount. CONNECT на 8082 проверяет
+среду, резервирует turn, собирает метаданные и освобождает mount.
+`POST /v1/shutdown` останавливает менеджер и подтверждает очистку.
+CONNECT на 8082 проверяет
 проект, сессию, handle и активный run перед запуском
 `codex exec-server --listen stdio`. [Контракты](../../contracts/README.md)
 
