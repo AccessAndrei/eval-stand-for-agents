@@ -1,0 +1,5 @@
+encoding: cp1251
+files:
+  prices.csv:
+    old: X;Чай;790
+    new: X;Чай;990

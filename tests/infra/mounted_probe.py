@@ -1,4 +1,4 @@
-"""Проверка SSHFS на запущенном mock-стеке с записью route.json."""
+"""Проверка реального SSHFS, изоляции и отказов на локальном mock-стеке."""
 
 from __future__ import annotations
 
@@ -10,19 +10,28 @@ import re
 import secrets
 import subprocess
 import tempfile
+import time
+from contextlib import aclosing, asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
 
 import aiohttp
 
+from baf.runner.mounted_batch import _trace_event
 from client.session import ClientError, MountedClient, MountedSession
 from services.sandbox_manager.config import AGENT_UID, OWNER, PREFIX
+from tests.infra.offline_suite import COMPOSE, TOKENS
 
 MARKER = b"from-client-\xf1\xe1\r\n"
 UPDATED_MARKER = b"client-edited-\x00\xfe\n"
 SANDBOX_BYTES = b"from-sandbox-\x00\xff\n"
+WRITE_LIMIT = 16_384
+ROUTE_PROMPT = "Прочитай маркер, создай route-proof.txt и ответь."
+HOLD_PROMPT = "Выполни ограниченную по времени проверку heartbeat."
+READ_PROMPT = "Прочитай файл только для чтения и ответь."
+PYTHON = "/usr/local/bin/python3"
 
 
 class ProbeError(RuntimeError):
@@ -34,9 +43,11 @@ def _require(condition: bool, name: str) -> None:
         raise ProbeError(name)
 
 
-def _docker(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+def _docker(
+    *arguments: str, check: bool = True, timeout: int = 20
+) -> subprocess.CompletedProcess[bytes]:
     reply = subprocess.run(
-        ["docker", *arguments], capture_output=True, timeout=20, check=False
+        ["docker", *arguments], capture_output=True, timeout=timeout, check=False
     )
     if check:
         _require(reply.returncode == 0, f"docker_{arguments[0]}_failed")
@@ -78,6 +89,107 @@ def _agent(
     container: str, *command: str, check: bool = True
 ) -> subprocess.CompletedProcess[bytes]:
     return _docker("exec", "--user", AGENT_UID, container, *command, check=check)
+
+
+def _compose(*arguments: str, timeout: int = 20) -> bytes:
+    return _docker(*COMPOSE[1:], *arguments, timeout=timeout).stdout
+
+
+def _python(container: str, source: str, *args: str) -> bytes:
+    return _agent(container, PYTHON, "-I", "-S", "-c", source, *args).stdout
+
+
+def _network_canary() -> str:
+    [provider] = _compose("ps", "-q", "mock-provider").decode().splitlines()
+    [info] = json.loads(_docker("inspect", provider).stdout)
+    [network] = info["NetworkSettings"]["Networks"].values()
+    address = str(ip_address(network["IPAddress"]))
+    _compose(
+        "exec",
+        "-T",
+        "gateway",
+        "python",
+        "-c",
+        "import urllib.request; "
+        "urllib.request.urlopen('http://mock-provider:8090/budget-capabilities', timeout=5).close()",
+    )
+    return address
+
+
+ISOLATION_PROBE = """
+import errno
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+cgroup = Path("/sys/fs/cgroup")
+cpu, period = map(int, (cgroup / "cpu.max").read_text().split())
+memory = int((cgroup / "memory.max").read_text())
+swap = int((cgroup / "memory.swap.max").read_text())
+pids = int((cgroup / "pids.max").read_text())
+tmp = os.statvfs("/tmp")
+status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+IFF_UP, IFF_LOOPBACK = 0x1, 0x8
+network = Path("/sys/class/net")
+up_non_loopback = []
+for _, name in socket.if_nameindex():
+    flags = int((network / name / "flags").read_text(), 16)
+    if flags & IFF_UP and not flags & IFF_LOOPBACK:
+        up_non_loopback.append(name)
+with socket.socket() as connection:
+    connection.settimeout(2)
+    blocked = connection.connect_ex((sys.argv[1], 8090)) in {
+        errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EPERM, errno.EACCES,
+    }
+print(json.dumps({
+    "cpu": cpu / period, "memory_bytes": memory, "swap_bytes": swap,
+    "pids": pids, "tmpfs_bytes": tmp.f_blocks * tmp.f_frsize,
+    "uid": os.getuid(), "capabilities": int(status["CapEff"], 16),
+    "no_new_privileges": int(status["NoNewPrivs"]), "network_denied": blocked,
+    "up_non_loopback": sorted(up_non_loopback),
+}))
+"""
+
+
+def _check_isolation(container: str, address: str) -> dict[str, Any]:
+    [info] = json.loads(_docker("inspect", container).stdout)
+    host = info["HostConfig"]
+    limits = json.loads(_python(container, ISOLATION_PROBE, address))
+    _require(0 < limits["cpu"] == host["NanoCpus"] / 1e9 <= 1, "cpu_quota")
+    _require(
+        0
+        < limits["memory_bytes"]
+        == host["Memory"]
+        == host["MemorySwap"]
+        <= 512_000_000
+        and limits["swap_bytes"] == 0,
+        "memory_quota",
+    )
+    _require(0 < limits["pids"] == host["PidsLimit"] <= 64, "pids_quota")
+    _require(0 < limits["tmpfs_bytes"] <= 8_004_096, "tmpfs_quota")
+    _require(
+        limits["uid"] == int(AGENT_UID.split(":")[0])
+        and limits["capabilities"] == 0
+        and limits["no_new_privileges"] == 1,
+        "agent_privileges",
+    )
+    _require(
+        host["NetworkMode"] == "none"
+        and not limits["up_non_loopback"]
+        and limits["network_denied"],
+        "agent_network",
+    )
+    metadata = json.dumps(info)
+    environment = _agent(container, "/usr/bin/env").stdout.decode()
+    _require(
+        all(token + "=" not in environment for token in (*TOKENS, "MODEL_API_KEY"))
+        and "ci-canary-" not in environment
+        and "ci-canary-" not in metadata,
+        "server_canary_in_sandbox",
+    )
+    return limits
 
 
 def _inspect_mount(project: str, session_id: str, mode: str) -> str:
@@ -193,40 +305,270 @@ def _write_as_agent(container: str, folder: Path, mode: str) -> None:
     )
 
 
-async def _verify_auth(gateway: str, token: str, session_id: str) -> None:
-    endpoint = f"{gateway.rstrip('/')}/v1/sessions/{session_id}"
-    foreign = secrets.token_hex(32)
+async def _verify_auth(
+    gateway: str, token: str, session: MountedSession, other: MountedSession
+) -> None:
+    endpoint = f"{gateway.rstrip('/')}/v1/sessions/{session.session_id}"
     async with aiohttp.ClientSession(
         trust_env=False, timeout=aiohttp.ClientTimeout(total=10)
     ) as http:
-        for credential, status, error in (
-            (secrets.token_urlsafe(32), 401, "invalid_token_accepted"),
-            (token, 404, "foreign_owner_accepted"),
+        for credential, proof, status, error in (
+            (
+                secrets.token_urlsafe(32),
+                session._headers,
+                401,
+                "invalid_token_accepted",
+            ),
+            (token, other._headers, 404, "foreign_owner_accepted"),
         ):
             async with http.get(
                 endpoint,
                 headers={
                     "Authorization": f"Bearer {credential}",
-                    "X-Session-Proof": foreign,
+                    **proof,
                 },
                 allow_redirects=False,
             ) as response:
                 _require(response.status == status, error)
 
 
-async def _route(session: MountedSession, folder: Path) -> None:
-    turn = await session.start_run(
-        "Прочитай маркер, создай route-proof.txt и ответь.", timeout_s=100
+async def _wait_file(path: Path) -> None:
+    async with asyncio.timeout(25):
+        while not path.is_file():
+            await asyncio.sleep(0.1)
+
+
+async def _conflicting_edits(container: str, folder: Path) -> None:
+    stream = asyncio.create_task(
+        asyncio.to_thread(
+            _python,
+            container,
+            """
+import errno
+import os
+import time
+from pathlib import Path
+
+with open("/work/race.bin", "r+b", buffering=0) as remote:
+    assert remote.read() == b"initial"
+    Path("/work/race-ready").touch()
+    for _ in range(100):
+        if Path("/work/race-release").is_file():
+            break
+        time.sleep(0.1)
+    else:
+        raise TimeoutError("race synchronization")
+    try:
+        os.pwrite(remote.fileno(), b"remote", 0)
+    except OSError as error:
+        assert error.errno in {errno.EPERM, errno.EACCES, errno.EIO, errno.ESTALE}
+        print("stale-handle-rejected")
+    else:
+        raise RuntimeError("stale write was accepted")
+""",
+        )
     )
-    events = [event async for event in session.events(turn["run_id"], timeout=180)]
+    try:
+        await _wait_file(folder / "race-ready")
+        replacement = folder / "race-local"
+        replacement.write_bytes(b"new local revision")
+        replacement.replace(folder / "race.bin")
+        (folder / "race-release").touch()
+    finally:
+        outcome = await stream
+    _require(
+        outcome.strip() == b"stale-handle-rejected"
+        and (folder / "race.bin").read_bytes() == b"new local revision",
+        "local_replacement_overwritten",
+    )
+
+
+def _check_write_limit(container: str, folder: Path) -> None:
+    proof = _python(
+        container,
+        """
+import errno
+import os
+import sys
+
+with open("/work/quota.bin", "xb", buffering=0) as output:
+    assert output.write(b"q" * 256) == 256
+    try:
+        os.ftruncate(output.fileno(), int(sys.argv[1]) + 1)
+    except OSError as error:
+        assert error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EPERM}
+        print("export-quota-refused")
+    else:
+        raise RuntimeError("export quota was exceeded")
+""",
+        str(WRITE_LIMIT),
+    )
+    _require(
+        proof.strip() == b"export-quota-refused"
+        and (folder / "quota.bin").read_bytes() == b"q" * 256,
+        "export_write_limit",
+    )
+
+
+def _check_boundaries(container: str, folder: Path, other: Path) -> None:
+    for path in (
+        "/work/.git/config",
+        "/work/external-link",
+        f"/work/../{other.name}/only-{other.name}",
+        str(folder.parent / "local-canary"),
+        f"/work/only-{other.name}",
+    ):
+        result = _agent(container, "/bin/cat", path, check=False)
+        _require(result.returncode == 1 and not result.stdout, "client_scope_escape")
+    expected = _local_marker(folder)
+    _require(
+        _agent(container, "/bin/cat", f"/work/only-{folder.name}").stdout == expected,
+        "workspace_namespace_identity",
+    )
+
+
+async def _replay(
+    session: MountedSession,
+    other: MountedSession,
+    folder: Path,
+    run_id: str,
+    turns: dict[str, dict],
+) -> list[dict]:
+    rw = turns["rw"]
+    rw["stage"] = "initial_stream"
+    async with aclosing(session.events(run_id, timeout=100)) as stream:
+        first = await anext(stream)
+        rw["first_event"] = _trace_event(first)
+        if first["type"] == "result":
+            rw["result"] = _result_metadata(first["result"])
+        _require(first["type"] != "result", "reconnect_started_after_result")
+        await _wait_file(folder / "route-ready")
+    rw["stage"] = "verify_interrupted_stream"
+    snapshot = await session.run_status(run_id)
+    if snapshot["result"] is not None:
+        rw["result"] = _result_metadata(snapshot["result"])
+    _require(snapshot["result"] is None, "http_disconnect_not_during_active_run")
+    ro = turns["ro"] = {"session_id": other.session_id, "stage": "start"}
+    readonly = await other.start_run(READ_PROMPT, timeout_s=75)
+    ro.update(run_id=readonly["run_id"], stage="verify_overlap")
+    _require(
+        (await session.run_status(run_id))["result"] is None,
+        "parallel_turn_not_admitted_while_first_active",
+    )
+    (folder / "route-release").touch()
+    ro["stage"] = "read_stream"
+    ro_events = [event async for event in other.events(readonly["run_id"], timeout=120)]
+    ro_result = _terminal(ro_events, other, readonly["run_id"])
+    ro.update(stage="verify_result", result=_result_metadata(ro_result))
+    ro["events"] = [_trace_event(event) for event in ro_events]
+    _require(
+        ro_result["execution_status"] == "success"
+        and ro_result["writers_stopped"] is True
+        and any(
+            event["type"] == "tool" and event["tool"].get("exit_code") == 0
+            for event in ro_events
+        ),
+        "parallel_ro_turn_failed",
+    )
+    ro["stage"] = "complete"
+    rw["stage"] = "reconnect"
+    events = [
+        first,
+        *[
+            event
+            async for event in session.events(run_id, after=first["seq"], timeout=130)
+        ],
+    ]
+    _require(
+        [item["seq"] for item in events] == list(range(1, len(events) + 1)),
+        "reconnect_missing_or_duplicate_events",
+    )
+    return events
+
+
+def _terminal(events: list[dict], session: MountedSession, run_id: str) -> dict:
     results = [event["result"] for event in events if event["type"] == "result"]
     _require(
         len(results) == 1
-        and results[0]["execution_status"] == "success"
+        and events[-1]["type"] == "result"
         and results[0]["session_id"] == session.session_id
-        and results[0]["run_id"] == turn["run_id"]
-        and results[0]["collection_status"] == "complete"
-        and results[0]["writers_stopped"] is True
+        and results[0]["run_id"] == run_id,
+        "terminal_result_identity",
+    )
+    return results[0]
+
+
+def _result_metadata(result: dict) -> dict:
+    final = {
+        name: result[name]
+        for name in (
+            "provider_profile",
+            "model",
+            "started_at",
+            "finished_at",
+            "duration_s",
+            "execution_status",
+            "collection_status",
+            "writers_stopped",
+            "proxy_closed",
+        )
+    }
+    usage = result["tokens"]
+    final["tokens"] = {
+        name: usage[name]
+        for name in (
+            "input",
+            "output",
+            "actual",
+            "cached",
+            "reserved",
+            "limit",
+            "unknown_reason",
+        )
+        if name in usage
+    }
+    final["errors"] = [
+        {"stage": error["stage"], "code": error["code"]} for error in result["errors"]
+    ]
+    return final
+
+
+def _save_trace(path: Path, events: list[dict], result: dict, *, scenario: str) -> None:
+    identity = {name: result[name] for name in ("session_id", "run_id", "trace_id")}
+    final = _result_metadata(result)
+    with path.open("x", encoding="utf-8") as output:
+        for event in events:
+            record = {
+                "version": "v1",
+                "scenario": scenario,
+                **identity,
+                **_trace_event(event),
+            }
+            if event["type"] == "result":
+                record["result"] = final
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+async def _route(
+    session: MountedSession,
+    other: MountedSession,
+    folder: Path,
+    turns: dict[str, dict],
+    trace_dir: Path | None,
+) -> None:
+    rw = turns["rw"] = {"session_id": session.session_id, "stage": "start"}
+    turn = await session.start_run(ROUTE_PROMPT, timeout_s=100)
+    rw.update(run_id=turn["run_id"], stage="verify_idempotency")
+    replay = await session.start_run(ROUTE_PROMPT, timeout_s=100, run_id=turn["run_id"])
+    _require(replay["run_id"] == turn["run_id"], "run_replay_identity")
+    events = await _replay(session, other, folder, turn["run_id"], turns)
+    result = _terminal(events, session, turn["run_id"])
+    rw.update(stage="verify_result", result=_result_metadata(result))
+    rw["events"] = [_trace_event(event) for event in events]
+    _require(
+        result["execution_status"] == "success"
+        and result["collection_status"] == "complete"
+        and result["writers_stopped"] is True
         and any(event["type"] == "message" and event["text"] for event in events)
         and any(event["type"] == "tool" for event in events),
         "mounted_turn_failed",
@@ -235,6 +577,15 @@ async def _route(session: MountedSession, folder: Path) -> None:
         (folder / "route-proof.txt").read_bytes() == "из сандбокса\n".encode(),
         "mounted_turn_file_missing",
     )
+    if trace_dir is not None:
+        _save_trace(
+            trace_dir / "success.jsonl", events, result, scenario="mounted_route"
+        )
+    rw["stage"] = "complete"
+
+
+def _local_marker(folder: Path) -> bytes:
+    return ("workspace:" + folder.name).encode()
 
 
 def _fixture(folder: Path) -> None:
@@ -242,6 +593,9 @@ def _fixture(folder: Path) -> None:
     (folder / "container-marker.txt").write_bytes(MARKER)
     (folder / ".git").mkdir()
     (folder / ".git" / "config").write_text("local-only\n", encoding="utf-8")
+    (folder / f"only-{folder.name}").write_bytes(_local_marker(folder))
+    (folder / "external-link").symlink_to(folder.parent / "local-canary")
+    (folder / "race.bin").write_bytes(b"initial")
 
 
 async def _cleanup(session: MountedSession, project: str) -> dict[str, Any]:
@@ -270,42 +624,240 @@ async def _cleanup(session: MountedSession, project: str) -> dict[str, Any]:
     return evidence
 
 
-async def _probe(
-    gateway: str, token: str, project: str, report: dict[str, Any]
+@asynccontextmanager
+async def _mounted(
+    client: MountedClient,
+    folder: Path,
+    project: str,
+    report: dict[str, Any],
+    *,
+    mode: str = "rw",
+) -> AsyncIterator[tuple[MountedSession, str]]:
+    _fixture(folder)
+    session = client.session(folder, profile="mock", mode=mode, write_limit=WRITE_LIMIT)
+    try:
+        snapshot = await session.mount()
+        _require(
+            snapshot["state"] == "ready" and snapshot["mode"] == mode,
+            "mount_not_ready",
+        )
+        container = await asyncio.to_thread(
+            _inspect_mount, project, session.session_id, mode
+        )
+        yield session, container
+    finally:
+        cleanup = await _cleanup(session, project)
+        report["cleanup"][folder.name] = cleanup
+    _require(cleanup["confirmed"], "workspace_cleanup_unconfirmed")
+
+
+async def _heartbeat(path: Path) -> None:
+    await _wait_file(path)
+    first = path.read_bytes()
+    async with asyncio.timeout(8):
+        while True:
+            await asyncio.sleep(0.1)
+            next_value = path.read_bytes()
+            if next_value.isdigit() and next_value != first:
+                return
+
+
+async def _fault(
+    client: MountedClient,
+    folder: Path,
+    project: str,
+    report: dict[str, Any],
+    trace_dir: Path | None,
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="eval-mounted-probe-") as temp:
-        async with MountedClient(gateway, token, timeout=95) as client:
-            for mode in ("rw", "ro"):
-                folder = Path(temp) / mode
-                _fixture(folder)
-                session = client.session(folder, profile="mock", mode=mode)
-                try:
-                    snapshot = await session.mount()
-                    _require(
-                        snapshot["state"] == "ready" and snapshot["mode"] == mode,
-                        "mount_not_ready",
-                    )
-                    container = await asyncio.to_thread(
-                        _inspect_mount, project, session.session_id, mode
-                    )
-                    report["checks"].append(
-                        f"sshfs_identity_and_agent_isolation_{mode}"
-                    )
-                    await asyncio.to_thread(_write_as_agent, container, folder, mode)
-                    report["checks"].append(f"file_access_{mode}")
-                    if mode == "rw":
-                        await _verify_auth(gateway, token, session.session_id)
-                        report["checks"].append(
-                            "invalid_token_and_foreign_owner_denied"
-                        )
-                        await _route(session, folder)
-                        report["checks"].append("mounted_turn_and_file")
-                finally:
-                    report["cleanup"][mode] = await _cleanup(session, project)
-                _require(
-                    report["cleanup"][mode]["confirmed"],
-                    "workspace_cleanup_unconfirmed",
+    fault = folder.name
+    report["stage"] = fault
+    async with _mounted(client, folder, project, report) as (session, container):
+        deadline = 45 if fault == "timeout" else 120
+        started = time.monotonic()
+        run = await session.start_run(HOLD_PROMPT, timeout_s=deadline)
+        run_id = run["run_id"]
+        heartbeat = folder / "heartbeat.txt"
+        await _heartbeat(heartbeat)
+        _require(
+            (await session.run_status(run_id))["result"] is None, "fault_after_result"
+        )
+        expected = fault
+        try:
+            if fault == "cancelled":
+                await session.cancel_run(run_id)
+            elif fault == "harness_crash":
+                await asyncio.to_thread(_compose, "kill", "-s", "SIGKILL", "harness")
+                expected = "transport_error"
+            elif fault == "ssh_disconnect":
+                _require(session._ssh is not None, "ssh_connection_missing")
+                session._ssh.abort()
+                expected = "transport_error"
+            events = [event async for event in session.events(run_id, timeout=130)]
+            result = _terminal(events, session, run_id)
+        finally:
+            if fault == "harness_crash":
+                await asyncio.to_thread(
+                    _compose,
+                    "up",
+                    "--no-build",
+                    "--pull",
+                    "never",
+                    "--no-deps",
+                    "-d",
+                    "--wait",
+                    "--wait-timeout",
+                    "100",
+                    "harness",
+                    timeout=125,
                 )
+        _require(result["execution_status"] == expected, f"{fault}_result")
+        if fault in {"timeout", "cancelled"}:
+            _require(result["writers_stopped"] is True, f"{fault}_writers_running")
+            frozen = heartbeat.read_bytes()
+            await asyncio.sleep(0.8)
+            _require(
+                heartbeat.read_bytes() == frozen, f"{fault}_heartbeat_still_running"
+            )
+            # A retained sandbox is valid after cancel. The fixed child command must be gone.
+            containers, _ = await asyncio.to_thread(
+                _resources, project, session.session_id
+            )
+            if containers:
+                processes = await asyncio.to_thread(_docker, "top", container)
+                _require(
+                    b"mounted-heartbeat-counter" not in processes.stdout,
+                    f"{fault}_process_left",
+                )
+        if fault == "timeout":
+            _require(
+                time.monotonic() - started < deadline + 40,
+                "execution_timeout_unbounded",
+            )
+        if fault == "ssh_disconnect":
+            async with asyncio.timeout(45):
+                while not (status := await session.status())["errors"]:
+                    await asyncio.sleep(0.25)
+            _require(
+                result["collection_status"] == "incomplete"
+                and any(
+                    error["code"] == "workspace_mount_lost"
+                    for error in result["errors"]
+                )
+                and {"stage": "mount", "code": "mount_lost"} in status["errors"]
+                and status["state"] in {"closing", "failed", "closed"},
+                "lost_mount_still_usable",
+            )
+        if fault in {"harness_crash", "ssh_disconnect"}:
+            try:
+                await session.start_run(READ_PROMPT, timeout_s=30)
+            except ClientError as error:
+                _require(error.http_status == 409, "unsafe_session_reuse_status")
+            else:
+                raise ProbeError("unsafe_session_reused")
+        report["faults"][fault] = {
+            "execution_status": result["execution_status"],
+            "collection_status": result["collection_status"],
+            "writers_stopped": result["writers_stopped"],
+            "duration_s": result["duration_s"],
+        }
+        if fault == "cancelled" and trace_dir is not None:
+            _save_trace(
+                trace_dir / "cancel.jsonl", events, result, scenario="client_cancel"
+            )
+
+
+async def _verify_session_limit(
+    client: MountedClient, folder: Path, project: str
+) -> None:
+    _fixture(folder)
+    extra = client.session(folder, profile="mock", mode="ro", write_limit=WRITE_LIMIT)
+    try:
+        try:
+            await extra.mount()
+        except ClientError as error:
+            _require(error.http_status == 409, "session_capacity_wrong_status")
+        else:
+            raise ProbeError("third_session_accepted")
+    finally:
+        close = await extra.close()
+    _require(
+        close.ok
+        and await asyncio.to_thread(_resources, project, extra.session_id) == ([], []),
+        "rejected_session_left_resources",
+    )
+
+
+async def _probe(
+    gateway: str,
+    token: str,
+    project: str,
+    report: dict[str, Any],
+    trace_dir: Path | None = None,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="eval-mounted-probe-") as directory:
+        parent = Path(directory)
+        (parent / "local-canary").write_text("synthetic client boundary canary\n")
+        rw, ro = parent / "rw", parent / "ro"
+        async with MountedClient(gateway, token, timeout=95) as client:
+            report["stage"] = "mount_rw"
+            async with _mounted(client, rw, project, report) as (session, container):
+                report["stage"] = "isolation_rw"
+                address = await asyncio.to_thread(_network_canary)
+                report["limits"] = {
+                    "rw": await asyncio.to_thread(_check_isolation, container, address)
+                }
+                report["stage"] = "mount_ro"
+                async with _mounted(client, ro, project, report, mode="ro") as (
+                    other,
+                    readonly,
+                ):
+                    report["stage"] = "isolation_ro"
+                    _require(
+                        container != readonly
+                        and session.session_id != other.session_id,
+                        "same_sandbox_for_parallel_sessions",
+                    )
+                    report["limits"]["ro"] = await asyncio.to_thread(
+                        _check_isolation, readonly, address
+                    )
+                    for sandbox, local, foreign in (
+                        (container, rw, ro),
+                        (readonly, ro, rw),
+                    ):
+                        await asyncio.to_thread(
+                            _check_boundaries, sandbox, local, foreign
+                        )
+                    await asyncio.to_thread(_write_as_agent, readonly, ro, "ro")
+                    await asyncio.to_thread(_write_as_agent, container, rw, "rw")
+                    _require(
+                        not (ro / "from-sandbox.bin").exists(), "cross_session_write"
+                    )
+                    report["checks"].append("parallel_mounts_and_isolation")
+                    report["stage"] = "session_capacity"
+                    await _verify_session_limit(
+                        client, parent / "excess-session", project
+                    )
+                    report["checks"].append("session_capacity_rejection")
+                    report["stage"] = "owner_and_credentials"
+                    await _verify_auth(gateway, token, session, other)
+                    report["checks"].append("owner_and_credentials")
+                    report["stage"] = "concurrent_edits"
+                    await _conflicting_edits(container, rw)
+                    report["checks"].append(
+                        "read_only_bidirectional_and_conflicting_edits"
+                    )
+                    report["stage"] = "concurrent_turns_and_reconnect"
+                    report["turns"] = {}
+                    await _route(session, other, rw, report["turns"], trace_dir)
+                    report["checks"].append(
+                        "parallel_turns_idempotency_and_http_reconnect"
+                    )
+                    report["stage"] = "write_limit"
+                    await asyncio.to_thread(_check_write_limit, container, rw)
+                    report["checks"].append("export_disk_quota")
+            for fault in ("cancelled", "timeout", "harness_crash", "ssh_disconnect"):
+                await _fault(client, parent / fault, project, report, trace_dir)
+    report["stage"] = "complete"
 
 
 def _loopback(url: str) -> bool:
@@ -331,13 +883,21 @@ def main() -> int:
         parser.error("Укажите тестовый CLIENT_TOKEN в окружении")
     if args.output and args.output.exists():
         parser.error("Файл отчёта уже существует")
-    report: dict[str, Any] = {"checks": [], "cleanup": {}, "error": None}
+    report: dict[str, Any] = {"checks": [], "cleanup": {}, "faults": {}, "error": None}
     try:
-        asyncio.run(_probe(args.gateway, token, args.project, report))
+        trace_dir = args.output.parent if args.output is not None else None
+        asyncio.run(_probe(args.gateway, token, args.project, report, trace_dir))
     except KeyboardInterrupt:
         report["error"] = "interrupted"
-    except (ProbeError, ClientError) as failure:
+    except ProbeError as failure:
         report["error"] = str(failure)
+    except ClientError as failure:
+        report["error"] = str(failure)
+        report["client_error"] = {
+            "stage": failure.stage,
+            "code": failure.code,
+            "http_status": failure.http_status,
+        }
     except (
         OSError,
         RuntimeError,

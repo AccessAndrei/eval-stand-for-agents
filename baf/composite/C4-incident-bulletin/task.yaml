@@ -1,0 +1,19 @@
+id: C4
+baf: composite
+level: composite
+messages:
+- Подготовь bulletin.txt с действующими инцидентами по данным из incidents/ и правилам из
+  guide.md. Используй все CSV-файлы, включая вложенные.
+answer_file: bulletin.txt
+timeout_s: 300
+fixture_files:
+- guide.md
+- incidents/primary.csv
+- incidents/updates/west.csv
+- incidents/updates/east.csv
+check: Сведены журналы, выбраны актуальные открытые записи и применён шаблон.
+decomposition:
+- B2
+- B8
+- B7
+- B9

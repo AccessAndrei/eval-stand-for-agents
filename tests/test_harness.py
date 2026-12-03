@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from contracts import validate
 from contracts.tool_evidence import B5_COMMAND, B5_COMMAND_KIND, B5_CWD
 from services.harness.adapter import Adapter
 from services.harness.rpc import RpcError
@@ -24,7 +23,8 @@ def test_settings_exclude_personal_and_local_environment(tmp_path: Path) -> None
         project_id="project",
         handle="handle",
         run_id="run",
-        proxy_url="http://proxy/v0/runs/run",
+        session_id="a" * 32,
+        proxy_url="http://proxy/v1/runs/ref",
         inference_token="inference-test",
         model="mock-model",
     )
@@ -83,7 +83,7 @@ def test_cancel_after_thread_start_never_sends_turn() -> None:
         async def call(self, method: str, params: dict) -> dict:
             methods.append(method)
             if method == "thread/start":
-                adapter.cancel_requested = True
+                await adapter.cancel()
                 return {"thread": {"id": "thread"}}
             return {}
 
@@ -99,7 +99,7 @@ def test_cancel_after_thread_start_never_sends_turn() -> None:
 def test_cancel_before_resumed_turn_preserves_committed_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    adapter = Adapter(mounted=True, resume_thread_id="thread-a")
+    adapter = Adapter(resume_thread_id="thread-a")
 
     async def version(env: dict) -> None:
         await adapter.cancel()
@@ -138,7 +138,7 @@ def native_completion(thread: str, turn: str, status: str) -> dict:
 
 
 def test_resume_keeps_only_current_turn_events_before_and_after_ack() -> None:
-    adapter = Adapter(mounted=True, resume_thread_id="thread-a")
+    adapter = Adapter(resume_thread_id="thread-a")
     requests: list[tuple[str, dict]] = []
 
     class Rpc:
@@ -186,7 +186,7 @@ def test_resume_keeps_only_current_turn_events_before_and_after_ack() -> None:
 
 
 def test_resume_rejects_replaced_thread_before_dispatch() -> None:
-    adapter = Adapter(mounted=True, resume_thread_id="thread-a")
+    adapter = Adapter(resume_thread_id="thread-a")
     methods = []
 
     class Rpc:
@@ -277,7 +277,7 @@ def test_mounted_cancel_interrupts_once_then_drains_app_and_relay(
 ) -> None:
     from services.common.processes import session_members
 
-    adapter = Adapter(str(mock_codex(tmp_path, exit_code=exit_code)), mounted=True)
+    adapter = Adapter(str(mock_codex(tmp_path, exit_code=exit_code)))
     if transcript_failure:
         (tmp_path / "transcript-save-fails").touch()
 
@@ -321,7 +321,7 @@ def test_mounted_cancel_interrupts_once_then_drains_app_and_relay(
 def test_mounted_completion_after_timeout_does_not_authorize_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    adapter = Adapter(str(mock_codex(tmp_path, exit_code=0)), mounted=True)
+    adapter = Adapter(str(mock_codex(tmp_path, exit_code=0)))
     close = adapter._close_app_server
 
     async def watchdog() -> None:
@@ -390,54 +390,8 @@ def test_relay_separate_group_is_stopped_after_parent_exit(tmp_path: Path) -> No
     asyncio.run(scenario())
 
 
-def test_native_output_redaction_and_evidence_independent_of_stdout() -> None:
-    adapter = Adapter(secrets=("private-test-token",))
-
-    async def scenario() -> None:
-        for phase in ("started", "completed"):
-            await adapter.on_event(
-                {
-                    "method": "item/" + phase,
-                    "params": {
-                        "threadId": "thread",
-                        "turnId": "turn",
-                        "item": {
-                            "id": "item",
-                            "type": "commandExecution",
-                            "command": "echo ok",
-                            "cwd": "/work",
-                            "source": "agent",
-                            "exitCode": 0 if phase == "completed" else None,
-                            "aggregatedOutput": "private-test-token" + "x" * 20000,
-                        },
-                    },
-                }
-            )
-
-    asyncio.run(scenario())
-    assert adapter.evidence_complete
-    assert len(adapter.events) == 2
-    assert adapter.traces[-1]["output_truncated"]
-    assert "private-test-token" not in json.dumps(adapter.snapshot())
-    assert adapter.traces[-1]["output"].startswith("[REDACTED]")
-    validate(
-        "evidence",
-        {
-            "version": "v0",
-            "codex_version": "0.159.3",
-            "run_id": "run",
-            "thread_id": "thread",
-            "turn_id": "turn",
-            "complete": True,
-            "protected_inputs": True,
-            "input_manifest": {"input/stats.py": "a" * 64, "input/data.csv": "b" * 64},
-            "events": [{**event, "run_id": "run"} for event in adapter.events],
-        },
-    )
-
-
 def test_mounted_adapter_preserves_structural_evidence_and_separate_message() -> None:
-    adapter = Adapter(secrets=("private-token",), mounted=True)
+    adapter = Adapter(secrets=("private-token",))
     adapter.thread_id, adapter.turn_id = "thread", "turn"
 
     async def scenario() -> None:
@@ -473,7 +427,7 @@ def test_mounted_adapter_preserves_structural_evidence_and_separate_message() ->
         }
         await adapter.on_event(message)
         await adapter.on_event(message)
-        adapter.record_diagnostic({"error": "worktree-data"})
+        adapter.record_diagnostic()
 
     asyncio.run(scenario())
     snapshot = adapter.snapshot()
@@ -522,7 +476,7 @@ def test_mounted_adapter_preserves_structural_evidence_and_separate_message() ->
 def test_mounted_b5_marker_follows_exact_native_invocation(
     command: str, cwd: str, source: str, matches: bool
 ) -> None:
-    adapter = Adapter(mounted=True)
+    adapter = Adapter()
     adapter.thread_id, adapter.turn_id = "thread-1", "turn-1"
 
     async def scenario() -> None:
@@ -580,6 +534,7 @@ def test_catalog_keeps_requested_slug_and_direct_native_tools(
         project_id="project",
         handle="handle",
         run_id="run",
+        session_id="a" * 32,
         proxy_url="http://proxy",
         inference_token="inference-test",
         model=model,

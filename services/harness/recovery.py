@@ -22,23 +22,16 @@ from typing import Callable
 from jsonschema import Draft202012Validator
 
 from contracts import schema
+from services.common.storage import sync_directory
 from services.harness.settings import ROUTING_FILES, VERSION
 
 OWNER_ENV = "EVAL_STAND_ATTEMPT_OWNER"
 MAX_RECEIPT = 1_048_576
-_ID = Draft202012Validator(schema("launch")["$defs"]["id"])
+_ID = Draft202012Validator(schema("lookup")["$defs"]["id"])
 
 
 class RecoveryError(RuntimeError):
     """Код без argv, окружения и содержимого настроек."""
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _atomic(path: Path, raw: bytes) -> None:
@@ -52,7 +45,7 @@ def _atomic(path: Path, raw: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        _sync_directory(path.parent)
+        sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -182,7 +175,7 @@ class HarnessRecovery:
             for directory in (self.session_homes, self.closed_sessions):
                 directory.mkdir(mode=0o700, exist_ok=True)
                 _private(directory, self.uid, True)
-            _sync_directory(self.state)
+            sync_directory(self.state)
         if not 0 < per_attempt_s <= 30 or not 0 < startup_s <= 90:
             raise RecoveryError("invalid_recovery_timeout")
         self.proc_root = proc_root
@@ -252,13 +245,6 @@ class HarnessRecovery:
         except OSError:
             raise RecoveryError("recovery_storage_failed") from None
 
-    def attempt_home(self, run_id: str, *, mounted: bool = False) -> Path:
-        _valid_id(run_id)
-        root = self.mounted_state if mounted else self.state
-        if root is None:
-            raise RecoveryError("mounted_home_unavailable")
-        return root / run_id
-
     def session_home(self, session_id: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", session_id):
             raise RecoveryError("invalid_session_id")
@@ -301,55 +287,44 @@ class HarnessRecovery:
                 raise RecoveryError("harness_cleanup_unconfirmed")
         if exists:
             shutil.rmtree(home)
-            _sync_directory(home.parent)
+            sync_directory(home.parent)
 
     def _record_home(self, record: dict) -> Path:
         if record.get("shared_home"):
             return self.session_home(record["session_id"])
-        return self.attempt_home(record["run_id"], mounted=record["version"] == "v1")
+        # Очистка зарегистрированных попыток из прежних версий после обновления.
+        root = self.mounted_state if record["version"] == "v1" else self.state
+        if root is None:
+            raise RecoveryError("mounted_home_unavailable")
+        return root / record["run_id"]
 
     def begin_attempt(
-        self,
-        run_id: str,
-        home: Path | None = None,
-        *,
-        mounted: tuple[str, str] | None = None,
+        self, run_id: str, home: Path, *, mounted: tuple[str, str]
     ) -> dict[str, str]:
-        expected = (
-            self.session_home(mounted[0]) if mounted else self.attempt_home(run_id)
-        )
-        if home is not None and home.absolute() != expected:
+        session_id, fingerprint = mounted
+        expected = self.session_home(session_id)
+        if home.absolute() != expected:
             raise RecoveryError("unexpected_attempt_home")
         if self._load(run_id) is not None:
             raise RecoveryError("attempt_already_registered")
-        if mounted is None:
+        if expected.exists() or expected.is_symlink():
             _private(expected, self.uid, True)
-            for name in ("config.toml", "environments.toml"):
-                _private(expected / name, self.uid, False)
-        elif expected.exists() or expected.is_symlink():
-            _private(expected, self.uid, True)
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            raise RecoveryError("invalid_recovery_receipt")
+        if self.session_closed(session_id):
+            raise RecoveryError("harness_session_closed")
         nonce = secrets.token_hex(32)
         record = {
-            "version": "v0",
+            "version": "v1",
+            "session_id": session_id,
+            "request_fingerprint": fingerprint,
+            "shared_home": True,
             "run_id": run_id,
             "owner_nonce": nonce,
             "phase": "registered",
             "snapshot": None,
             "cleanup_error": None,
         }
-        if mounted is not None:
-            session_id, fingerprint = mounted
-            _valid_id(session_id)
-            if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
-                raise RecoveryError("invalid_recovery_receipt")
-            if self.session_closed(session_id):
-                raise RecoveryError("harness_session_closed")
-            record.update(
-                version="v1",
-                session_id=session_id,
-                request_fingerprint=fingerprint,
-                shared_home=True,
-            )
         self._write(record)
         return {OWNER_ENV: nonce}
 
@@ -539,10 +514,10 @@ class HarnessRecovery:
                 if record.get("shared_home"):
                     for name in ROUTING_FILES:
                         (home / name).unlink(missing_ok=True)
-                    _sync_directory(home)
+                    sync_directory(home)
                 else:
                     shutil.rmtree(home)
-            _sync_directory(home.parent)
+            sync_directory(home.parent)
             if any(
                 process.matching or process.foreign_home
                 for process in self._scan(home, record["owner_nonce"], deadline)

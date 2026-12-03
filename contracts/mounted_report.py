@@ -9,7 +9,12 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 
-from .validation import ContractError, _validate_tokens
+from .validation import (
+    ContractError,
+    _require,
+    _validate_tokens,
+    validate_course_model_status,
+)
 
 _CHECKED = {"passed", "failed", "checker_error"}
 _EVALUATED = {"passed", "failed"}
@@ -32,11 +37,6 @@ def _validator() -> Draft202012Validator:
     return Draft202012Validator(
         report, registry=registry, format_checker=FormatChecker()
     )
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ContractError(message)
 
 
 def _timestamp(value: str) -> datetime:
@@ -95,6 +95,20 @@ def _check_result(row: dict[str, Any], profile: str) -> None:
             ),
             "Доказательства не подтверждены для этой попытки",
         )
+
+
+def writes_finished(row: dict[str, Any]) -> bool:
+    """Можно читать дерево локальной попытки, даже если удаление ресурса не удалось."""
+    result, cleanup = row["result"], row["cleanup"]
+    return (
+        result is not None
+        and result["writers_stopped"]
+        and result["collection_status"] == "complete"
+        and cleanup is not None
+        and cleanup["export_drained"]
+        and cleanup["tunnel_closed"]
+        and cleanup["server_status"] in {"success", "failed"}
+    )
 
 
 def _check_row(row: dict[str, Any], profile: str) -> None:
@@ -163,14 +177,7 @@ def _check_row(row: dict[str, Any], profile: str) -> None:
         )
     if row["files_status"] == "confirmed":
         _require(
-            result is not None
-            and result["writers_stopped"]
-            and result["collection_status"] == "complete"
-            and cleanup is not None
-            and cleanup["export_drained"]
-            and cleanup["tunnel_closed"]
-            and cleanup["server_status"] in {"success", "failed"}
-            and row["artifact_path"] is not None,
+            writes_finished(row) and row["artifact_path"] is not None,
             "Рабочая папка подтверждена без барьера записи",
         )
     if checked:
@@ -196,6 +203,126 @@ def _succeeded(row: dict[str, Any]) -> bool:
     )
 
 
+def quality_totals(rows: list[dict[str, Any]]) -> dict[str, int | bool]:
+    evaluated = sum(row["checker_status"] in _EVALUATED for row in rows)
+    return {
+        "evaluated": evaluated,
+        "wrong_answers": sum(row["checker_status"] == "failed" for row in rows),
+        "technical_skips": len(rows) - evaluated,
+        "success": all(map(_succeeded, rows)),
+    }
+
+
+def smoke_totals(rows: list[dict[str, Any]]) -> dict[str, int | bool]:
+    statuses = [row["smoke_status"] for row in rows]
+    return {
+        "evaluated": 0,
+        "wrong_answers": 0,
+        "technical_skips": sum(
+            status in {"technical_skip", "not_run"} for status in statuses
+        ),
+        "success": all(status == "passed" for status in statuses),
+    }
+
+
+def _check_smoke(row: dict[str, Any]) -> None:
+    status = row["smoke_status"]
+    _require(
+        row["checker_status"] == "not_run" and row["checker_reason"] is None,
+        "Отчёт smoke содержит вердикт оценки качества",
+    )
+    _require(
+        (status == "not_run") == (row["run_id"] is None),
+        "Исход smoke не соответствует наличию попытки",
+    )
+    _require(
+        (status == "passed") == (row["skip_reason"] is None),
+        "Исход smoke не соответствует причине пропуска или ошибки",
+    )
+    if status in {"passed", "failed"}:
+        _require(
+            row["files_status"] == "confirmed"
+            and row["cleanup_status"] == "success"
+            and not row["errors"],
+            "Исход smoke указан без подтверждения файлов и очистки",
+        )
+    if status == "passed":
+        result = row["result"]
+        _require(
+            result is not None
+            and result["execution_status"] == "success"
+            and not result["errors"],
+            "Успешный smoke требует корректного завершения запуска",
+        )
+
+
+def validate_course_model_evidence(evidence: Any) -> None:
+    """Проверить структуру переданных оператором данных о рейтинге."""
+    validator = _validator()
+    facts = validator.schema["$defs"]["course_model_evidence"]
+    _require(
+        validator.evolve(schema=facts).is_valid(evidence),
+        "Нужны версия модели, индекс, дата, тип сравнения и два источника рейтинга",
+    )
+    _timestamp(evidence["checked_at"])
+    try:
+        json.dumps(evidence, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError) as error:
+        raise ContractError("Некорректные данные о рейтинге") from error
+
+
+def course_model_status(
+    rows: list[dict[str, Any]], evidence: dict[str, Any] | None
+) -> dict[str, Any]:
+    if evidence is None:
+        return {
+            "status": "unconfirmed",
+            "model_version": None,
+            "intelligence_index": None,
+            "checked_at": None,
+            "reason": "Версия модели, рейтинг и дата проверки допуска не подтверждены",
+        }
+    results = [
+        row["result"]
+        for row in rows
+        if row["result"] and row["result"].get("provider_snapshot") is not None
+    ]
+    models = {result["model"] for result in results}
+    observed_models = {
+        result["observed_model"] for result in results if "observed_model" in result
+    }
+    model_errors = {error["code"] for result in results for error in result["errors"]}
+    if (
+        len(models) > 1
+        or len(observed_models) > 1
+        or "model_version_changed" in model_errors
+    ):
+        reason = "В наборе использованы разные версии модели"
+    elif "invalid_provider_model" in model_errors:
+        reason = "Провайдер вернул некорректный идентификатор модели"
+    elif evidence["intelligence_index"] < evidence["baseline_intelligence_index"]:
+        reason = "Индекс указанной модели ниже значения DeepSeek Flash на дату проверки"
+    elif observed_models and observed_models != {evidence["model_version"]}:
+        reason = "Версия модели из рейтинга не совпадает с моделью прогона"
+    elif evidence["comparison"] == "model_upper_bound":
+        reason = "Известна только верхняя граница индекса модели"
+    elif not any(
+        result["provider_snapshot"]["auth"] == "api_key"
+        and result["execution_status"] == "success"
+        and (result["tokens"]["output"] or 0) > 0
+        and result.get("observed_model") == evidence["model_version"]
+        for result in results
+    ):
+        reason = "Нет успешной попытки API с подтверждённой версией модели из рейтинга"
+    else:
+        reason = None
+    return {
+        **evidence,
+        "status": "unconfirmed" if reason else "confirmed",
+        "reason": reason,
+    }
+
+
 def validate_mounted_report(report: Any) -> None:
     """Проверить JSON и согласованность попыток с итоговыми счётчиками."""
     try:
@@ -217,34 +344,37 @@ def validate_mounted_report(report: Any) -> None:
             len(set(values)) == len(values), "Повторяющиеся идентификаторы попыток"
         )
     cleanup_failed = False
+    smoke = report.get("mode") == "smoke"
     for row in rows:
         _require(
             not cleanup_failed or row["run_id"] is None,
             "Новая попытка запущена после ошибки очистки",
         )
         _check_row(row, report["provider_profile"])
+        if smoke:
+            _check_smoke(row)
         cleanup_failed |= row["cleanup_status"] == "failed"
-    evaluated = sum(row["checker_status"] in _EVALUATED for row in rows)
-    _require(report["evaluated"] == evaluated, "Неверное число оценённых ответов")
-    _require(
-        report["wrong_answers"]
-        == sum(row["checker_status"] == "failed" for row in rows),
-        "Неверное число неправильных ответов",
-    )
-    _require(
-        report["technical_skips"] == len(rows) - evaluated, "Неверное число пропусков"
-    )
-    _require(report["success"] == all(map(_succeeded, rows)), "Неверный итог набора")
+    totals = smoke_totals(rows) if smoke else quality_totals(rows)
+    if report.get("interrupted"):
+        totals["success"] = False
+    for field, expected in totals.items():
+        _require(report[field] == expected, f"Неверное значение поля отчёта {field}")
     model = report["course_model_status"]
     if model["checked_at"] is not None:
         _timestamp(model["checked_at"])
-    if model["status"] == "confirmed":
+    validate_course_model_status(model)
+    if "source" in model:
+        _require(not smoke, "Допуск модели относится к прогону качества")
+        evidence = {
+            key: value
+            for key, value in model.items()
+            if key not in {"reason", "status"}
+        }
         _require(
-            all(
-                model[field] is not None
-                for field in ("model_version", "intelligence_index", "checked_at")
-            ),
-            "Допуск модели не подтверждён данными",
+            course_model_status(rows, evidence)["status"] == model["status"],
+            "Статус допуска модели расходится с результатами набора",
         )
-    else:
-        _require(model["reason"] is not None, "Неподтверждённый допуск требует причины")
+        _require(
+            model["status"] != "confirmed" or model["reason"] is None,
+            "Подтверждённый допуск содержит причину отказа",
+        )

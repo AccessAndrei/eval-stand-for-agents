@@ -132,7 +132,7 @@ class _Chat:
                 if event_type == "message":
                     self.notify("chat", f"\nАгент: {event['text']}\n")
                 elif event_type == "result":
-                    self._finish(event["result"])
+                    await self._finish(event["result"])
                     return
                 elif event_type == "tool":
                     tool = event["tool"]
@@ -147,33 +147,32 @@ class _Chat:
                     self.notify("log", f"{subject} {action}{details}.")
             self.notify("paused", "Поток прервался до получения итога.")
         except Exception as error:
-            if getattr(error, "code", None) == "history_unavailable":
-                oldest = getattr(error, "earliest_seq", None)
-                message = "Часть событий недоступна."
-                if type(oldest) is int and oldest > self._cursor:
-                    self._cursor = oldest - 1
-                    message += f" Первый доступный номер - {oldest}."
-                self.notify("log", message)
-                try:
-                    status = await session.run_status(run_id)
-                except Exception as status_error:
-                    self.notify("paused", _error("stream", status_error))
-                else:
-                    result = status.get("result")
-                    if status.get("state") == "terminal" and isinstance(result, dict):
-                        self._finish(result)
-                    else:
-                        self.notify(
-                            "paused",
-                            "Запуск продолжается. Доступную часть потока можно возобновить.",
-                        )
-            else:
+            if getattr(error, "code", None) != "history_unavailable":
                 self.notify("paused", _error("stream", error))
+                return
+            oldest = getattr(error, "earliest_seq", None)
+            message = "Часть событий недоступна."
+            if type(oldest) is int and oldest > self._cursor:
+                self._cursor = oldest - 1
+                message += f" Первый доступный номер - {oldest}."
+            self.notify("log", message)
+            try:
+                status = await session.run_status(run_id)
+            except Exception as status_error:
+                self.notify("paused", _error("stream", status_error))
+                return
+            result = status.get("result")
+            if status.get("state") == "terminal" and isinstance(result, dict):
+                await self._finish(result)
+            else:
+                self.notify(
+                    "paused",
+                    "Запуск продолжается. Доступную часть потока можно возобновить.",
+                )
         finally:
             self._task = None
 
-    def _finish(self, result: dict[str, Any]) -> None:
-        self._run_id = None
+    def _log_outcome(self, result: dict[str, Any]) -> str:
         code = result.get("execution_status")
         message = (
             RESULTS.get(code, "неизвестный исход")
@@ -181,7 +180,23 @@ class _Chat:
             else "неизвестный исход"
         )
         self.notify("log", f"Исход запуска - {message}.")
-        self.notify("ready", f"Запуск завершён ({message}).")
+        return message
+
+    async def _finish(self, result: dict[str, Any]) -> None:
+        self._run_id = None
+        message = self._log_outcome(result)
+        if result.get("continuation_ready") is False:
+            if any(
+                error.get("code") == "workspace_mount_lost"
+                for error in result.get("errors", [])
+            ):
+                self.notify("log", "Связь с рабочей папкой потеряна.")
+            if await self._release():
+                self.notify("disconnected", f"Сессия закрылась ({message}).")
+            else:
+                self.notify("cleanup_failed", "Освобождение сессии не подтверждено.")
+        else:
+            self.notify("ready", f"Запуск завершён ({message}).")
 
     async def cancel(self) -> None:
         if self._session is None or self._run_id is None:
@@ -209,7 +224,7 @@ class _Chat:
 
     async def _close_session(self) -> bool:
         session, self._session = self._session, None
-        self._run_id = None
+        run_id, self._run_id = self._run_id, None
         ok = True
         try:
             if session is not None:
@@ -217,6 +232,17 @@ class _Chat:
                     ok = (await session.close()).ok
         except Exception:
             ok = False
+        if session is not None and run_id is not None:
+            try:
+                async with asyncio.timeout(5):
+                    if isinstance(
+                        result := (await session.run_status(run_id)).get("result"), dict
+                    ):
+                        self._log_outcome(result)
+                    else:
+                        self.notify("log", "Итог запуска пока не подтверждён.")
+            except Exception as error:
+                self.notify("log", _error("stream", error))
         try:
             async with asyncio.timeout(5):
                 await self._client.aclose()
@@ -236,8 +262,8 @@ class _Window:
         self.root.minsize(680, 520)
         self._messages: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
+        self._stop = asyncio.Event()
+        threading.Thread(target=self._run_loop, daemon=True).start()
         self._chat = _Chat(lambda kind, text: self._messages.put((kind, text)))
         self._state = "disconnected"
         self._exit = False
@@ -320,17 +346,8 @@ class _Window:
         self.root.after(40, self._receive)
 
     def _run_loop(self) -> None:
-        asyncio.set_event_loop(self._loop)
-        try:
-            self._loop.run_forever()
-        finally:
-            tasks = asyncio.all_tasks(self._loop)
-            for task in tasks:
-                task.cancel()
-            self._loop.run_until_complete(
-                asyncio.gather(*tasks, return_exceptions=True)
-            )
-            self._loop.close()
+        with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
+            runner.run(self._stop.wait())
 
     def _submit(self, work: Coroutine[Any, Any, None]) -> None:
         asyncio.run_coroutine_threadsafe(work, self._loop)
@@ -385,7 +402,7 @@ class _Window:
     def _quit(self) -> None:
         self._exit = True
         if self._state == "disconnected":
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop.call_soon_threadsafe(self._stop.set)
             self.root.destroy()
         elif self._state != "disconnecting":
             self._disconnect()

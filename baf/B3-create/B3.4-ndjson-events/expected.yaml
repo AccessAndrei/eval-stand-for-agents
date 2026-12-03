@@ -1,0 +1,11 @@
+events.ndjson:
+  format: ndjson
+  value:
+  - id: '001'
+    message: Сервер "Восток" готов
+  - id: '002'
+    message: 'начало
+
+      конец'
+  - id: '003'
+    message: путь C:\temp

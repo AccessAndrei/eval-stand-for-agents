@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -39,22 +40,66 @@ async def _main(arguments: argparse.Namespace, token: str) -> int:
             arguments.directory, profile=arguments.profile, mode=arguments.mode
         )
         result = None
+        run_id = None
+        cancelled = False
         try:
             mounted = await session.mount()
             _print_event({"type": "session", "session": mounted})
-            run = await session.start_run(
+            run_id = secrets.token_hex(16)
+            await session.start_run(
                 arguments.prompt,
                 timeout_s=arguments.timeout_s,
                 task_id=arguments.task_id,
+                run_id=run_id,
             )
             async for event in session.events(
-                run["run_id"], timeout=arguments.timeout_s + client.timeout
+                run_id, timeout=arguments.timeout_s + client.timeout
             ):
                 _print_event(event)
                 if event["type"] == "result":
                     result = event["result"]
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except ClientError as error:
+            if error.code == "history_unavailable":
+                _print_event(
+                    {
+                        "type": "history_unavailable",
+                        "earliest_seq": error.earliest_seq,
+                        "run_status": error.run_status,
+                    }
+                )
+            raise
         finally:
             report = await session.close()
+            if cancelled and result is None and run_id is not None:
+                try:
+                    async with asyncio.timeout(5):
+                        status = await session.run_status(run_id)
+                except (ClientError, TimeoutError):
+                    status = {}
+                terminal = status.get("result")
+                if (
+                    status.get("state") == "terminal"
+                    and isinstance(terminal, dict)
+                    and type(terminal.get("last_seq")) is int
+                ):
+                    _print_event(
+                        {
+                            "type": "result",
+                            "seq": terminal["last_seq"],
+                            "result": terminal,
+                        }
+                    )
+                else:
+                    _print_event(
+                        {
+                            "type": "run_outcome_unconfirmed",
+                            "session_id": session.session_id,
+                            "run_id": run_id,
+                        }
+                    )
             _print_event(
                 {
                     "type": "session_closed",

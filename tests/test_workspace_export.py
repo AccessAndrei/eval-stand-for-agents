@@ -9,8 +9,10 @@ from typing import Any
 import asyncssh
 import pytest
 
+from baf.runner.mounted_batch import TRACE_RESERVE_BYTES, _spend_work_capacity
 from client import export as export_module
 from client.export import WorkspaceExport
+from services.common.storage import Storage, StorageBudgetExceeded
 
 
 def public_key(private_key: asyncssh.SSHKey) -> str:
@@ -167,6 +169,43 @@ def test_write_limit_covers_sparse_extensions_rewrites_and_new_objects(
 
     asyncio.run(run())
     assert target.read_bytes() == b"XY\0\0\0end"
+
+
+def test_sftp_transfers_exact_fit_reserve_on_write_and_growth(tmp_path: Path) -> None:
+    limit = TRACE_RESERVE_BYTES + 8
+    storage = Storage(tmp_path, limit)
+    reserve = storage.reserve("attempt", limit)
+    root = tmp_path / "work"
+    root.mkdir()
+
+    async def run() -> None:
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        async with WorkspaceExport(
+            root,
+            mode="rw",
+            write_limit=8,
+            spend_write=lambda size: _spend_work_capacity(storage, reserve, size),
+        ) as export:
+            await export.start(public_key(key))
+            async with (
+                await connect(export, key) as ssh,
+                ssh.start_sftp_client() as sftp,
+                sftp.open("answer", "w+b") as answer,
+            ):
+                await answer.write(b"ok", offset=4)
+                assert reserve.stat().st_size == TRACE_RESERVE_BYTES + 2
+                assert storage.used() == limit
+                with pytest.raises(StorageBudgetExceeded):
+                    Storage(tmp_path, limit).reserve("competitor", 1)
+                await answer.setstat(asyncssh.SFTPAttrs(size=8))
+                assert reserve.stat().st_size == TRACE_RESERVE_BYTES
+                assert storage.used() == limit
+                with pytest.raises(asyncssh.SFTPError, match="лимит"):
+                    await answer.setstat(asyncssh.SFTPAttrs(size=9))
+            assert await export.close()
+
+    asyncio.run(run())
+    assert (root / "answer").read_bytes() == b"\0\0\0\0ok\0\0"
 
 
 def test_stale_handle_after_local_replace_cannot_write_to_old_inode(

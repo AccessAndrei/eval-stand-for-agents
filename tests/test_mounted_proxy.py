@@ -56,10 +56,9 @@ async def _infer(
     *,
     model: str = "mock-codex",
     text: str = "",
-    version: str = "v1",
 ) -> ClientResponse:
     return await client.post(
-        f"/{version}/runs/{ref}/responses",
+        f"/v1/runs/{ref}/responses",
         headers={"Authorization": "Bearer " + grant},
         json={
             "model": model,
@@ -69,7 +68,7 @@ async def _infer(
     )
 
 
-def test_reference_and_binding_are_single_owner_across_versions_and_restart(
+def test_reference_and_binding_are_single_owner_across_restart(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
@@ -98,7 +97,6 @@ def test_reference_and_binding_are_single_owner_across_versions_and_restart(
                     ("/v1/runs/opaque-a", _binding(run_id=RUN_B)),
                     ("/v1/runs/opaque-a", _binding(profile="mock-alt")),
                     ("/v1/runs/opaque-unbound", _binding()),
-                    ("/v0/runs/opaque-a", {"provider_profile": "mock"}),
                 ):
                     assert (
                         await client.post(route, headers=AUTH, json=body)
@@ -108,28 +106,10 @@ def test_reference_and_binding_are_single_owner_across_versions_and_restart(
                     await client.get("/v0/runs/opaque-a", headers=AUTH)
                 ).status == 404
                 assert (
-                    await _infer(client, "opaque-a", old, version="v0")
-                ).status == 401
-                legacy_path = "/v0/runs/legacy-ref"
-                assert (
                     await client.post(
-                        legacy_path, headers=AUTH, json={"provider_profile": "mock"}
+                        "/v0/runs/opaque-a", headers=AUTH, json=_binding()
                     )
-                ).status == 200
-                assert (
-                    await client.post(
-                        "/v1/runs/legacy-ref", headers=AUTH, json=_binding(run_id=RUN_B)
-                    )
-                ).status == 409
-                foreign_close = await client.post(
-                    "/v1/runs/legacy-ref/close", headers=AUTH
-                )
-                assert (
-                    foreign_close.status == 404
-                    and foreign_close.content_type != "application/json"
-                )
-                legacy = await client.get(legacy_path, headers=AUTH)
-                assert (await legacy.json())["closed"] is False
+                ).status == 404
                 observed = await client.get("/v1/runs/opaque-a", headers=AUTH)
                 assert "inference_token" not in await observed.json()
                 reply = await _infer(client, "opaque-a", old)
@@ -183,7 +163,13 @@ def test_new_turn_counts_inputs_and_outputs_independently_and_denies_stale_grant
             )
             return web.Response(
                 body=encode_event(
-                    {"type": "response.completed", "response": {"usage": detail}}
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "model": "api-test-model-2026-11-21",
+                            "usage": detail,
+                        },
+                    }
                 ),
                 content_type="text/event-stream",
             )
@@ -212,6 +198,8 @@ def test_new_turn_counts_inputs_and_outputs_independently_and_denies_stale_grant
                 assert status["tokens"]["actual"] == 30_020
                 assert status["tokens"]["input"] == 29_995
                 assert status["tokens"]["output"] == 25
+                assert status["model"] == "api-test-model"
+                assert status["observed_model"] == "api-test-model-2026-11-21"
                 overflow = await _infer(
                     client, "opaque-a", grant_a, model="api-test-model"
                 )
@@ -360,10 +348,7 @@ def test_close_revokes_active_upstream_and_prevents_delayed_open(
                 )
                 response.close()
             async with TestClient(TestServer(create_app(path, state, TOKEN))) as client:
-                for route, body in (
-                    ("/v1/runs/delayed", _binding(run_id=RUN_B)),
-                    ("/v0/runs/delayed", {"provider_profile": "mock"}),
-                ):
+                for route, body in (("/v1/runs/delayed", _binding(run_id=RUN_B)),):
                     assert (
                         await client.post(route, headers=AUTH, json=body)
                     ).status == 409
@@ -430,7 +415,6 @@ def test_ambiguous_ledger_write_cannot_issue_a_second_grant_or_change_version(
             async with TestClient(TestServer(create_app(path, state, TOKEN))) as client:
                 for url, body in (
                     ("/v1/runs/partial", _binding()),
-                    ("/v0/runs/partial", {"provider_profile": "mock"}),
                     ("/v1/runs/duplicate", _binding()),
                 ):
                     result = await client.post(url, headers=AUTH, json=body)
@@ -445,10 +429,7 @@ def test_ambiguous_ledger_write_cannot_issue_a_second_grant_or_change_version(
                     recovered["closed"] is True and recovered["error"] == "interrupted"
                 )
                 assert "inference_token" not in recovered
-                for url, body in (
-                    ("/v0/runs/partial", {"provider_profile": "mock"}),
-                    ("/v1/runs/duplicate", _binding()),
-                ):
+                for url, body in (("/v1/runs/duplicate", _binding()),):
                     assert (
                         await client.post(url, headers=AUTH, json=body)
                     ).status == 409

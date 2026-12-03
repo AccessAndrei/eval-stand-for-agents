@@ -1,19 +1,20 @@
-# БАФ — базисные агентские функции
+# БАФ - базисные агентские функции
 
 БАФ проверяют чтение, поиск, создание и редактирование файлов, использование
 инструментов, генерацию кода, рассуждение и синтез источников. [Инфраструктурные тесты](../tests/infra/README.md)
 
 [`catalog.yaml`](catalog.yaml) описывает 24 атомарные задачи и три составные.
-[`control.yaml`](control.yaml) объединяет готовые задачи B1.1–B5.1,
-а [`smoke.yaml`](smoke.yaml) включает по одной простой задаче Б1–Б8. Пример
-структуры - [B1.1](B1-read/B1.1-service-port). [Собственные БАФ](../docs/baf.md)
+[`control.yaml`](control.yaml) объединяет B1.1-Б5.1,
+[`smoke.yaml`](smoke.yaml) включает по одной простой задаче Б1-Б8,
+а [`own.yaml`](own.yaml) задаёт собственный набор. Пример структуры -
+[B1.1](B1-read/B1.1-service-port). [Собственные БАФ](../docs/baf.md)
 
 ## Формат задачи
 
 ```
 baf/<БАФ>/<задача>/
 ├── task.yaml    # id, baf, level, messages, timeout_s, answer_file, fixture_files
-├── fixture/     # исходное содержимое workdir — копируется в чистую папку перед запуском
+├── fixture/     # исходное содержимое workdir, копируется в чистую папку перед запуском
 └── check.py     # программный чекер: получает путь к итоговой папке, печатает JSON {"pass": bool, "reason": str}
 ```
 
@@ -51,17 +52,28 @@ baf/<БАФ>/<задача>/
 make baf DATASET=baf/control.yaml PROFILE=api
 ```
 
-Для прямого запуска передайте `CLIENT_TOKEN` запущенного gateway в окружении.
-По умолчанию используется `http://127.0.0.1:8080`. Другой адрес задаётся
-в `GATEWAY_URL`.
+Раннер читает `CLIENT_TOKEN` и `GATEWAY_URL` из окружения или `.env`.
+Без `GATEWAY_URL` он использует `http://127.0.0.1` и `GATEWAY_PORT` (8080 по умолчанию).
 
 ```bash
 .venv/bin/python -m baf.runner --dataset baf/control.yaml --profile api
 ```
 
-Для офлайн-прогона запустите mock-стек с
-`MOCK_SCRIPT_PATH=/mock-scripts/baf-smoke/playlist.json`. Плейлист выбирает
-запись по тексту задачи. На готовом стеке запустите smoke.
+Для промежуточного прогона качества используйте один профиль `api` с
+`MODEL_ID=gpt-6-luna` для обоих наборов. Команды выполняют по одному запуску
+на задачу и записывают метаданные модели в каждый отчёт.
+[Настройка live-стека](../README.md#запуск-сервера)
+
+```bash
+.venv/bin/python -m baf.runner --dataset baf/catalog.yaml --profile api \
+  --course-model-evidence results/checkpoint-2/luna-aa.json
+.venv/bin/python -m baf.runner --dataset baf/own.yaml --profile api \
+  --course-model-evidence results/checkpoint-2/luna-aa.json
+```
+
+Smoke сам запускает и останавливает mock-стек на подготовленных образах.
+Проверяется завершение и создание файла, оценка содержимого выполняется
+в прогоне качества. [Подготовка образов](../tests/infra/README.md)
 
 ```bash
 make baf-smoke
@@ -74,13 +86,11 @@ make baf-smoke
 make baf DATASET=baf/control.yaml PROFILE=mock
 ```
 
-В контрольном режиме раннер сохраняет `results/<batch-id>/report.json` со строкой для каждой
+Раннер сохраняет `results/<batch-id>/report.json` со строкой для каждой
 задачи датасета по порядку, включая незапущенные. Отчёт содержит профиль,
-исходы исполнения, сбора, проверки и очистки, время, токены и ссылки на
-артефакты. Счётчики `evaluated`, `wrong_answers` и `technical_skips`
-рассчитываются по строкам отчёта. `success` подтверждает успешное исполнение,
-полный сбор, пройденную проверку и успешную очистку каждой попытки.
-[Схема отчёта v1](../contracts/mounted_report.schema.json)
+исходы исполнения, сбора, проверки и очистки, время и токены. Для каждой
+начатой попытки раннер сохраняет рабочие файлы и трейс локально.
+[Схема отчёта v1](../contracts/mounted_report.schema.json) · [Сводки](../results/README.md)
 
 Неподтверждённое состояние рабочей папки даёт `not_run_collection_failed`, потеря обязательного
 доказательства - `not_run_evidence_incomplete`. После неверного ответа или

@@ -35,26 +35,6 @@ x-health: &health
   start_period: 45s
 
 services:
-  runner:
-    <<: *service
-    profiles: [tools]
-    build: {<<: *build, target: runner}
-    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
-    networks: [control]
-    cpus: 0.04
-    mem_limit: 192000000
-    memswap_limit: 192000000
-    environment:
-      GATEWAY_URL: http://gateway:8080
-      CLIENT_TOKEN: ${CLIENT_TOKEN:-}
-      RUNNER_STORAGE_BYTES: ${RUNNER_STORAGE_BYTES:-1000000000}
-    volumes:
-      - type: bind
-        source: ${RESULTS_PATH:-./results}
-        target: /results
-        bind: {create_host_path: false}
-    stop_grace_period: 100s
-
   codex-source:
     <<: *service
     build:
@@ -169,6 +149,7 @@ services:
       MANAGER_TOKEN: ${MANAGER_TOKEN:-}
       PROJECT_ID: ${PROJECT_ID:-eval-stand}
       MANAGER_STATE: /state
+      DOCKER_MIN_FREE_BYTES: ${DOCKER_MIN_FREE_BYTES:-32000000}
       SANDBOX_IMAGE: eval-stand-sandbox:0.159.3
       CODEX_SOURCE_IMAGE: eval-stand-codex:0.159.3
       RUNTIME_PROVENANCE_FILE: /runtime-provenance/provenance.json

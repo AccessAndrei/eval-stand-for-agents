@@ -13,11 +13,15 @@ from typing import Any
 import pytest
 
 from baf.runner import mounted_batch
-from baf.runner.batch import report_reserve_bytes
 from baf.runner.catalog import FixtureFile, Task, load_dataset
-from baf.runner.mounted_batch import RUN_RESERVE_BYTES, run_mounted_batch
+from baf.runner.mounted_batch import (
+    RUN_RESERVE_BYTES,
+    report_reserve_bytes,
+    run_mounted_batch,
+)
 from client.session import ClientError, CloseReport
 from contracts.tool_evidence import B5_COMMAND, B5_COMMAND_KIND
+from services.common.storage import Storage
 
 FIXTURE = b"\xff\x00"
 CONTROL_DATASET = Path(__file__).resolve().parents[1] / "baf" / "control.yaml"
@@ -109,6 +113,10 @@ class Session:
 
     async def mount(self) -> dict:
         self.calls.append("mount")
+        if paused := self.plan.get("pause_mount"):
+            entered, release = paused
+            entered.set()
+            await release.wait()
         if self.options["protected_paths"]:
             assert self.options["protected_paths"] == ("input",)
             assert {path.name for path in (self.workspace / "input").iterdir()} == {
@@ -140,9 +148,9 @@ class Session:
         if self.plan.get("answer_directory"):
             (self.workspace / "answer.txt").mkdir()
         elif self.plan.get("answer", "ok") is not None:
-            (self.workspace / "answer.txt").write_text(
-                self.plan.get("answer", "ok"), encoding="utf-8"
-            )
+            answer = self.plan.get("answer", "ok").encode()
+            with self.options["spend_write"](len(answer)):
+                (self.workspace / "answer.txt").write_bytes(answer)
         return {"run_id": run_id}
 
     async def events(self, run_id: str, *, timeout: float) -> AsyncIterator[dict]:
@@ -254,6 +262,78 @@ def test_mounted_batch_uses_one_client_and_fresh_worktrees(tmp_path: Path) -> No
         trace = (path.parent / row["trace_path"]).read_text(encoding="utf-8")
         assert "сырой текст чата" not in trace and "вывод команды" not in trace
         assert json.loads(trace)["events"][1]["tool"]["exit_code"] == 0
+
+
+def test_operator_interrupt_closes_active_run_and_saves_partial_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        waiting = asyncio.Event()
+        original_events = Session.events
+
+        async def events(
+            session: Session, run_id: str, *, timeout: float
+        ) -> AsyncIterator[dict]:
+            if session.plan.get("wait_for_interrupt"):
+                session.calls.append("events")
+                yield {"seq": 1, "type": "message", "text": "Начат запуск"}
+                waiting.set()
+                await asyncio.Future()
+            else:
+                async for event in original_events(session, run_id, timeout=timeout):
+                    yield event
+
+        async def run_status(session: Session, run_id: str) -> dict:
+            assert session.calls == ["mount", "start", "events", "close"]
+            assert run_id == session.run_id
+            return {
+                "result": {
+                    "version": "v1",
+                    "session_id": session.session_id,
+                    "run_id": run_id,
+                    "task_id": session.task_id,
+                    "provider_profile": "mock",
+                    "execution_status": "cancelled",
+                    "writers_stopped": True,
+                    "collection_status": "complete",
+                    "evidence_status": "not_required",
+                    "errors": [],
+                    "tokens": {},
+                    "provenance": {},
+                    "last_seq": 3,
+                }
+            }
+
+        monkeypatch.setattr(Session, "events", events)
+        monkeypatch.setattr(Session, "run_status", run_status, raising=False)
+        client = Client({}, {"wait_for_interrupt": True})
+        tasks = tuple(task(tmp_path, f"B{i}.9") for i in (1, 2, 3))
+        batch = asyncio.create_task(
+            run_mounted_batch(
+                client, profile="mock", results=tmp_path / "results", tasks=tasks
+            )
+        )
+        await waiting.wait()
+        batch.cancel()
+        path, report = await batch
+
+        assert len(client.sessions) == 2
+        assert report == json.loads(path.read_text(encoding="utf-8"))
+        assert report["interrupted"] and not report["success"]
+        assert report["evaluated"] == 1 and report["technical_skips"] == 2
+        completed, interrupted, pending = report["tasks"]
+        assert completed["checker_status"] == "passed"
+        assert interrupted["result"]["execution_status"] == "cancelled"
+        assert interrupted["cleanup_status"] == "success"
+        assert interrupted["checker_status"] == "not_run_execution_failed"
+        assert interrupted["errors"][-1]["code"] == "operator_interrupted"
+        assert not (tasks[1].directory / "checker-ran").exists()
+        assert pending["run_id"] is None
+        assert pending["skip_reason"] == interrupted["skip_reason"]
+        trace = json.loads((path.parent / interrupted["trace_path"]).read_text())
+        assert trace["events"][-1] == {"seq": 3, "type": "result"}
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
 
 def test_independent_server_cleanup_error_keeps_checker_verdict(tmp_path: Path) -> None:
@@ -391,6 +471,42 @@ def test_next_attempt_cannot_displace_saved_results(tmp_path: Path) -> None:
     fresh_path, fresh = run(Client(), results, first)
     assert fresh["success"] and fresh_path != path
     assert path.read_bytes() == first_report
+
+
+def test_two_batches_cannot_spend_the_same_live_worktree_reserve(
+    tmp_path: Path,
+) -> None:
+    results = tmp_path / "results"
+    first = task(tmp_path, "B1.9")
+    second = task(tmp_path, "B2.7")
+    limit = 2 * report_reserve_bytes(1) + RUN_RESERVE_BYTES
+    options = {"profile": "mock", "results": results, "storage_limit": limit}
+
+    async def scenario() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        writer = Client({"pause_mount": (entered, release)})
+        competitor = Client()
+        active = asyncio.create_task(
+            run_mounted_batch(writer, tasks=(first,), **options)
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            _, competing = await run_mounted_batch(
+                competitor, tasks=(second,), **options
+            )
+            assert competitor.sessions == []
+            assert competing["tasks"][0]["run_id"] is None
+            assert "storage_budget_exceeded" in competing["tasks"][0]["skip_reason"]
+        finally:
+            release.set()
+            _, completed = await active
+        assert completed["success"]
+        assert len(writer.sessions) == 1
+        assert Storage(results, limit).used() <= limit
+        _, fresh = await run_mounted_batch(competitor, tasks=(second,), **options)
+        assert fresh["success"]
+
+    asyncio.run(scenario())
 
 
 def test_smoke_does_not_submit_b6_to_checker_or_require_b5_evidence(

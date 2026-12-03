@@ -1,22 +1,17 @@
-"""Отмечает отсутствие файла или ожидаемую проверку в изолированной среде."""
+"""Проверяет slugify на дополнительных входах в среде проверки."""
 
-import json
 import sys
 from pathlib import Path
 
-
-def main() -> None:
-    answer = Path(sys.argv[1]) / "slug.py"
-    if not answer.is_file() or answer.is_symlink():
-        result = {"pass": False, "reason": "slug.py отсутствует либо недопустим"}
-    else:
-        result = {
-            "pass": None,
-            "checker_status": "not_run_evidence_incomplete",
-            "reason": "Для оценки slug.py требуется изолированный запуск скрытых тестов",
-        }
-    print(json.dumps(result, ensure_ascii=False))
-
+from baf.runner.python_grader import check_function
+from baf.runner.task_checks import emit
 
 if __name__ == "__main__":
-    main()
+    cases = [
+        (("",), ""),
+        (("  Über_東京  42A:::b7!",), "ber-42a-b7"),
+        (("HELLO...   APRIL 2026",), "hello-april-2026"),
+        (("a--B-c-0-9",), "a-b-c-0-9"),
+        (("ыK–１２",), ""),
+    ]
+    emit(check_function(Path(sys.argv[1]), "slug", "slugify", cases))

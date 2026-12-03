@@ -1,7 +1,6 @@
 """Контрактные проверки менеджера с фиктивным Docker, не доказательство изоляции."""
 
 import asyncio
-import base64
 import json
 from copy import deepcopy
 from functools import wraps
@@ -12,9 +11,7 @@ from typing import Any, Callable, Coroutine, ParamSpec, TypeVar
 import pytest
 
 from services.sandbox_manager import manager as manager_module
-from services.sandbox_manager.config import Limits
 from services.sandbox_manager.docker import DockerError, DockerReply
-from services.sandbox_manager.helpers import collect
 from services.sandbox_manager.manager import Manager, ManagerError
 from services.sandbox_manager.provenance import (
     CODEX_COMMIT,
@@ -110,47 +107,12 @@ class FakeDocker:
                     self.volumes[mount["Name"]]["Status"] = {"Ready": True}
         elif args[0] in {"pause", "unpause"}:
             self.containers[args[-1]]["State"]["Paused"] = args[0] == "pause"
-        if args[0] == "run" and args[-3] == "collect_trusted":
-            return DockerReply(
-                json.dumps(
-                    {
-                        "status": "complete",
-                        "files": [
-                            {
-                                "path": "answer.txt",
-                                "content_base64": base64.b64encode(b"8080").decode(),
-                            }
-                        ],
-                        "manifest": {},
-                    }
-                ).encode(),
-                b"",
-                0,
-            )
         return DockerReply(b"", b"", 0)
-
-
-@pytest.fixture
-def request_data() -> dict:
-    return {
-        "version": "v0",
-        "project_id": "test",
-        "run_id": "run-1",
-        "fingerprint": "f" * 64,
-        "task_id": "B1.1",
-        "files": [{"path": "input.txt", "content": "test"}],
-        "read_only_paths": [],
-        "timeout_s": 30,
-    }
 
 
 @pytest.fixture
 def manager(tmp_path: Path) -> Manager:
     return Manager(tmp_path, "test", "sandbox:test", docker=FakeDocker())
-
-
-def control(result: dict) -> dict:
-    return {key: result[key] for key in ("version", "project_id", "run_id", "handle")}
 
 
 @pytest.fixture
@@ -166,7 +128,7 @@ def mounted_request(manager: Manager) -> dict:
 
 
 @run_async
-async def test_mounted_provision_and_release_keep_workspace_out_of_legacy_collection(
+async def test_mounted_provision_and_release_keep_the_workspace_isolated(
     manager: Manager, mounted_request: dict
 ) -> None:
     opened = await manager.provision_mounted(mounted_request)
@@ -179,14 +141,6 @@ async def test_mounted_provision_and_release_keep_workspace_out_of_legacy_collec
     assert create[create.index("--cap-drop") + 1] == "ALL"
     assert not any(arg.startswith("/work:") for arg in create)
     assert ",dst=/work,volume-nocopy,readonly" in create[create.index("--mount") + 1]
-    with pytest.raises(ManagerError, match="mounted_contract_required"):
-        await manager.collect(
-            {
-                **{key: opened[key] for key in ("project_id", "handle")},
-                "version": "v0",
-                "run_id": opened["session_id"],
-            }
-        )
     request = {
         key: opened[key] for key in ("version", "project_id", "session_id", "handle")
     }
@@ -199,6 +153,75 @@ async def test_mounted_provision_and_release_keep_workspace_out_of_legacy_collec
     ] == []
     remove = [call for call in manager.docker.calls if "rm" in call[:2]]
     assert [call[0] for call in remove] == ["rm", "volume"]
+
+
+@run_async
+async def test_parallel_mounted_sessions_hold_slot_through_ssh_cleanup(
+    manager: Manager, mounted_request: dict
+) -> None:
+    second = {**mounted_request, "session_id": "c" * 32, "workspace_ref": "d" * 32}
+    third = {**mounted_request, "session_id": "e" * 32, "workspace_ref": "f" * 32}
+    assert (
+        await asyncio.gather(
+            manager.admit_mounted(mounted_request), manager.admit_mounted(second)
+        )
+        == [{"status": "reserved"}] * 2
+    )
+    assert manager.docker.calls == []
+    opened, another = await asyncio.gather(
+        manager.provision_mounted(mounted_request), manager.provision_mounted(second)
+    )
+    assert opened["state"] == another["state"] == "ready"
+    assert opened["handle"] != another["handle"]
+    assert len(manager.docker.containers) == len(manager.docker.volumes) == 2
+    with pytest.raises(ManagerError, match="busy"):
+        await manager.admit_mounted(third)
+    assert not manager._path(third["session_id"]).exists()
+    request = {
+        key: opened[key] for key in ("version", "project_id", "session_id", "handle")
+    }
+    await manager.release_mounted(request, opened["handle"])
+    with pytest.raises(ManagerError, match="busy"):
+        await manager.admit_mounted(third)
+    assert await manager.return_mounted_admission(mounted_request) == {
+        "status": "released"
+    }
+    assert await manager.admit_mounted(third) == {"status": "reserved"}
+    assert (
+        await manager.lookup_mounted(second["session_id"], second["project_id"])
+        == another
+    )
+
+
+@run_async
+async def test_storage_refusal_preserves_accepted_session_and_cleanup_reserve(
+    manager: Manager, mounted_request: dict
+) -> None:
+    manager.capacity.minimum_free = 10**18
+    with pytest.raises(ManagerError, match="storage_budget_exceeded"):
+        await manager.admit_mounted(mounted_request)
+    assert not manager._path(mounted_request["session_id"]).exists()
+    assert not manager.docker.calls
+    manager.capacity.minimum_free = 0
+    await manager.admit_mounted(mounted_request)
+    opened = await manager.provision_mounted(mounted_request)
+    request = {
+        key: opened[key] for key in ("version", "project_id", "session_id", "handle")
+    }
+    run = {**request, "run_id": "c" * 32, "timeout_s": 15}
+    await manager.reserve_mounted_run(run, opened["handle"])
+    manager.capacity.minimum_free = 10**18
+    assert await manager.admit_mounted(mounted_request) == {"status": "reserved"}
+    status = await manager.reserve_mounted_run(run, opened["handle"])
+    assert status["run_id"] == run["run_id"]
+    released = await manager.release_mounted(request, opened["handle"])
+    assert released["cleanup_status"] == "success"
+    assert await manager.return_mounted_admission(mounted_request) == {
+        "status": "released"
+    }
+    assert not list(manager.capacity.storage.root.glob("*.reserve"))
+    assert manager._path(opened["session_id"]).exists()
+    assert not manager.docker.containers and not manager.docker.volumes
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
@@ -305,7 +328,6 @@ async def test_mounted_turn_is_bound_once_and_collects_only_metadata(
         "unpause",
         "verify_quiescent",
     ]
-    assert not list(manager.root.glob("*.collection"))
     old_status = await manager.reserve_mounted_run(reserve, handle)
     old_sandbox = manager._load(control["session_id"])["mounted_sandbox_id"]
     old_volumes = set(manager.docker.volumes)
@@ -477,7 +499,7 @@ async def test_mounted_connect_is_fenced_if_stop_intent_cannot_be_persisted(
     record = manager._load(session_id)
     record["state"] = "quiescing"
     with monkeypatch.context() as patch:
-        patch.setattr(manager_module, "atomic_json", write_failure)
+        patch.setattr(manager.capacity, "save", write_failure)
         with pytest.raises(OSError):
             manager._save(record)
     assert manager._load(session_id)["state"] == "ready"
@@ -603,7 +625,6 @@ async def test_mounted_mount_failure_is_recoverable_without_file_copy(
     assert failed["cleanup_status"] == "success"
     manager.docker.failure = None
     assert not manager.docker.volumes and not manager.docker.containers
-    assert not list(manager.root.glob("*.collection"))
     assert len([call for call in manager.docker.calls if call[0] == "start"]) == 1
 
 
@@ -625,7 +646,6 @@ async def test_lost_mount_is_not_replayed_and_an_orphan_is_removed(
     await manager.recover()
     assert manager._load(next_request["session_id"])["cleanup_status"] == "success"
     assert not manager.docker.volumes and not manager.docker.containers
-    assert not list(manager.root.glob("*.collection"))
 
 
 @run_async
@@ -675,269 +695,43 @@ async def test_provenance_uses_confirmed_pinned_source_image(tmp_path: Path) -> 
         await publish_provenance(docker, "codex", path)
 
 
-@run_async
-async def test_repeated_provision_recovery_and_conflict(
-    manager: Manager, request_data: dict
-) -> None:
-    first = await manager.provision(request_data)
-    assert first["state"] == "ready"
-    assert await manager.provision(request_data) == first
-    restored = Manager(manager.root, "test", "sandbox:test", docker=manager.docker)
-    assert await restored.lookup("run-1", "test") == first
-    assert len([call for call in manager.docker.calls if call[0] == "create"]) == 1
-    request_data["files"][0]["content"] = "different"
-    with pytest.raises(ManagerError, match="run_conflict"):
-        await manager.provision(request_data)
-
-
-@run_async
-async def test_foreign_project_handle_and_container_are_preserved(
-    manager: Manager, request_data: dict
-) -> None:
-    first = await manager.provision(request_data)
-    with pytest.raises(ManagerError, match="foreign_project"):
-        await manager.lookup("run-1", "other")
-    with pytest.raises(ManagerError, match="foreign_handle"):
-        await manager.release({**control(first), "handle": "other"})
-    name = manager._load("run-1")["name"]
-    manager.docker.containers[name]["Config"]["Labels"] = {}
-    with pytest.raises(ManagerError, match="foreign_resource"):
-        await manager.release(control(first))
-    assert name in manager.docker.containers
-
-
-@run_async
-async def test_busy_until_release_and_idempotent_release(
-    manager: Manager, request_data: dict
-) -> None:
-    first = await manager.provision(request_data)
-    with pytest.raises(ManagerError, match="busy"):
-        await manager.provision({**request_data, "run_id": "run-2"})
-    released = await manager.release(control(first))
-    assert released["cleanup_status"] == "success"
-    assert await manager.release(control(first)) == released
-    assert (await manager.provision({**request_data, "run_id": "run-2"}))[
-        "state"
-    ] == "ready"
-
-
-@run_async
-async def test_failed_creation_is_journaled_and_never_replayed(
-    manager: Manager, request_data: dict
-) -> None:
-    manager.docker.failure = "start"
-    with pytest.raises(ManagerError, match="provision_failed"):
-        await manager.provision(request_data)
-    failed = await manager.provision(request_data)
-    assert failed["state"] == "failed"
-    assert len([call for call in manager.docker.calls if call[0] == "create"]) == 1
-    manager.docker.failure = None
-    await manager.recover()
-    assert (await manager.lookup("run-1", "test"))["cleanup_status"] == "success"
-    assert not manager.docker.containers
-
-
-@run_async
-async def test_collection_persists_after_release(
-    manager: Manager, request_data: dict
-) -> None:
-    first = await manager.provision(request_data)
-    copied = await manager.collect(control(first))
-    assert copied["status"] == "complete"
-    await manager.release(control(first))
-    assert await manager.collect(control(first)) == copied
-    assert not manager.docker.containers
-
-
-@run_async
-async def test_collection_failure_keeps_cleanup_possible(
-    manager: Manager, request_data: dict
-) -> None:
-    first = await manager.provision(request_data)
-    manager.docker.failure = "run"
-    assert (await manager.collect(control(first)))["status"] == "incomplete"
-    manager.docker.failure = None
-    released = await manager.release(control(first))
-    assert released["collection_status"] == "incomplete"
-    assert released["cleanup_status"] == "success"
-
-
-@run_async
-async def test_b5_inputs_are_readonly_mount_with_separate_identity(
-    manager: Manager, request_data: dict
-) -> None:
-    request_data.update(
-        task_id="B5.1",
-        read_only_paths=["input"],
-        files=[
-            {"path": "input/stats.py", "content": "pass\n"},
-            {"path": "input/data.csv", "content": "value\n1\n"},
-        ],
-    )
-    first = await manager.provision(request_data)
-    record = manager._load("run-1")
-    assert record["protected_inputs"] is True
-    assert len(record["input_manifest"]) == 2
-    create = next(call for call in manager.docker.calls if call[0] == "create")
-    assert "readonly,volume-nocopy" in create[create.index("--mount") + 1]
-    assert create[create.index("--user") + 1] == "1001:1001"
-    assert "--cap-drop" in create and "ALL" in create
-    assert "none" == create[create.index("--network") + 1]
-    assert "com.docker.compose.project=" in create
-    assert "com.docker.compose.service=" in create
-    await manager.release(control(first))
-    assert not manager.docker.volumes
-
-
-@run_async
-async def test_collection_uses_separate_trusted_container_with_bounded_caps(
-    manager: Manager,
-    request_data: dict,
-) -> None:
-    first = await manager.provision(request_data)
-    await manager.collect(control(first))
-    sandbox = next(call for call in manager.docker.calls if call[0] == "create")
-    collector = next(call for call in manager.docker.calls if call[0] == "run")
-    assert "--privileged" not in collector
-    assert "--cap-add" not in sandbox
-    capabilities = {
-        collector[i + 1] for i, part in enumerate(collector) if part == "--cap-add"
-    }
-    assert capabilities == {"KILL", "SYS_PTRACE", "DAC_READ_SEARCH"}
-    assert collector[collector.index("--user") + 1] == "0:0"
-    assert collector[collector.index("--pid") + 1].startswith("container:eval-")
-    assert (
-        float(sandbox[sandbox.index("--cpus") + 1])
-        + float(collector[collector.index("--cpus") + 1])
-        <= manager.limits.cpu
-    )
-    assert (
-        int(sandbox[sandbox.index("--memory") + 1])
-        + int(collector[collector.index("--memory") + 1])
-        == manager.limits.memory
-    )
-
-
 @pytest.mark.parametrize("operation", ["shutdown", "recover"])
 @run_async
-async def test_enospc_in_history_never_prevents_active_cleanup(
+async def test_enospc_in_reserved_journal_never_prevents_active_cleanup(
     manager: Manager,
-    request_data: dict,
+    mounted_request: dict,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
 ) -> None:
-    first = await manager.provision(request_data)
-    await manager.release(control(first))
-    second = await manager.provision({**request_data, "run_id": "run-2"})
+    opened = await manager.provision_mounted(mounted_request)
+    if operation == "shutdown":
 
-    def disk_full(path: Path, value: object) -> None:
+        async def stop_driver() -> None:
+            pass
+
+        manager.workspace_driver.stop = stop_driver
+
+    def disk_full(reserve: Path, path: Path, value: object) -> None:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr("services.sandbox_manager.manager.atomic_json", disk_full)
+    monkeypatch.setattr(manager.capacity.storage, "write_reserved", disk_full)
     await getattr(manager, operation)()
-    assert not manager.docker.containers
+    assert not manager.docker.containers and not manager.docker.volumes
     assert manager.persistence_failed
-    assert manager._load(second["run_id"])["cleanup_status"] == "not_started"
-
-
-@run_async
-async def test_orphan_cleanup_proceeds_when_journal_cannot_be_recreated(
-    manager: Manager,
-    request_data: dict,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    await manager.provision(request_data)
-    manager._path("run-1").unlink()
-
-    def disk_full(path: Path, value: object) -> None:
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr("services.sandbox_manager.manager.atomic_json", disk_full)
-    await manager.recover()
-    assert not manager.docker.containers
-    assert manager.persistence_failed
-
-
-@pytest.mark.parametrize("operation", ["recover", "shutdown"])
-@run_async
-async def test_recovery_collects_before_deletion_and_keeps_cached_copy(
-    manager: Manager,
-    request_data: dict,
-    operation: str,
-) -> None:
-    first = await manager.provision(request_data)
-    name = manager._load("run-1")["name"]
-    await getattr(manager, operation)()
-    calls = manager.docker.calls
-    collect_index = next(i for i, call in enumerate(calls) if "collect_trusted" in call)
-    delete_index = calls.index(["rm", "-f", name])
-    assert collect_index < delete_index
-    count = len(calls)
-    copied = await manager.collect(control(first))
-    assert copied["status"] == "complete"
-    assert copied["files"][0]["path"] == "answer.txt"
-    assert len(calls) == count
-    assert (await manager.lookup("run-1", "test"))["cleanup_status"] == "success"
-
-
-@run_async
-async def test_unexpected_executor_exit_survives_collection_and_release(
-    manager: Manager,
-    request_data: dict,
-) -> None:
-    first = await manager.provision(request_data)
-    record = manager._load("run-1")
-    record["state"] = "executing"
-    manager._save(record)
-    await manager.executor_exited("run-1", 137)
-    await manager.collect(control(first))
-    released = await manager.release(control(first))
-    assert released["cleanup_status"] == "success"
-    assert any(error["code"] == "transport_error" for error in released["errors"])
-    assert manager._load("run-1")["errors"] == released["errors"]
-
-
-@run_async
-async def test_expected_executor_exit_during_collection_is_not_transport_failure(
-    manager: Manager,
-    request_data: dict,
-) -> None:
-    first = await manager.provision(request_data)
-    record = manager._load("run-1")
-    record["state"] = "quiescing"
-    manager._save(record)
-    await manager.executor_exited("run-1", 137)
-    assert (await manager.release(control(first)))["errors"] == []
-
-
-def test_safe_collector_rejects_links_and_limits(tmp_path: Path) -> None:
-    (tmp_path / "answer.txt").write_text("42")
-    output = collect(tmp_path, 10, 2)
-    assert base64.b64decode(output["files"][0]["content_base64"]) == b"42"
-    (tmp_path / "link").symlink_to("/etc/passwd")
-    with pytest.raises(ValueError, match="unsafe_file_type"):
-        collect(tmp_path, 10, 2)
-    (tmp_path / "link").unlink()
-    with pytest.raises(ValueError, match="collection_limit"):
-        collect(tmp_path, 1, 2)
-
-
-def test_tmpfs_cannot_exceed_memory() -> None:
-    with pytest.raises(ValueError, match="tmpfs"):
-        Limits(memory=1_000, work=800, temporary=800)
+    assert manager._load(opened["session_id"])["cleanup_status"] == "not_started"
 
 
 @run_async
 async def test_orphan_cleanup_without_journal_preserves_foreign_container(
     manager: Manager,
-    request_data: dict,
+    mounted_request: dict,
 ) -> None:
-    first = await manager.provision(request_data)
-    manager._path("run-1").unlink()
+    opened = await manager.provision_mounted(mounted_request)
+    manager._path(opened["session_id"]).unlink()
     manager.docker.containers["foreign"] = {"Config": {"Labels": {}}}
-    restored = Manager(manager.root, "test", "sandbox:test", docker=manager.docker)
-    await restored.recover()
+    await manager.recover()
     assert set(manager.docker.containers) == {"foreign"}
-    result = await restored.lookup("run-1", "test")
-    assert result["handle"] == first["handle"]
+    assert not manager.docker.volumes
+    result = await manager.lookup_mounted(opened["session_id"], "test")
+    assert result["handle"] == opened["handle"]
     assert result["cleanup_status"] == "success"

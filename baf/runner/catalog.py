@@ -3,11 +3,13 @@
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import yaml
 
 from contracts import ContractError, validate
 from contracts.mounted import validate_mounted
+from contracts.tool_evidence import B5_COMMAND, B5_CWD, B5_SOURCES
 
 from .mounted_files import (
     MAX_WORKTREE_FILES,
@@ -18,7 +20,6 @@ from .mounted_files import (
 
 MAX_FIXTURE_BYTES = 1_000_000
 MAX_FIXTURE_FILES = MAX_WORKTREE_FILES
-B5_COMMAND = "/usr/local/bin/python3 -I -S /work/input/stats.py /work/input/data.csv"
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,14 @@ class Task:
     @property
     def input_manifest(self) -> dict[str, str]:
         return {file.path: file.sha256 for file in self.fixture_files if file.read_only}
+
+    def mounted_request(self, run_id: str) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "task_id": self.id,
+            "prompt": "\n".join(self.messages),
+            "timeout_s": self.timeout_s,
+        }
 
 
 class CatalogError(ValueError):
@@ -152,11 +161,11 @@ def _validate_evidence(data: dict, task_id: str) -> bool:
         "version": "v0",
         "codex_version": "0.159.3",
         "native_item_type": "commandExecution",
-        "cwd": "/work",
+        "cwd": B5_CWD,
         "command": B5_COMMAND,
         "interpreter": "/usr/local/bin/python3",
         "native_shell_argv": ["/usr/bin/bash", "-lc"],
-        "allowed_sources": ["agent", "unifiedExecStartup"],
+        "allowed_sources": list(B5_SOURCES),
         "required_events": ["started", "completed"],
         "required_ids": ["run_id", "thread_id", "turn_id", "item_id"],
     }
@@ -239,15 +248,7 @@ def load_dataset(path: Path, *, mounted: bool = False) -> tuple[Task, ...]:
                     f"Задача {task.id} задаёт недоступный путь ответа"
                 ) from error
             try:
-                validate_mounted(
-                    "run_start",
-                    {
-                        "run_id": "0" * 32,
-                        "task_id": task.id,
-                        "prompt": "\n".join(task.messages),
-                        "timeout_s": task.timeout_s,
-                    },
-                )
+                validate_mounted("run_start", task.mounted_request("0" * 32))
             except ContractError as error:
                 raise CatalogError(
                     f"Задача {task.id} не соответствует схеме запуска v1"

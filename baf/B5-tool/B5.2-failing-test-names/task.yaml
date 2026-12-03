@@ -1,0 +1,13 @@
+id: B5.2
+baf: B5
+level: medium
+messages:
+- Запусти python -B -m unittest -v test_inventory.py. Запиши имена всех упавших тестовых методов
+  (только test_... без имени класса и модуля) в failed.txt, по одному на строку, в любом порядке.
+  Исходные файлы не меняй.
+answer_file: failed.txt
+timeout_s: 240
+fixture_files:
+- inventory.py
+- test_inventory.py
+check: Точное множество трёх имён упавших тестов.

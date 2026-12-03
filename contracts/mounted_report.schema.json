@@ -7,6 +7,8 @@
     "version": {"const": "v1"},
     "batch_id": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/id"},
     "provider_profile": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/profile"},
+    "mode": {"const": "smoke"},
+    "interrupted": {"const": true},
     "started_at": {"$ref": "#/$defs/timestamp"},
     "finished_at": {"$ref": "#/$defs/timestamp"},
     "tasks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/task"}},
@@ -14,13 +16,16 @@
     "wrong_answers": {"type": "integer", "minimum": 0},
     "technical_skips": {"type": "integer", "minimum": 0},
     "success": {"type": "boolean"},
-    "course_model_status": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/course_model_status"}
+    "course_model_status": {"$ref": "#/$defs/course_model_status"}
   },
   "required": [
     "version", "batch_id", "provider_profile", "started_at", "finished_at", "tasks",
     "evaluated", "wrong_answers", "technical_skips", "success", "course_model_status"
   ],
   "additionalProperties": false,
+  "if": {"required": ["mode"]},
+  "then": {"properties": {"tasks": {"items": {"required": ["smoke_status"]}}}},
+  "else": {"properties": {"tasks": {"items": {"not": {"required": ["smoke_status"]}}}}},
   "$defs": {
     "timestamp": {"type": "string", "format": "date-time"},
     "nullable_timestamp": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/timestamp"}]},
@@ -32,6 +37,69 @@
     },
     "reason": {"type": ["string", "null"], "minLength": 1, "maxLength": 2048},
     "code": {"type": "string", "maxLength": 80, "pattern": "^[a-z][a-z0-9_]*$"},
+    "rating_source": {
+      "type": "string",
+      "format": "uri",
+      "maxLength": 512,
+      "pattern": "^https://(?:www\\.)?artificialanalysis\\.ai/[^\\s@?#]+$"
+    },
+    "course_model_evidence": {
+      "type": "object",
+      "properties": {
+        "model_version": {"type": "string", "minLength": 1, "maxLength": 128},
+        "intelligence_index": {"type": "number", "minimum": 0},
+        "checked_at": {"$ref": "#/$defs/timestamp"},
+        "source": {"$ref": "#/$defs/rating_source"},
+        "comparison": {"enum": ["exact", "model_upper_bound"]},
+        "baseline_model_version": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[Dd]eep[Ss]eek [^\\r\\n]*[Ff]lash"
+        },
+        "baseline_intelligence_index": {"type": "number", "minimum": 0},
+        "baseline_source": {"$ref": "#/$defs/rating_source"}
+      },
+      "required": [
+        "model_version", "intelligence_index", "checked_at", "source", "comparison",
+        "baseline_model_version", "baseline_intelligence_index", "baseline_source"
+      ],
+      "additionalProperties": false
+    },
+    "course_model_status": {
+      "oneOf": [
+        {
+          "allOf": [
+            {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/course_model_status"},
+            {"properties": {"status": {"const": "unconfirmed"}}}
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "properties": {"status": {"enum": ["confirmed", "unconfirmed"]}, "reason": {"$ref": "#/$defs/reason"}},
+              "required": ["status", "reason"]
+            },
+            {
+              "properties": {
+                "model_version": {"$ref": "#/$defs/course_model_evidence/properties/model_version"},
+                "intelligence_index": {"$ref": "#/$defs/course_model_evidence/properties/intelligence_index"},
+                "checked_at": {"$ref": "#/$defs/course_model_evidence/properties/checked_at"},
+                "source": {"$ref": "#/$defs/course_model_evidence/properties/source"},
+                "comparison": {"$ref": "#/$defs/course_model_evidence/properties/comparison"},
+                "baseline_model_version": {"$ref": "#/$defs/course_model_evidence/properties/baseline_model_version"},
+                "baseline_intelligence_index": {"$ref": "#/$defs/course_model_evidence/properties/baseline_intelligence_index"},
+                "baseline_source": {"$ref": "#/$defs/course_model_evidence/properties/baseline_source"}
+              },
+              "required": [
+                "model_version", "intelligence_index", "checked_at", "source", "comparison",
+                "baseline_model_version", "baseline_intelligence_index", "baseline_source"
+              ]
+            }
+          ],
+          "unevaluatedProperties": false
+        }
+      ]
+    },
     "error": {
       "type": "object",
       "properties": {
@@ -74,6 +142,7 @@
           ]
         },
         "checker_reason": {"$ref": "#/$defs/reason"},
+        "smoke_status": {"enum": ["not_run", "passed", "failed", "technical_skip"]},
         "skip_reason": {"$ref": "#/$defs/reason"},
         "trace_path": {"type": ["string", "null"], "pattern": "^[0-9a-f]{32}/trace\\.json$"},
         "artifact_path": {"type": ["string", "null"], "pattern": "^[0-9a-f]{32}/work$"},
@@ -130,6 +199,7 @@
             "task_id": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/task_id"},
             "provider_profile": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/profile"},
             "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+            "observed_model": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/observed_model"},
             "provider_snapshot": {
               "anyOf": [
                 {"type": "null"},

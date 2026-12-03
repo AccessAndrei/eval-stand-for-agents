@@ -35,23 +35,6 @@
       "maxLength": 64,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
     },
-    "file": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "$ref": "#/$defs/path"
-        },
-        "content": {
-          "type": "string",
-          "maxLength": 1048576
-        }
-      },
-      "required": [
-        "path",
-        "content"
-      ],
-      "additionalProperties": false
-    },
     "artifact": {
       "type": "object",
       "properties": {
@@ -326,57 +309,6 @@
         "not_required"
       ]
     },
-    "launch": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "task_id": {
-          "$ref": "#/$defs/task_id"
-        },
-        "provider_profile": {
-          "$ref": "#/$defs/profile"
-        },
-        "prompt": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32768
-        },
-        "files": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/file"
-          },
-          "maxItems": 256
-        },
-        "timeout_s": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 3600
-        },
-        "read_only_paths": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/path"
-          },
-          "maxItems": 256
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "task_id",
-        "provider_profile",
-        "prompt",
-        "files",
-        "timeout_s"
-      ],
-      "additionalProperties": false
-    },
     "result": {
       "type": "object",
       "properties": {
@@ -483,214 +415,6 @@
       ],
       "additionalProperties": false
     },
-    "status": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "task_id": {
-          "$ref": "#/$defs/task_id"
-        },
-        "fingerprint": {
-          "$ref": "#/$defs/digest"
-        },
-        "state": {
-          "enum": [
-            "accepted",
-            "provisioning",
-            "running",
-            "cancelling",
-            "collecting",
-            "cleaning",
-            "recovering",
-            "terminal"
-          ]
-        },
-        "updated_at": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "result": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/result"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "task_id",
-        "fingerprint",
-        "state",
-        "updated_at",
-        "result"
-      ],
-      "additionalProperties": false
-    },
-    "cancel": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        }
-      },
-      "required": [
-        "version",
-        "run_id"
-      ],
-      "additionalProperties": false
-    },
-    "event": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "trace_id": {
-          "$ref": "#/$defs/id"
-        },
-        "task_id": {
-          "$ref": "#/$defs/task_id"
-        },
-        "sequence": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "timestamp": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "stage": {
-          "$ref": "#/$defs/stage"
-        },
-        "type": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80,
-          "pattern": "^[a-z][a-z0-9_]*$"
-        },
-        "duration_s": {
-          "anyOf": [
-            {
-              "type": "number",
-              "minimum": 0
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "outcome": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "output": {
-          "type": "string",
-          "maxLength": 16384
-        },
-        "output_truncated": {
-          "type": "boolean"
-        },
-        "evidence_status": {
-          "$ref": "#/$defs/evidence_status"
-        },
-        "error": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/error"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "trace_id",
-        "task_id",
-        "sequence",
-        "timestamp",
-        "stage",
-        "type",
-        "evidence_status"
-      ],
-      "additionalProperties": false
-    },
-    "provision": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "project_id": {
-          "$ref": "#/$defs/id"
-        },
-        "fingerprint": {
-          "$ref": "#/$defs/digest"
-        },
-        "task_id": {
-          "$ref": "#/$defs/task_id"
-        },
-        "files": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/file"
-          },
-          "maxItems": 256
-        },
-        "read_only_paths": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/path"
-          },
-          "maxItems": 256
-        },
-        "timeout_s": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 3600
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "project_id",
-        "fingerprint",
-        "task_id",
-        "files",
-        "read_only_paths",
-        "timeout_s"
-      ],
-      "additionalProperties": false
-    },
     "lookup": {
       "type": "object",
       "properties": {
@@ -708,102 +432,6 @@
         "version",
         "run_id",
         "project_id"
-      ],
-      "additionalProperties": false
-    },
-    "collect": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "project_id": {
-          "$ref": "#/$defs/id"
-        },
-        "handle": {
-          "$ref": "#/$defs/id"
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "project_id",
-        "handle"
-      ],
-      "additionalProperties": false
-    },
-    "release": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "project_id": {
-          "$ref": "#/$defs/id"
-        },
-        "handle": {
-          "$ref": "#/$defs/id"
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "project_id",
-        "handle"
-      ],
-      "additionalProperties": false
-    },
-    "manager_cancel": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "project_id": {
-          "$ref": "#/$defs/id"
-        },
-        "handle": {
-          "$ref": "#/$defs/id"
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "project_id",
-        "handle"
-      ],
-      "additionalProperties": false
-    },
-    "connect": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "const": "v0"
-        },
-        "run_id": {
-          "$ref": "#/$defs/id"
-        },
-        "project_id": {
-          "$ref": "#/$defs/id"
-        },
-        "handle": {
-          "$ref": "#/$defs/id"
-        }
-      },
-      "required": [
-        "version",
-        "run_id",
-        "project_id",
-        "handle"
       ],
       "additionalProperties": false
     },
@@ -1093,117 +721,78 @@
       ],
       "additionalProperties": false
     },
+    "command_execution": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "commandExecution"
+        },
+        "run_id": {
+          "$ref": "#/$defs/id"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/id"
+        },
+        "turn_id": {
+          "$ref": "#/$defs/id"
+        },
+        "item_id": {
+          "$ref": "#/$defs/id"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "phase": {
+          "enum": [
+            "started",
+            "completed"
+          ]
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "source": {
+          "enum": [
+            "agent",
+            "userShell",
+            "unifiedExecStartup",
+            "unifiedExecInteraction"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "run_id",
+        "thread_id",
+        "turn_id",
+        "item_id",
+        "command",
+        "cwd",
+        "phase",
+        "source"
+      ],
+      "additionalProperties": false
+    },
     "command_event": {
       "oneOf": [
         {
-          "type": "object",
+          "$ref": "#/$defs/command_execution",
           "properties": {
-            "type": {
-              "const": "commandExecution"
-            },
-            "run_id": {
-              "$ref": "#/$defs/id"
-            },
-            "thread_id": {
-              "$ref": "#/$defs/id"
-            },
-            "turn_id": {
-              "$ref": "#/$defs/id"
-            },
-            "item_id": {
-              "$ref": "#/$defs/id"
-            },
-            "command": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 8192
-            },
-            "cwd": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 512
-            },
-            "phase": {
-              "const": "started"
-            },
-            "source": {
-              "enum": [
-                "agent",
-                "userShell",
-                "unifiedExecStartup",
-                "unifiedExecInteraction"
-              ]
-            }
-          },
-          "required": [
-            "type",
-            "run_id",
-            "thread_id",
-            "turn_id",
-            "item_id",
-            "command",
-            "cwd",
-            "phase",
-            "source"
-          ],
-          "additionalProperties": false
+            "phase": {"const": "started"},
+            "exit_code": false
+          }
         },
         {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "commandExecution"
-            },
-            "run_id": {
-              "$ref": "#/$defs/id"
-            },
-            "thread_id": {
-              "$ref": "#/$defs/id"
-            },
-            "turn_id": {
-              "$ref": "#/$defs/id"
-            },
-            "item_id": {
-              "$ref": "#/$defs/id"
-            },
-            "command": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 8192
-            },
-            "cwd": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 512
-            },
-            "phase": {
-              "const": "completed"
-            },
-            "exit_code": {
-              "type": "integer"
-            },
-            "source": {
-              "enum": [
-                "agent",
-                "userShell",
-                "unifiedExecStartup",
-                "unifiedExecInteraction"
-              ]
-            }
-          },
-          "required": [
-            "type",
-            "run_id",
-            "thread_id",
-            "turn_id",
-            "item_id",
-            "command",
-            "cwd",
-            "phase",
-            "exit_code",
-            "source"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/command_execution",
+          "properties": {"phase": {"const": "completed"}},
+          "required": ["exit_code"]
         }
       ]
     },

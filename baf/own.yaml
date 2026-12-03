@@ -1,0 +1,14 @@
+version: 0
+tasks:
+  - {id: B1.4, directory: B1-read/B1.4-selected-ttl}
+  - {id: B2.4, directory: B2-search/B2.4-default-route-registration}
+  - {id: B3.4, directory: B3-create/B3.4-ndjson-events}
+  - {id: B4.4, directory: B4-edit/B4.4-single-feature-toggle}
+  - {id: B5.4, directory: B5-tool/B5.4-quota-preview}
+  - {id: B6.4, directory: B6-code/B6.4-merge-closed-ranges}
+  - {id: B7.4, directory: B7-reason/B7.4-release-critical-path}
+  - {id: B8.4, directory: B8-synthesis/B8.4-warehouse-snapshots}
+  - {id: B9.1, directory: B9-style/B9.1-status-style}
+  - {id: B9.2, directory: B9-style/B9.2-status-style-guide}
+  - {id: B9.3, directory: B9-style/B9.3-status-style-quoted-text}
+  - {id: C4, directory: composite/C4-incident-bulletin}

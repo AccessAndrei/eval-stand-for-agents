@@ -1,0 +1,11 @@
+id: B7.2
+baf: B7
+level: medium
+messages:
+- По правилам из policy.yaml определи все роли с доступом к billing. Запиши названия ролей
+  в answer.txt по одному на строку, без повторов, в любом порядке.
+answer_file: answer.txt
+timeout_s: 240
+fixture_files:
+- policy.yaml
+check: Точное множество с учётом рекурсивного deny и наследования.

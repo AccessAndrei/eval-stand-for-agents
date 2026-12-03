@@ -1,0 +1,12 @@
+id: B9.1
+baf: B9
+level: simple
+messages:
+- 'Приведи одну строку из draft.txt к формату бюллетеня `[HH:MM UTC] Сервис: статус.`. Название
+  сервиса и статус не меняй. Итоговую строку запиши в bulletin.txt.'
+answer_file: bulletin.txt
+timeout_s: 180
+fixture_files:
+- draft.txt
+check: Соблюдён шаблон, сохранены сервис, время и исходный статус.
+title: Следование заданному стилю

@@ -35,36 +35,38 @@ test-offline: test-infra
 preflight:
 	$(VENV)/bin/python -m scripts.preflight
 
-preflight-shared:
-	$(VENV)/bin/python -m scripts.preflight --shared-cpu
+preflight-shared: preflight
 
-up: preflight-shared
+up:
+	$(VENV)/bin/python -m scripts.preflight --before-build
 	@running="$$( $(COMPOSE_LIVE) ps --status running --services )" || exit $$?; \
 	if test -n "$$running"; then \
 		echo "Перед сборкой остановите стек: тяжёлая сборка и прогоны выполняются по очереди" >&2; \
 		exit 2; \
 	fi
-	$(COMPOSE_LIVE) --profile tools build --builder eval-stand-codex-source
-	docker buildx stop eval-stand-codex-source
+	@build_status=0; $(COMPOSE_LIVE) build --builder eval-stand-compose || build_status=$$?; \
+	stop_status=0; docker buildx stop eval-stand-compose || stop_status=$$?; \
+	if [ "$$build_status" -ne 0 ]; then exit "$$build_status"; fi; \
+	exit "$$stop_status"
 	$(COMPOSE_LIVE) up --no-build --pull never -d --wait --wait-timeout 360
 
 down:
 	$(VENV)/bin/python -m scripts.shutdown --down
 
-test-ci: test-ui test-infra baf-smoke
+test-ci:
+	$(VENV)/bin/python -m tests.infra.offline_suite
 
 test-ui:
 	$(VENV)/bin/python -m pytest --tb=short -q tests/test_mounted_gui.py tests/test_mounted_client.py
 
 test-infra:
-	$(VENV)/bin/python -m tests.infra.offline_suite
+	$(VENV)/bin/python -m tests.infra.offline_suite --group infra
 
 baf-smoke:
-	$(VENV)/bin/python -m baf.runner --smoke --dataset baf/smoke.yaml --profile mock
+	$(VENV)/bin/python -m tests.infra.offline_suite --group smoke
 
-# Интерфейс полного задания сохраняется; отложенные функции не дают ложный успех.
-bench-fs: UNAVAILABLE = Замеры файловой системы через клиентское монтирование ещё не реализованы
-bench-sandbox: UNAVAILABLE = Серия замеров cold start, exec и памяти ещё не реализована
-bench-fs bench-sandbox:
-	@echo "$@: $(UNAVAILABLE)" >&2
-	@exit 2
+bench-fs:
+	$(VENV)/bin/python -m scripts.runtime_bench fs
+
+bench-sandbox:
+	$(VENV)/bin/python -m scripts.runtime_bench sandbox

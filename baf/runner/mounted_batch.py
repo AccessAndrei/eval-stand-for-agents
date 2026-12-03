@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -12,17 +17,18 @@ from uuid import uuid4
 from client.session import ClientError, CloseReport, MountedClient, MountedSession
 from contracts import ContractError
 from contracts.mounted import validate_mounted
+from contracts.mounted_report import (
+    course_model_status,
+    quality_totals,
+    smoke_totals,
+    validate_course_model_evidence,
+    writes_finished,
+)
 from services.common.storage import Storage, StorageBudgetExceeded, encode
 
-from .batch import CONTINUE_EXECUTION, now, report_reserve_bytes
 from .catalog import CatalogError, Task
 from .checkers import run_checker
-from .evidence import (
-    TOOL_FIELDS,
-    mounted_b5_evidence,
-    mounted_evidence_metadata,
-    validate_evidence,
-)
+from .evidence import TOOL_FIELDS, mounted_b5_evidence, mounted_evidence_metadata
 from .mounted_files import (
     MAX_WORKTREE_BYTES,
     MAX_WORKTREE_FILES,
@@ -37,8 +43,22 @@ TRACE_RESERVE_BYTES = 131_072
 MAX_TRACE_EVENTS = 256
 RUN_RESERVE_BYTES = MAX_WORKTREE_BYTES + TRACE_RESERVE_BYTES
 CONTINUE_ERRORS = {"command_error", "timeout", "budget_exceeded"}
+CONTINUE_EXECUTION = {"success", *CONTINUE_ERRORS}
+REPORT_HEADER_BYTES = 4_096
+REPORT_ROW_BYTES = 4_000_000 + 16_384
 PROTECTED_PATH = "input"
+INTERRUPTED = "operator_interrupted"
+INTERRUPTION_REASON = "Прогон прерван оператором"
+NOT_STARTED = "Набор ещё не дошёл до задачи"
 ProtectedTree = tuple[tuple[str, ...], dict[str, str]]
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def report_reserve_bytes(task_count: int) -> int:
+    return REPORT_HEADER_BYTES + REPORT_ROW_BYTES * task_count
 
 
 def _row(task: Task, *, smoke: bool) -> dict[str, Any]:
@@ -56,7 +76,7 @@ def _row(task: Task, *, smoke: bool) -> dict[str, Any]:
         "evidence_status": "not_run",
         "checker_status": "not_run",
         "checker_reason": None,
-        "skip_reason": "Набор ещё не дошёл до задачи",
+        "skip_reason": NOT_STARTED,
         "trace_path": None,
         "artifact_path": None,
         "errors": [],
@@ -70,18 +90,17 @@ def _error(row: dict, stage: str, code: str, message: str) -> None:
     row["errors"].append({"stage": stage, "code": code, "message": message})
 
 
-def _reserve_work_capacity(storage: Storage, reserve: Path) -> int:
-    # Экспорт расходует выделенную часть квоты через заданный лимит записи.
-    # Резерв трассы остаётся материализован до записи и закрытия сессии.
+@contextmanager
+def _spend_work_capacity(storage: Storage, reserve: Path, size: int) -> Iterator[None]:
+    # Обход хранилища видит резерв до записи или увеличившийся файл после неё.
     with storage.locked():
-        with reserve.open("r+b") as stream:
-            capacity = os.fstat(stream.fileno()).st_size - TRACE_RESERVE_BYTES
-            if capacity < 0:
-                raise StorageBudgetExceeded("storage_budget_exceeded")
-            stream.truncate(TRACE_RESERVE_BYTES)
-            stream.flush()
-            os.fsync(stream.fileno())
-    return capacity
+        if size:
+            with reserve.open("r+b") as stream:
+                remaining = os.fstat(stream.fileno()).st_size - size
+                if remaining < TRACE_RESERVE_BYTES:
+                    raise OSError(errno.ENOSPC, "Исчерпан резерв записи экспорта")
+                stream.truncate(remaining)
+        yield
 
 
 def _trace_event(event: dict) -> dict:
@@ -129,33 +148,64 @@ async def _receive(
     async for event in session.events(run_id, timeout=task.timeout_s + 120):
         if result is not None:
             raise ContractError("Поток содержит события после итога")
-        if len(trace["events"]) < MAX_TRACE_EVENTS:
-            trace["events"].append(_trace_event(event))
-        else:
-            trace["truncated"] = True
-        if event["type"] != "result":
-            continue
-        result = event["result"]
-        validate_mounted("run_result", result)
-        if (
-            result["session_id"] != session.session_id
-            or result["run_id"] != run_id
-            or result.get("task_id") != task.id
-            or result.get("provider_profile") != profile
-        ):
-            raise ContractError("Итог относится к другой попытке или профилю")
-        if "evidence" in result:
-            result = {
-                **result,
-                "evidence": mounted_evidence_metadata(result["evidence"]),
-            }
-        try:
-            encode(result)
-        except (ValueError, RecursionError) as error:
-            raise ContractError("Итог невозможно сохранить в отчёте") from error
+        _record_event(trace, event)
+        if event["type"] == "result":
+            result = _validated_result(event["result"], session, task, run_id, profile)
     if result is None:
         raise ContractError("Итог попытки отсутствует")
     return result
+
+
+def _record_event(trace: dict, event: dict) -> None:
+    if len(trace["events"]) < MAX_TRACE_EVENTS:
+        trace["events"].append(_trace_event(event))
+    else:
+        trace["truncated"] = True
+
+
+def _validated_result(
+    result: dict, session: MountedSession, task: Task, run_id: str, profile: str
+) -> dict:
+    validate_mounted("run_result", result)
+    if (
+        result["session_id"] != session.session_id
+        or result["run_id"] != run_id
+        or result.get("task_id") != task.id
+        or result.get("provider_profile") != profile
+    ):
+        raise ContractError("Итог относится к другой попытке или профилю")
+    if "evidence" in result:
+        result = {**result, "evidence": mounted_evidence_metadata(result["evidence"])}
+    try:
+        encode(result)
+    except (ValueError, RecursionError) as error:
+        raise ContractError("Итог невозможно сохранить в отчёте") from error
+    return result
+
+
+async def _record_terminal_status(
+    session: MountedSession,
+    task: Task,
+    run_id: str,
+    profile: str,
+    row: dict,
+    trace: dict,
+) -> None:
+    try:
+        persisted = (await session.run_status(run_id)).get("result")
+        if persisted is None:
+            return
+        result = _validated_result(persisted, session, task, run_id, profile)
+        row.update(result=result, evidence_status=result["evidence_status"])
+        last = trace["events"][-1]["seq"] if trace["events"] else 0
+        seq = result.get("last_seq")
+        if type(seq) is int and seq > last:
+            if seq > last + 1:
+                trace["truncated"] = True
+            _record_event(trace, {"seq": seq, "type": "result"})
+    except (ClientError, ContractError) as error:
+        code = error.code if isinstance(error, ClientError) else "invalid_result"
+        _error(row, "execution", code, "Не удалось прочитать итог прерванной попытки")
 
 
 def _record_close(row: dict, report: CloseReport) -> None:
@@ -172,18 +222,13 @@ def _record_close(row: dict, report: CloseReport) -> None:
         _error(row, "cleanup", "cleanup_failed", "Очистка сессии не подтверждена")
 
 
-def _skip_check(row: dict, status: str, reason: str) -> str:
-    row["checker_status"] = status
-    row["checker_reason"] = reason
+def _skip_check(row: dict, status: str, reason: str, *, smoke: bool = False) -> str:
     row["skip_reason"] = reason
-    return status
-
-
-def _skip_evaluation(row: dict, status: str, reason: str, *, smoke: bool) -> str:
     if smoke:
-        row.update(smoke_status="technical_skip", skip_reason=reason)
-        return status
-    return _skip_check(row, status, reason)
+        row["smoke_status"] = "technical_skip"
+    else:
+        row.update(checker_status=status, checker_reason=reason)
+    return status
 
 
 def _evidence_skip(row: dict, reason: str) -> str:
@@ -213,21 +258,12 @@ def _evaluate(
     run_error: str | None,
 ) -> str | None:
     result = row["result"]
-    cleanup = row["cleanup"]
-    if (
-        result is None
-        or not result["writers_stopped"]
-        or result["collection_status"] != "complete"
-        or cleanup is None
-        or not cleanup["export_drained"]
-        or not cleanup["tunnel_closed"]
-        or cleanup["server_status"] not in {"success", "failed"}
-    ):
+    if not writes_finished(row):
         row["files_status"] = "unconfirmed"
         if task.evidence_required:
             row["evidence_status"] = "incomplete"
         _error(row, "collection", "worktree_unconfirmed", "Рабочая папка не сверена")
-        return _skip_evaluation(
+        return _skip_check(
             row,
             "not_run_collection_failed",
             "Состояние рабочей папки не подтверждено",
@@ -245,13 +281,13 @@ def _evaluate(
         if task.evidence_required:
             row["evidence_status"] = "incomplete"
         _error(row, "collection", "unsafe_worktree", "Рабочая папка нарушает границы")
-        return _skip_evaluation(
+        return _skip_check(
             row, "not_run_collection_failed", "Рабочая папка небезопасна", smoke=smoke
         )
     row["files_status"] = "confirmed"
     if smoke:
         if row["cleanup_status"] != "success" or run_error is not None:
-            return _skip_evaluation(
+            return _skip_check(
                 row,
                 "not_run_execution_failed",
                 "Инфраструктурный исход попытки",
@@ -280,11 +316,6 @@ def _evaluate(
         if protected_before is None or protected_before != protected_after:
             return _evidence_skip(row, "Не подтверждена неизменность защищённых входов")
         evidence = mounted_b5_evidence(result, protected_before[1])
-        proof = validate_evidence(
-            evidence, run_id=row["run_id"], input_manifest=task.input_manifest
-        )
-        if not proof.complete:
-            return _evidence_skip(row, proof.reason)
     check = run_checker(
         task,
         workdir,
@@ -344,24 +375,25 @@ async def _attempt(
                 or manifest != task.input_manifest
             ):
                 return _evidence_skip(row, "Защищённые входы не совпадают с фикстурой")
-        capacity = _reserve_work_capacity(storage, reserve)
+        capacity = reserve.stat().st_size - TRACE_RESERVE_BYTES
+        if capacity < 0:
+            raise StorageBudgetExceeded("storage_budget_exceeded")
         session = client.session(
             workdir,
             profile=profile,
             mode="rw",
             protected_paths=(PROTECTED_PATH,) if task.evidence_required else (),
             write_limit=capacity,
+            spend_write=lambda size: _spend_work_capacity(storage, reserve, size),
             entry_limit=MAX_WORKTREE_FILES,
         )
         row["session_id"] = trace["session_id"] = session.session_id
+        interrupted = False
+        start_sent = False
         try:
             await session.mount()
-            await session.start_run(
-                "\n".join(task.messages),
-                timeout_s=task.timeout_s,
-                task_id=task.id,
-                run_id=run_id,
-            )
+            start_sent = True
+            await session.start_run(**task.mounted_request(run_id))
             row["result"] = await _receive(session, task, run_id, profile, trace)
             row["evidence_status"] = row["result"]["evidence_status"]
         except (ClientError, ContractError) as error:
@@ -369,15 +401,35 @@ async def _attempt(
             stage = error.stage if isinstance(error, ClientError) else "execution"
             _error(row, stage, code, "Не удалось получить подтверждённый итог попытки")
             stop_reason = code
+        except asyncio.CancelledError:
+            interrupted = True
         finally:
-            _record_close(row, await session.close())
-        result = row["result"]
-        run_error = _run_error(result) if result is not None else None
-        check_reason = _evaluate(
-            task, workdir, row, protected_before, smoke=smoke, run_error=run_error
-        )
+            close = asyncio.create_task(session.close())
+            try:
+                await asyncio.shield(close)
+            except asyncio.CancelledError:
+                interrupted = True
+            _record_close(row, await close)
+        if interrupted:
+            _error(row, "execution", INTERRUPTED, INTERRUPTION_REASON)
+            row["files_status"] = "unconfirmed"
+            _skip_check(
+                row, "not_run_execution_failed", INTERRUPTION_REASON, smoke=smoke
+            )
+            if start_sent and row["result"] is None:
+                await _record_terminal_status(
+                    session, task, run_id, profile, row, trace
+                )
+        else:
+            result = row["result"]
+            run_error = _run_error(result) if result is not None else None
+            check_reason = _evaluate(
+                task, workdir, row, protected_before, smoke=smoke, run_error=run_error
+            )
         storage.finalize(reserve, attempt / "trace.json", trace)
         row["trace_path"] = f"{run_id}/trace.json"
+        if interrupted:
+            return INTERRUPTED
         if row["cleanup_status"] != "success":
             return "cleanup_failed"
         if stop_reason is not None:
@@ -386,24 +438,20 @@ async def _attempt(
     finally:
         row.update(finished_at=now(), duration_s=time.monotonic() - started)
         # История остаётся на месте, освобождается только остаток резерва.
-        reserve.unlink(missing_ok=True)
+        with storage.locked():
+            reserve.unlink(missing_ok=True)
 
 
 def _report(
-    batch_id: str, profile: str, started: str, rows: list[dict], *, smoke: bool
+    batch_id: str,
+    profile: str,
+    started: str,
+    rows: list[dict],
+    *,
+    smoke: bool,
+    model_evidence: dict[str, Any] | None,
+    interrupted: bool,
 ) -> dict:
-    evaluated = sum(row["checker_status"] in {"passed", "failed"} for row in rows)
-    success = all(
-        (result := row["result"]) is not None
-        and result["execution_status"] == "success"
-        and row["files_status"] == "confirmed"
-        and row["cleanup_status"] == "success"
-        and row["evidence_status"] != "incomplete"
-        and not result["errors"]
-        and not row["errors"]
-        and row["checker_status"] == "passed"
-        for row in rows
-    )
     report = {
         "version": "v1",
         "batch_id": batch_id,
@@ -411,26 +459,13 @@ def _report(
         "started_at": started,
         "finished_at": now(),
         "tasks": rows,
-        "evaluated": evaluated,
-        "wrong_answers": sum(row["checker_status"] == "failed" for row in rows),
-        "technical_skips": len(rows) - evaluated,
-        "success": success,
-        "course_model_status": {
-            "status": "unconfirmed",
-            "model_version": None,
-            "intelligence_index": None,
-            "checked_at": None,
-            "reason": "Версия модели, рейтинг и дата проверки допуска не подтверждены",
-        },
+        **(smoke_totals(rows) if smoke else quality_totals(rows)),
+        "course_model_status": course_model_status(rows, model_evidence),
     }
     if smoke:
-        report.update(
-            mode="smoke",
-            success=all(row["smoke_status"] == "passed" for row in rows),
-            technical_skips=sum(
-                row["smoke_status"] in {"technical_skip", "not_run"} for row in rows
-            ),
-        )
+        report["mode"] = "smoke"
+    if interrupted:
+        report.update(interrupted=True, success=False)
     return report
 
 
@@ -442,24 +477,21 @@ async def run_mounted_batch(
     tasks: tuple[Task, ...],
     storage_limit: int = 1_000_000_000,
     smoke: bool = False,
+    model_evidence: dict[str, Any] | None = None,
 ) -> tuple[Path, dict]:
     """Зарезервировать отчёт и выполнить датасет через один headless-клиент."""
     if not tasks or len({task.id for task in tasks}) != len(tasks):
         raise CatalogError("Нужен непустой набор задач с уникальными ID")
+    if model_evidence is not None:
+        if smoke:
+            raise CatalogError("Данные о допуске модели применяются к оценке качества")
+        validate_course_model_evidence(model_evidence)
     try:
         validate_mounted("profile", profile)
         for task in tasks:
             if smoke:
                 export_path(task.answer_file)
-            validate_mounted(
-                "run_start",
-                {
-                    "run_id": "0" * 32,
-                    "task_id": task.id,
-                    "prompt": "\n".join(task.messages),
-                    "timeout_s": task.timeout_s,
-                },
-            )
+            validate_mounted("run_start", task.mounted_request("0" * 32))
     except (ContractError, WorkspaceTreeError) as error:
         raise CatalogError("Недопустимый профиль или описание попытки v1") from error
     batch_id = uuid4().hex
@@ -471,35 +503,85 @@ async def run_mounted_batch(
     started = now()
     rows = [_row(task, smoke=smoke) for task in tasks]
     stop_reason = None
+    models: dict[str, str] = {}
     try:
         directory.mkdir(mode=0o700)
-        async with client:
-            for task, row in zip(tasks, rows, strict=True):
-                if stop_reason is not None:
-                    row["skip_reason"] = "Запуск остановлен: " + stop_reason
-                    continue
-                row["skip_reason"] = None
-                try:
-                    stop_reason = await _attempt(
-                        client, storage, directory, task, profile, row, smoke=smoke
-                    )
-                except StorageBudgetExceeded:
-                    stop_reason = "storage_budget_exceeded"
-                    _error(
-                        row, "storage", stop_reason, "Недостаточно места для попытки"
-                    )
-                except (OSError, WorkspaceTreeError):
-                    stop_reason = "runner_io_error"
-                    _error(
-                        row, "runner", stop_reason, "Ошибка локальной папки или отчёта"
-                    )
-                if smoke and row["run_id"] is not None and row["errors"]:
-                    row["smoke_status"] = "technical_skip"
-                if row["result"] is None and not row["skip_reason"]:
-                    row["skip_reason"] = "Попытка не подтверждена: " + str(stop_reason)
-        report = _report(batch_id, profile, started, rows, smoke=smoke)
+        try:
+            async with client:
+                for task, row in zip(tasks, rows, strict=True):
+                    if stop_reason is not None:
+                        row["skip_reason"] = (
+                            INTERRUPTION_REASON
+                            if stop_reason == INTERRUPTED
+                            else "Запуск остановлен: " + stop_reason
+                        )
+                        continue
+                    await asyncio.sleep(0)
+                    row["skip_reason"] = None
+                    try:
+                        stop_reason = await _attempt(
+                            client, storage, directory, task, profile, row, smoke=smoke
+                        )
+                    except StorageBudgetExceeded:
+                        stop_reason = "storage_budget_exceeded"
+                        _error(
+                            row,
+                            "storage",
+                            stop_reason,
+                            "Недостаточно места для попытки",
+                        )
+                    except (OSError, WorkspaceTreeError):
+                        stop_reason = "runner_io_error"
+                        _error(
+                            row,
+                            "runner",
+                            stop_reason,
+                            "Ошибка локальной папки или отчёта",
+                        )
+                    if any(error["code"] == INTERRUPTED for error in row["errors"]):
+                        stop_reason = INTERRUPTED
+                    if row["result"]:
+                        for field in ("model", "observed_model"):
+                            model = row["result"].get(field)
+                            if (
+                                model is not None
+                                and models.setdefault(field, model) != model
+                            ):
+                                stop_reason = stop_reason or "model_version_changed"
+                                _error(
+                                    row,
+                                    "provider",
+                                    "model_version_changed",
+                                    "Версия модели изменилась внутри набора",
+                                )
+                                break
+                    if smoke and row["run_id"] is not None and row["errors"]:
+                        row["smoke_status"] = "technical_skip"
+                        if row["skip_reason"] is None:
+                            row["skip_reason"] = "Попытка не подтверждена: " + str(
+                                stop_reason
+                            )
+                    if row["result"] is None and not row["skip_reason"]:
+                        row["skip_reason"] = "Попытка не подтверждена: " + str(
+                            stop_reason
+                        )
+        except asyncio.CancelledError:
+            stop_reason = INTERRUPTED
+            for row in rows:
+                if row["skip_reason"] == NOT_STARTED:
+                    row["skip_reason"] = INTERRUPTION_REASON
+        report = _report(
+            batch_id,
+            profile,
+            started,
+            rows,
+            smoke=smoke,
+            model_evidence=model_evidence,
+            interrupted=stop_reason == INTERRUPTED,
+        )
         path = directory / "report.json"
         storage.finalize(reserve, path, report)
         return path, report
     finally:
-        reserve.unlink(missing_ok=True)
+        with storage.locked():
+            reserve.unlink(missing_ok=True)

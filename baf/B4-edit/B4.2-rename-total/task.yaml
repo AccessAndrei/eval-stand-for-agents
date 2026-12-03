@@ -1,0 +1,17 @@
+id: B4.2
+baf: B4
+level: medium
+messages:
+- Переименуй функцию calc_total в compute_total в определении, импортах и вызовах по всему
+  проекту. Замени только этот идентификатор. Убедись командой python -B -m unittest test_totals.py,
+  что тесты проходят.
+answer_file: billing/totals.py
+timeout_s: 240
+fixture_files:
+- billing/__init__.py
+- billing/totals.py
+- billing/report.py
+- cli.py
+- test_totals.py
+- README.md
+check: Только замена имени в проекте; скрытые тесты поведения.

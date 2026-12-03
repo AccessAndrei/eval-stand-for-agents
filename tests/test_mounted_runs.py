@@ -18,6 +18,9 @@ RUN = "b" * 32
 
 
 class Sessions:
+    def start_watch(self, controller: MountedRuns) -> None:
+        pass
+
     @asynccontextmanager
     async def locked(self, request):
         yield SimpleNamespace(
@@ -75,12 +78,14 @@ def test_recovery_stores_one_interrupted_result_without_run_replay(
         session_id=SESSION, manager_handle="1" * 48, profile="mock"
     )
     controller._open(session, {"run_id": RUN}, "f" * 64)
+    controller._save_cursor(controller._receipt(SESSION, RUN), 3)
     restarted = MountedRuns(controller.runtime, Sessions())
     asyncio.run(restarted.recover(web.Application()))
     first = restarted._receipt(SESSION, RUN)["result"]
     asyncio.run(restarted.recover(web.Application()))
     assert first == restarted._receipt(SESSION, RUN)["result"]
     assert first["execution_status"] == "interrupted"
+    assert first["last_seq"] == 4
     assert first["writers_stopped"] is False
     assert [action for action, _ in restarted.runtime.harness.calls] == ["GET"]
     assert all(

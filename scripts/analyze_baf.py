@@ -12,14 +12,25 @@ from typing import Any
 
 import yaml
 
-from baf.runner.batch import CONTINUE_EXECUTION
 from baf.runner.catalog import Task, load_dataset
 from baf.runner.evidence import mounted_b5_evidence, validate_evidence
+from baf.runner.mounted_batch import CONTINUE_EXECUTION
 from contracts.mounted_report import validate_mounted_report
 from contracts.validation import ContractError, validate
 
 ROOT = Path(__file__).resolve().parents[1]
 Row = dict[str, Any]
+FUNCTION_NAMES = {
+    "B1": "Чтение и извлечение",
+    "B2": "Поиск",
+    "B3": "Создание файла",
+    "B4": "Редактирование",
+    "B5": "Использование инструмента",
+    "B6": "Генерация кода",
+    "B7": "Рассуждение",
+    "B8": "Синтез из источников",
+    "composite": "Составная задача",
+}
 
 
 def source_name(path: Path) -> str:
@@ -34,6 +45,8 @@ def source_name(path: Path) -> str:
 
 def specifications(path: Path) -> list[Row]:
     catalog = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if catalog.get("version") == 0:
+        return [inventory_entry(task) for task in load_dataset(path, mounted=True)]
     rows = [
         {
             "task_id": item["id"],
@@ -75,6 +88,13 @@ def task_data(task: Task) -> Row:
         "execution_prompt": "\n".join(task.messages),
         "timeout_s": task.timeout_s,
         "evidence_required": task.evidence_required,
+        **({"function": data["title"]} if "title" in data else {}),
+        **({"check": data["check"]} if "check" in data else {}),
+        **(
+            {"decomposition": " → ".join(data["decomposition"])}
+            if "decomposition" in data
+            else {}
+        ),
     }
 
 
@@ -84,7 +104,7 @@ def inventory_entry(task: Task, spec: Row | None = None) -> Row:
         return {**spec, **actual}
     return {
         "task_id": task.id,
-        "function": task.baf,
+        "function": FUNCTION_NAMES.get(task.baf, task.baf),
         "prompt": actual["execution_prompt"],
         "check": "",
         "decomposition": "",
@@ -97,7 +117,7 @@ def inventory(specs: list[Row], tasks: tuple[Task, ...]) -> list[Row]:
     rows = []
     for spec in specs:
         task = by_id.pop(spec["task_id"], None)
-        row = inventory_entry(task, spec) if task else {**spec, "ready": False}
+        row = inventory_entry(task, spec) if task else {"ready": False, **spec}
         rows.append(row)
     rows.extend(inventory_entry(task) for task in by_id.values())
     return rows
@@ -137,6 +157,8 @@ def runs_from_report(report: Row, tasks: tuple[Task, ...]) -> list[Row]:
         validate("report", report)
     if [task.id for task in tasks] != [row["task_id"] for row in report["tasks"]]:
         raise ValueError("Состав или порядок задач в отчёте расходится с датасетом")
+    smoke = report.get("mode") == "smoke"
+    verdict_field = "smoke_status" if smoke else "checker_status"
     rows = []
     for task, entry in zip(tasks, report["tasks"], strict=True):
         result = entry["result"] or {}
@@ -146,7 +168,7 @@ def runs_from_report(report: Row, tasks: tuple[Task, ...]) -> list[Row]:
         row = {
             "task_id": entry["task_id"],
             "run_id": entry["run_id"],
-            "checker_status": entry["checker_status"],
+            verdict_field: entry[verdict_field],
             "execution_status": result.get("execution_status"),
             "collection_status": result.get("collection_status"),
             "cleanup_status": result.get("cleanup_status"),
@@ -165,14 +187,17 @@ def runs_from_report(report: Row, tasks: tuple[Task, ...]) -> list[Row]:
             "image_digest": provenance.get("image_digest"),
         }
         if version == "v1":
-            _check_mounted_verdict(task, entry, result)
+            if not smoke:
+                _check_mounted_verdict(task, entry, result)
+                row["checker_reason"] = entry["checker_reason"]
             row.update(
                 session_id=entry["session_id"],
                 trace_id=result.get("trace_id"),
                 files_status=entry["files_status"],
                 cleanup_status=entry["cleanup_status"],
                 evidence_status=entry["evidence_status"],
-                checker_reason=entry["checker_reason"],
+                observed_model=result.get("observed_model"),
+                provider_auth=snapshot.get("auth"),
                 skip_reason=entry["skip_reason"],
                 attempt_started_at=entry["started_at"],
                 attempt_finished_at=entry["finished_at"],
@@ -203,6 +228,8 @@ def summarize(task_rows: list[Row], runs: list[Row]) -> Row:
     known_tokens = [
         row["tokens_total"] for row in runs if row["tokens_total"] is not None
     ]
+    smoke = bool(runs and "smoke_status" in runs[0])
+    verdict_field = "smoke_status" if smoke else "checker_status"
     return {
         "specification": {
             "tasks": len(task_rows),
@@ -219,7 +246,7 @@ def summarize(task_rows: list[Row], runs: list[Row]) -> Row:
         },
         "results": {
             "runs": len(runs),
-            "checker_statuses": dict(Counter(row["checker_status"] for row in runs)),
+            f"{verdict_field}es": dict(Counter(row[verdict_field] for row in runs)),
             "models": sorted({row["model"] for row in runs if row["model"]}),
             "duration_s": describe(
                 [row["duration_s"] for row in runs if row["duration_s"] is not None]
@@ -314,7 +341,8 @@ def main() -> None:
     version = report_version(report)
     tasks = load_dataset(args.dataset, mounted=version == "v1")
     runs = runs_from_report(report, tasks)
-    task_rows = inventory(specifications(args.catalog), tasks)
+    specs = specifications(args.catalog)
+    task_rows = inventory(specs, tasks)
     summary = summarize(task_rows, runs)
     wall_s = (
         datetime.fromisoformat(report["finished_at"])
@@ -334,18 +362,30 @@ def main() -> None:
         }
     )
     if version == "v1":
+        smoke = report.get("mode") == "smoke"
+        counters = ("technical_skips", "success")
+        if smoke:
+            summary["results"].pop("model_metadata_missing")
+        else:
+            counters += ("evaluated", "wrong_answers")
+            summary["results"]["course_model_status"] = report["course_model_status"]
+            summary["results"]["model_metadata_missing"] += [
+                key
+                for key in (
+                    "source",
+                    "comparison",
+                    "baseline_model_version",
+                    "baseline_intelligence_index",
+                    "baseline_source",
+                )
+                if report["course_model_status"].get(key) is None
+            ]
         summary["results"].update(
             {
                 "report_version": version,
-                **{
-                    field: report[field]
-                    for field in (
-                        "evaluated",
-                        "wrong_answers",
-                        "technical_skips",
-                        "success",
-                    )
-                },
+                "mode": "smoke" if smoke else "quality",
+                "interrupted": report.get("interrupted", False),
+                **{field: report[field] for field in counters},
             }
         )
     sources = {
@@ -363,15 +403,21 @@ def main() -> None:
         sources.update(
             {
                 ROOT / "baf/runner/mounted_files.py",
+                ROOT / "baf/runner/python_grader.py",
                 ROOT / "contracts/mounted.py",
                 ROOT / "contracts/mounted.schema.json",
                 ROOT / "contracts/mounted_report.py",
                 ROOT / "contracts/mounted_report.schema.json",
             }
         )
+    for spec in specs:
+        if "directory" in spec:
+            sources.add(ROOT / spec["directory"] / "task.yaml")
     for task in tasks:
         sources.update({task.directory / "task.yaml", task.checker_path})
         sources.update(task.directory.glob("*.json"))
+        sources.update(task.directory.glob("expected.yaml"))
+        sources.update(task.directory.glob("edits.yaml"))
         sources.update(
             task.directory / "fixture" / file.path for file in task.fixture_files
         )

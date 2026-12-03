@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+
+_FRAME_END = re.compile(rb"\n\n|\r\n\r\n")
 
 
 class SSEObserver:
@@ -12,27 +15,18 @@ class SSEObserver:
         self.limit = max_event_bytes
         self.terminal: str | None = None
         self.usage: dict[str, Any] | None = None
+        self.model: object = None
 
     def feed(self, chunk: bytes) -> None:
         self.buffer += chunk
-        while True:
-            candidates = [
-                (self.buffer.find(separator), separator)
-                for separator in (b"\n\n", b"\r\n\r\n")
-                if separator in self.buffer
-            ]
-            if not candidates:
-                if len(self.buffer) > self.limit:
-                    raise ValueError("sse_event_too_large")
-                return
-            position, separator = min(candidates, key=lambda value: value[0])
-            if position > self.limit:
+        while boundary := _FRAME_END.search(self.buffer):
+            if boundary.start() > self.limit:
                 raise ValueError("sse_event_too_large")
-            frame, self.buffer = (
-                self.buffer[:position],
-                self.buffer[position + len(separator) :],
-            )
+            frame = self.buffer[: boundary.start()]
+            self.buffer = self.buffer[boundary.end() :]
             self._event(frame)
+        if len(self.buffer) > self.limit:
+            raise ValueError("sse_event_too_large")
 
     def _event(self, frame: bytes) -> None:
         lines = frame.decode("utf-8").splitlines()
@@ -52,3 +46,4 @@ class SSEObserver:
             response = event.get("response", {})
             usage = response.get("usage") if isinstance(response, dict) else None
             self.usage = usage if isinstance(usage, dict) else None
+            self.model = response.get("model") if isinstance(response, dict) else None

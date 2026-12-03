@@ -18,6 +18,12 @@ from services.llm_proxy.providers.responses import ResponsesAdapter
 TOKEN = "management-test-token-not-secret-00000"
 KEY = "test-provider-key-not-a-real-secret"
 AUTH = {"Authorization": "Bearer " + TOKEN}
+RUN = {
+    "provider_profile": "course-provider",
+    "version": "v1",
+    "session_id": "a" * 32,
+    "run_id": "b" * 32,
+}
 
 
 def profile_file(tmp_path: Path, endpoint: str, protocol: str = "responses") -> Path:
@@ -55,14 +61,12 @@ def completed() -> bytes:
 
 
 async def run_request(client: TestClient) -> ClientResponse:
-    opened = await client.post(
-        "/v0/runs/api-run", json={"provider_profile": "course-provider"}, headers=AUTH
-    )
+    opened = await client.post("/v1/runs/api-run", json=RUN, headers=AUTH)
     assert opened.status == 200, await opened.text()
     token = (await opened.json())["inference_token"]
     assert token != KEY
     return await client.post(
-        "/v0/runs/api-run/responses",
+        "/v1/runs/api-run/responses",
         headers={"Authorization": "Bearer " + token},
         json={"model": "course-model-id", "stream": True, "input": []},
     )
@@ -78,9 +82,9 @@ def test_missing_or_invalid_api_key_rejected_before_start(
         app = create_app(path, tmp_path / "state", TOKEN, environ=environ)
         async with TestClient(TestServer(app)) as client:
             reply = await client.post(
-                "/v0/runs/api-run",
+                "/v1/runs/api-run",
                 headers=AUTH,
-                json={"provider_profile": "course-provider"},
+                json=RUN,
             )
             assert reply.status == 401
             assert await reply.json() == {"error": "auth_error"}
@@ -152,7 +156,7 @@ def test_bearer_forwarded_once_usage_saved_without_secret(tmp_path: Path) -> Non
                 assert response.status == 200
                 assert "response.completed" in await response.text()
                 status = await (
-                    await client.get("/v0/runs/api-run", headers=AUTH)
+                    await client.get("/v1/runs/api-run", headers=AUTH)
                 ).json()
                 assert status["tokens"]["actual"] == 12
                 assert status["tokens"]["output_limit"] == 256

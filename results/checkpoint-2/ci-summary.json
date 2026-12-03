@@ -1,0 +1,141 @@
+{
+  "version": "v1",
+  "run_directory": "offline-suite-20261121T124142Z-ce1291",
+  "command": "make test-ci",
+  "passed": true,
+  "groups": {
+    "unit-ui": true,
+    "mounted-infra": true,
+    "smoke-baf": true
+  },
+  "unit_ui": "433 passed in 102.04s (0:01:42)",
+  "mounted_checks": [
+    "parallel_mounts_and_isolation",
+    "session_capacity_rejection",
+    "owner_and_credentials",
+    "read_only_bidirectional_and_conflicting_edits",
+    "parallel_turns_idempotency_and_http_reconnect",
+    "export_disk_quota"
+  ],
+  "per_session_limits": {
+    "rw": {
+      "cpu": 0.12,
+      "memory_bytes": 320000000,
+      "swap_bytes": 0,
+      "pids": 64,
+      "tmpfs_bytes": 8003584,
+      "uid": 1000,
+      "capabilities": 0,
+      "no_new_privileges": 1,
+      "network_denied": true,
+      "up_non_loopback": []
+    },
+    "ro": {
+      "cpu": 0.12,
+      "memory_bytes": 320000000,
+      "swap_bytes": 0,
+      "pids": 64,
+      "tmpfs_bytes": 8003584,
+      "uid": 1000,
+      "capabilities": 0,
+      "no_new_privileges": 1,
+      "network_denied": true,
+      "up_non_loopback": []
+    }
+  },
+  "faults": {
+    "cancelled": {
+      "execution_status": "cancelled",
+      "collection_status": "complete",
+      "writers_stopped": true,
+      "duration_s": 14.843416589999833
+    },
+    "timeout": {
+      "execution_status": "timeout",
+      "collection_status": "complete",
+      "writers_stopped": true,
+      "duration_s": 58.3695881929998
+    },
+    "harness_crash": {
+      "execution_status": "transport_error",
+      "collection_status": "complete",
+      "writers_stopped": true,
+      "duration_s": 15.68153221600005
+    },
+    "ssh_disconnect": {
+      "execution_status": "transport_error",
+      "collection_status": "incomplete",
+      "writers_stopped": false,
+      "duration_s": 3.0838861679999354
+    }
+  },
+  "session_cleanup": {
+    "ro": {
+      "confirmed": true,
+      "tunnel_closed": true,
+      "export_drained": true,
+      "sandbox_absent": true,
+      "volume_absent": true
+    },
+    "rw": {
+      "confirmed": true,
+      "tunnel_closed": true,
+      "export_drained": true,
+      "sandbox_absent": true,
+      "volume_absent": true
+    },
+    "cancelled": {
+      "confirmed": true,
+      "tunnel_closed": true,
+      "export_drained": true,
+      "sandbox_absent": true,
+      "volume_absent": true
+    },
+    "timeout": {
+      "confirmed": true,
+      "tunnel_closed": true,
+      "export_drained": true,
+      "sandbox_absent": true,
+      "volume_absent": true
+    },
+    "harness_crash": {
+      "confirmed": true,
+      "tunnel_closed": true,
+      "export_drained": true,
+      "sandbox_absent": true,
+      "volume_absent": true
+    },
+    "ssh_disconnect": {
+      "confirmed": true,
+      "tunnel_closed": true,
+      "export_drained": true,
+      "sandbox_absent": true,
+      "volume_absent": true
+    }
+  },
+  "smoke": {
+    "tasks": [
+      "B1.1",
+      "B2.1",
+      "B3.1",
+      "B4.1",
+      "B5.1",
+      "B6.1",
+      "B7.1",
+      "B8.1"
+    ],
+    "passed": 8,
+    "evaluated_for_quality": 0
+  },
+  "cleanup": {
+    "status": "success",
+    "resources": {
+      "compose_containers": 0,
+      "compose_volumes": 0,
+      "compose_networks": 0,
+      "runtime_containers": 0,
+      "runtime_volumes": 0,
+      "workspace_drivers": 0
+    }
+  }
+}

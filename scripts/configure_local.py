@@ -94,13 +94,12 @@ def configure(provenance_path: Path, env_path: Path = Path(".env")) -> None:
         LOCAL_GID=str(os.getgid()),
         RESULTS_PATH=str(Path("results").resolve()),
     )
-    for name, value in changes.items():
-        lines = [
-            line
-            for line in lines
-            if not (match := ASSIGNMENT.match(line)) or match[1] != name
-        ]
-        lines.append(name + "=" + value)
+    lines = [
+        line
+        for line in lines
+        if not (match := ASSIGNMENT.match(line)) or match[1] not in changes
+    ]
+    lines.extend(f"{name}={value}" for name, value in changes.items())
     Path("results").mkdir(exist_ok=True)
     temporary = None
     try:

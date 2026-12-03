@@ -13,6 +13,10 @@ class DockerError(RuntimeError):
     """Операция Docker не подтверждена, включая неоднозначный таймаут."""
 
 
+class DockerStorageError(DockerError):
+    """Docker Engine отказал из-за исчерпания файловой системы."""
+
+
 @dataclass(frozen=True)
 class DockerReply:
     stdout: bytes
@@ -58,6 +62,8 @@ class Docker:
                 process.stdin.close()
                 stdout, stderr = await asyncio.gather(*readers)
                 code = await process.wait()
+            if check and code != 0 and b"no space left on device" in stderr[0].lower():
+                raise DockerStorageError("storage_budget_exceeded")
             if stdout[1] or (check and code != 0):
                 raise DockerError(
                     "docker_output_limit" if stdout[1] else "docker_failed"

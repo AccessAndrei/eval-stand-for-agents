@@ -27,7 +27,7 @@ def configure(
     proxy_url: str,
     inference_token: str,
     model: str,
-    session_id: str | None = None,
+    session_id: str,
     reuse_home: bool = False,
 ) -> dict[str, str]:
     if not reuse_home:
@@ -39,10 +39,9 @@ def configure(
         "PROJECT_ID": project_id,
         "SANDBOX_HANDLE": handle,
         "RUN_ID": run_id,
+        "SANDBOX_SESSION_ID": session_id,
         "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
     }
-    if session_id is not None:
-        relay_env["SANDBOX_SESSION_ID"] = session_id
     env_toml = [
         "include_local = false",
         'default = "sandbox"',

@@ -6,3 +6,4 @@ messages:
 answer_file: answer.txt
 timeout_s: 180
 fixture_files: [schedule.csv]
+check: Правильное решение о пересадке и время между рейсами.

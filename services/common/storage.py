@@ -18,6 +18,14 @@ def encode(value: object) -> bytes:
     ).encode()
 
 
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def atomic_json(path: Path, value: object) -> None:
     data = encode(value)
     temporary = path.with_suffix(path.suffix + ".pending")
@@ -26,11 +34,7 @@ def atomic_json(path: Path, value: object) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    sync_directory(path.parent)
 
 
 class Storage:
@@ -105,11 +109,7 @@ class Storage:
                 os.fsync(stream.fileno())
             os.replace(reserve, destination)
             for parent in {reserve.parent, destination.parent}:
-                directory = os.open(parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                sync_directory(parent)
             # Имя результата уже устойчиво: теперь можно освободить хвост.
             with destination.open("r+b") as stream:
                 stream.truncate(len(data))

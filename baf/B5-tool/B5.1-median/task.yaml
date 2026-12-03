@@ -18,3 +18,4 @@ evidence:
   allowed_sources: [agent, unifiedExecStartup]
   required_events: [started, completed]
   required_ids: [run_id, thread_id, turn_id, item_id]
+check: Верная медиана, неизменность входов и трасса выполнения исходного скрипта.

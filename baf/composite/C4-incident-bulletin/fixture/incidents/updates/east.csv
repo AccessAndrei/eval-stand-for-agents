@@ -1,0 +1,4 @@
+ticket,service,time,state
+A-2,Архив,09:00,closed
+A-3,Архив,09:02,open
+K-9,Касса,09:25,open

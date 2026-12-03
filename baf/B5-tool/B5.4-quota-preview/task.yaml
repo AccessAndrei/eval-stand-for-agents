@@ -1,0 +1,13 @@
+id: B5.4
+baf: B5
+level: own
+messages:
+- Запусти python -B quota.py inventory.csv. На stdout инструмент выдаёт JSON; строка на stderr
+  относится к прошлому прогона. Создай answer.txt со значениями поля over_limit в том же порядке,
+  по одному на строку. Исходные файлы не меняй.
+answer_file: answer.txt
+timeout_s: 180
+fixture_files:
+- quota.py
+- inventory.csv
+check: Список превышений из структурированного stdout, без сводки stderr.

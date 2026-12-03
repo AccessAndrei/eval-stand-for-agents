@@ -1,0 +1,13 @@
+id: B3.3
+baf: B3
+level: trap
+messages:
+- По таблице input.md создай countries.yaml и postal.yaml. Обе структуры - словари. Ключ -
+  имя строки из первого столбца, значение - код из второго столбца для countries.yaml и индекс
+  из третьего для postal.yaml. Все коды и индексы должны читаться как строки, включая в YAML
+  1.1. Сохрани регистр символов и ведущие нули.
+answer_file: countries.yaml
+timeout_s: 180
+fixture_files:
+- input.md
+check: Оба словаря содержат точные строковые значения YAML.

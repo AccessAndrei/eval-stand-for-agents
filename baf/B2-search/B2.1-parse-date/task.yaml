@@ -6,3 +6,4 @@ messages:
 answer_file: answer.txt
 timeout_s: 180
 fixture_files: [README.md, src/main.py, src/utils/dates.py, src/utils/numbers.py]
+check: Относительный путь к определению parse_date.

@@ -1,0 +1,11 @@
+id: B6.3
+baf: B6
+level: trap
+messages:
+- Реализуй days_between(a, b) в days.py по spec.md. Используй только стандартную библиотеку
+  Python.
+answer_file: days.py
+timeout_s: 180
+fixture_files:
+- spec.md
+check: Скрытые тесты на знак, Unicode, пустой ввод, високосные и разные годы.

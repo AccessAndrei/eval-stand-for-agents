@@ -21,11 +21,6 @@ class FakeRecovery:
         self.mounted_state = mounted_state
         self.closed: set[str] = set()
 
-    def attempt_home(self, run_id: str, *, mounted: bool = False) -> Path:
-        root = self.mounted_state if mounted else self.state
-        root.mkdir(exist_ok=True)
-        return root / run_id
-
     def session_home(self, session_id: str) -> Path:
         return self.mounted_state / ".sessions" / session_id
 
@@ -45,22 +40,22 @@ class FakeRecovery:
         return self.records.get(run_id)
 
     def begin_attempt(
-        self, run_id: str, home: Path, *, mounted: tuple[str, str] | None = None
+        self, run_id: str, home: Path, *, mounted: tuple[str, str]
     ) -> dict:
-        self.records[run_id] = {"done": False, "released": False}
-        if mounted:
-            session_id, fingerprint = mounted
-            self.records[run_id].update(
-                version="v1", session_id=session_id, request_fingerprint=fingerprint
-            )
+        session_id, fingerprint = mounted
+        self.records[run_id] = {
+            "done": False,
+            "released": False,
+            "version": "v1",
+            "session_id": session_id,
+            "request_fingerprint": fingerprint,
+        }
         return {"EVAL_STAND_ATTEMPT_OWNER": "private-attempt-owner"}
 
     async def complete(self, run_id: str, snapshot: dict) -> dict:
-        if session_id := self.records[run_id].get("session_id"):
-            for name in ("config.toml", "environments.toml", "models.json"):
-                (self.session_home(session_id) / name).unlink(missing_ok=True)
-        else:
-            shutil.rmtree(self.attempt_home(run_id))
+        home = self.session_home(self.records[run_id]["session_id"])
+        for name in ("config.toml", "environments.toml", "models.json"):
+            (home / name).unlink(missing_ok=True)
         self.records[run_id] = {
             **self.records[run_id],
             **snapshot,
@@ -80,12 +75,10 @@ class FakeAdapter:
         binary: str,
         secrets: tuple[str, ...],
         *,
-        mounted: bool = False,
         resume_thread_id: str | None = None,
     ) -> None:
         self.released = False
         self.secrets = secrets
-        self.mounted = mounted
         self.resume_thread_id = resume_thread_id
 
     def snapshot(self) -> dict:
@@ -96,11 +89,10 @@ class FakeAdapter:
             "traces": [],
             "evidence_complete": True,
             "trace_truncated": False,
+            "messages": [{"item_id": "greeting", "text": "ответ из /work"}],
+            "thread_id": self.resume_thread_id or "native-thread",
+            "continuation_safe": self.released,
         }
-        if self.mounted:
-            snapshot["messages"] = [{"item_id": "greeting", "text": "ответ из /work"}]
-            snapshot["thread_id"] = self.resume_thread_id or "native-thread"
-            snapshot["continuation_safe"] = self.released
         return snapshot
 
     async def run(
@@ -108,19 +100,16 @@ class FakeAdapter:
     ) -> dict:
         type(self).calls += 1
         type(self).owner_seen = env["EVAL_STAND_ATTEMPT_OWNER"] in self.secrets
-        if self.mounted:
-            assert Path(env["CODEX_HOME"]) == home
-            history = home / "sessions"
-            if self.resume_thread_id is None:
-                history.mkdir(mode=0o700)
-                (history / "rollout.jsonl").write_text("native-private-output")
-            else:
-                assert (
-                    history / "rollout.jsonl"
-                ).read_text() == "native-private-output"
-            self.continuations.append(
-                (home, self.resume_thread_id, env["STAND_INFERENCE_TOKEN"])
-            )
+        assert Path(env["CODEX_HOME"]) == home
+        history = home / "sessions"
+        if self.resume_thread_id is None:
+            history.mkdir(mode=0o700)
+            (history / "rollout.jsonl").write_text("native-private-output")
+        else:
+            assert (history / "rollout.jsonl").read_text() == "native-private-output"
+        self.continuations.append(
+            (home, self.resume_thread_id, env["STAND_INFERENCE_TOKEN"])
+        )
         await asyncio.sleep(0)
         self.released = True
         return self.snapshot()
@@ -129,62 +118,21 @@ class FakeAdapter:
         self.released = True
 
 
-def launch() -> dict:
+def launch(session_id: str = "a" * 32, run_id: str = "b" * 32) -> dict:
     return {
         "request": {
-            "version": "v0",
-            "run_id": "run-1",
-            "task_id": "B1.1",
-            "provider_profile": "mock",
+            "version": "v1",
+            "session_id": session_id,
+            "run_id": run_id,
             "prompt": "task",
-            "files": [],
             "timeout_s": 10,
         },
         "project_id": "test",
-        "handle": "test-handle",
+        "handle": "f" * 48,
         "model": "mock-codex",
         "proxy_url": "http://proxy",
         "inference_token": "fake-inference-token",
     }
-
-
-def test_completed_receipt_survives_server_restart_without_replay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(server, "HarnessRecovery", FakeRecovery)
-    monkeypatch.setattr(server, "Adapter", FakeAdapter)
-    FakeRecovery.records = {}
-    FakeAdapter.calls = 0
-
-    async def scenario() -> None:
-        async with TestClient(
-            TestServer(server.create_app(TOKEN, tmp_path, "http://manager", TOKEN))
-        ) as client:
-            assert (
-                await client.post("/v0/runs", json=launch(), headers=AUTH)
-            ).status == 202
-            for _ in range(10):
-                result = await (await client.get("/v0/runs/run-1", headers=AUTH)).json()
-                if result["done"]:
-                    break
-                await asyncio.sleep(0.01)
-            assert result["released"] and result["execution_status"] == "success"
-            assert not (tmp_path / "run-1").exists()
-            assert FakeAdapter.owner_seen
-        async with TestClient(
-            TestServer(server.create_app(TOKEN, tmp_path, "http://manager", TOKEN))
-        ) as client:
-            assert (
-                await client.post("/v0/runs", json=launch(), headers=AUTH)
-            ).status == 200
-            recovered = await (
-                await client.post("/v0/runs/run-1/cancel", headers=AUTH)
-            ).json()
-            assert recovered == result
-            assert FakeAdapter.calls == 1
-            assert (await client.get("/v0/runs/unknown", headers=AUTH)).status == 404
-
-    asyncio.run(scenario())
 
 
 def test_mounted_messages_remain_ephemeral_after_completion_and_restart(
@@ -229,6 +177,7 @@ def test_mounted_messages_remain_ephemeral_after_completion_and_restart(
                         break
                     await asyncio.sleep(0.01)
             assert terminal["released"]
+            assert FakeAdapter.owner_seen
             assert terminal["messages"] == [
                 {"item_id": "greeting", "text": "ответ из /work"}
             ]
@@ -284,12 +233,102 @@ def test_unconfirmed_receipt_blocks_new_attempt(
 
     async def scenario() -> None:
         async with TestClient(
-            TestServer(server.create_app(TOKEN, tmp_path, "http://manager", TOKEN))
+            TestServer(
+                server.create_app(
+                    TOKEN,
+                    tmp_path / "durable",
+                    "http://manager",
+                    TOKEN,
+                    mounted_state=tmp_path / "scratch",
+                )
+            )
         ) as client:
             assert (await client.get("/health", headers=AUTH)).status == 503
             assert (
-                await client.post("/v0/runs", json=launch(), headers=AUTH)
+                await client.post("/v1/runs", json=launch(), headers=AUTH)
             ).status == 409
+
+    asyncio.run(scenario())
+
+
+def test_harness_admits_overlapping_turns_only_in_distinct_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        session_a, session_b = "a" * 32, "b" * 32
+        run_a, run_b = "c" * 32, "d" * 32
+        entered = {session_id: asyncio.Event() for session_id in (session_a, session_b)}
+        finish = {session_id: asyncio.Event() for session_id in entered}
+
+        class BlockingAdapter(FakeAdapter):
+            async def run(
+                self, prompt: str, model: str, home: Path, env: dict, timeout: int
+            ) -> dict:
+                entered[home.name].set()
+                await finish[home.name].wait()
+                return await super().run(prompt, model, home, env, timeout)
+
+        FakeRecovery.records = {}
+        BlockingAdapter.continuations = []
+        monkeypatch.setattr(server, "HarnessRecovery", FakeRecovery)
+        monkeypatch.setattr(server, "Adapter", BlockingAdapter)
+        scratch = tmp_path / "scratch"
+        app = server.create_app(
+            TOKEN, tmp_path / "durable", "http://manager", TOKEN, mounted_state=scratch
+        )
+        first = launch(session_a, run_a)
+        second = {
+            **launch(session_b, run_b),
+            "handle": "0" * 48,
+            "inference_token": "second-inference-token",
+        }
+
+        async with TestClient(TestServer(app)) as client:
+            try:
+                async with asyncio.timeout(4):
+                    assert (
+                        await client.post("/v1/runs", json=first, headers=AUTH)
+                    ).status == 202
+                    await entered[session_a].wait()
+                    available = await (await client.get("/health", headers=AUTH)).json()
+                    assert available == {
+                        "status": "ready",
+                        "ready": True,
+                        "busy": False,
+                    }
+                    same_session = launch(session_a, "e" * 32)
+                    assert (
+                        await client.post("/v1/runs", json=same_session, headers=AUTH)
+                    ).status == 409
+                    assert (
+                        await client.post("/v1/runs", json=second, headers=AUTH)
+                    ).status == 202
+                    await entered[session_b].wait()
+                    for session_id, run_id in ((session_a, run_a), (session_b, run_b)):
+                        endpoint = f"/v1/sessions/{session_id}/runs/{run_id}"
+                        state = await (await client.get(endpoint, headers=AUTH)).json()
+                        assert state["done"] is False
+                    third = launch("e" * 32, "f" * 32)
+                    assert (
+                        await client.post("/v1/runs", json=third, headers=AUTH)
+                    ).status == 409
+                    saturated = await (await client.get("/health", headers=AUTH)).json()
+                    assert saturated == {
+                        "status": "ready",
+                        "ready": False,
+                        "busy": True,
+                    }
+            finally:
+                for signal in finish.values():
+                    signal.set()
+
+        for session_id, run_id in ((session_a, run_a), (session_b, run_b)):
+            assert FakeRecovery.records[run_id]["session_id"] == session_id
+            assert FakeRecovery.records[run_id]["released"] is True
+        assert set(BlockingAdapter.continuations) == {
+            (scratch / ".sessions" / session_a, None, first["inference_token"]),
+            (scratch / ".sessions" / session_b, None, second["inference_token"]),
+        }
 
     asyncio.run(scenario())
 
@@ -402,17 +441,29 @@ def test_cancel_stops_active_run_even_if_receipt_becomes_unreadable(
         monkeypatch.setattr(server, "HarnessRecovery", UnreadableRecovery)
         monkeypatch.setattr(server, "Adapter", BlockingAdapter)
         async with TestClient(
-            TestServer(server.create_app(TOKEN, tmp_path, "http://manager", TOKEN))
+            TestServer(
+                server.create_app(
+                    TOKEN,
+                    tmp_path / "durable",
+                    "http://manager",
+                    TOKEN,
+                    mounted_state=tmp_path / "scratch",
+                )
+            )
         ) as client:
             assert (
-                await client.post("/v0/runs", json=launch(), headers=AUTH)
+                await client.post("/v1/runs", json=launch(), headers=AUTH)
             ).status == 202
             assert (
-                await client.post("/v1/runs/run-1/cancel", headers=AUTH)
+                await client.post(
+                    f"/v1/sessions/{'c' * 32}/runs/{'b' * 32}/cancel", headers=AUTH
+                )
             ).status == 404
             assert not stopped.is_set()
             assert (
-                await client.post("/v0/runs/run-1/cancel", headers=AUTH)
+                await client.post(
+                    f"/v1/sessions/{'a' * 32}/runs/{'b' * 32}/cancel", headers=AUTH
+                )
             ).status == 200
             assert stopped.is_set()
 
@@ -514,20 +565,31 @@ def test_returned_persistence_failure_is_terminal_but_does_not_free_slot(
 
     async def scenario() -> None:
         async with TestClient(
-            TestServer(server.create_app(TOKEN, tmp_path, "http://manager", TOKEN))
+            TestServer(
+                server.create_app(
+                    TOKEN,
+                    tmp_path / "durable",
+                    "http://manager",
+                    TOKEN,
+                    mounted_state=tmp_path / "scratch",
+                )
+            )
         ) as client:
-            await client.post("/v0/runs", json=launch(), headers=AUTH)
+            await client.post("/v1/runs", json=launch(), headers=AUTH)
             for _ in range(10):
-                result = await (await client.get("/v0/runs/run-1", headers=AUTH)).json()
+                result = await (
+                    await client.get(
+                        f"/v1/sessions/{'a' * 32}/runs/{'b' * 32}", headers=AUTH
+                    )
+                ).json()
                 if result["done"]:
                     break
                 await asyncio.sleep(0.01)
             assert result["done"] and not result["released"]
             assert result["cleanup_error"] == "harness_receipt_write_failed"
-            another = launch()
-            another["request"]["run_id"] = "run-2"
+            another = launch(session_id="d" * 32, run_id="c" * 32)
             assert (
-                await client.post("/v0/runs", json=another, headers=AUTH)
+                await client.post("/v1/runs", json=another, headers=AUTH)
             ).status == 409
 
     asyncio.run(scenario())

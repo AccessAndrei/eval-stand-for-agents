@@ -19,7 +19,7 @@ import asyncssh
 from contracts import ContractError
 from contracts.mounted import validate_mounted
 
-from .export import WorkspaceExport
+from .export import WorkspaceExport, WriteReservation
 
 _IDENTIFIER = re.compile(r"[0-9a-f]{32}")
 _MAX_RESPONSE_BYTES = 4_000_000
@@ -62,12 +62,14 @@ class ClientError(RuntimeError):
         http_status: int | None = None,
         *,
         earliest_seq: int | None = None,
+        run_status: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(f"{stage}: {code}")
         self.stage = stage
         self.code = code
         self.http_status = http_status
         self.earliest_seq = earliest_seq
+        self.run_status = run_status
 
 
 @dataclass(frozen=True)
@@ -136,7 +138,16 @@ async def _require_success(response: aiohttp.ClientResponse, stage: str) -> None
         if code == "history_unavailable" and type(earliest) is int and earliest >= 0
         else None
     )
-    raise ClientError(stage, code, status, earliest_seq=seq)
+    run_status = payload.get("run_status")
+    raise ClientError(
+        stage,
+        code,
+        status,
+        earliest_seq=seq,
+        run_status=run_status
+        if code == "history_unavailable" and isinstance(run_status, dict)
+        else None,
+    )
 
 
 class MountedClient:
@@ -184,6 +195,9 @@ class MountedClient:
         if self._http is not None:
             raise RuntimeError("Клиент уже открыт")
         self._http = aiohttp.ClientSession(
+            base_url=self.gateway_url,
+            headers={"Authorization": f"Bearer {self._token}"},
+            timeout=self._deadline(),
             trust_env=False,
             cookie_jar=aiohttp.DummyCookieJar(),
             read_bufsize=_MAX_EVENT_BYTES // 2,
@@ -209,6 +223,7 @@ class MountedClient:
         write_limit: int = 64_000_000,
         protected_paths: Iterable[str] = (),
         entry_limit: int = 256,
+        spend_write: WriteReservation | None = None,
     ) -> MountedSession:
         """Создать локальные идентификаторы до первого запроса."""
         self._connection()
@@ -222,6 +237,7 @@ class MountedClient:
             write_limit=write_limit,
             protected_paths=protected_paths,
             entry_limit=entry_limit,
+            spend_write=spend_write,
         )
         session = MountedSession(self, profile, mode, exporter)
         self._sessions.add(session)
@@ -259,9 +275,6 @@ class MountedClient:
             raise RuntimeError("Откройте MountedClient через async with")
         return self._http
 
-    def _headers(self, proof: str) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}", "X-Session-Proof": proof}
-
     def _deadline(self, timeout: float | None = None) -> aiohttp.ClientTimeout:
         return aiohttp.ClientTimeout(
             total=self.timeout if timeout is None else _time_limit(timeout),
@@ -280,7 +293,7 @@ class MountedSession:
         self.session_id = secrets.token_hex(16)
         self.profile = profile
         self.mode = mode
-        self._proof = secrets.token_hex(32)
+        self._headers = {"X-Session-Proof": secrets.token_hex(32)}
         self._key = asyncssh.generate_private_key("ssh-ed25519")
         self._client = client
         self._exporter = exporter
@@ -305,21 +318,20 @@ class MountedSession:
         try:
             async with self._client._connection().request(
                 method,
-                self._client.gateway_url + path,
+                path,
                 json=payload,
-                headers=self._client._headers(self._proof),
-                timeout=self._client._deadline(),
+                headers=self._headers,
                 allow_redirects=False,
             ) as response:
-                if method == "DELETE" and response.status == 502:
-                    raw = await _read(response, stage)
-                    snapshot = _object(raw, stage, "invalid_response")
-                    if snapshot.get("cleanup_status") == "failed":
-                        return snapshot
+                cleanup_failed = method == "DELETE" and response.status == 502
+                if not cleanup_failed:
+                    await _require_success(response, stage)
+                snapshot = _object(
+                    await _read(response, stage), stage, "invalid_response"
+                )
+                if cleanup_failed and snapshot.get("cleanup_status") != "failed":
                     raise ClientError(stage, "cleanup_unconfirmed", 502)
-                await _require_success(response, stage)
-                raw = await _read(response, stage)
-                return _object(raw, stage, "invalid_response")
+                return snapshot
         except (aiohttp.ClientError, TimeoutError, OSError):
             raise ClientError(stage, "gateway_transport_error") from None
 
@@ -518,38 +530,52 @@ class MountedSession:
         """Открыть поток исходного запуска с последнего полученного seq."""
         if type(after) is not int or after < 0:
             raise ValueError("Курсор событий должен быть неотрицательным целым")
-        url = f"{self._client.gateway_url}{self._run_path(run_id)}/events"
-        terminal = False
+        path = f"{self._run_path(run_id)}/events"
         last = after
-        try:
-            async with self._client._connection().get(
-                url,
-                params={"after": str(after)},
-                headers=self._client._headers(self._proof),
-                timeout=self._client._deadline(timeout),
-                allow_redirects=False,
-            ) as response:
-                await _require_success(response, "events")
-                async for line in response.content:
-                    if terminal or len(line) > _MAX_EVENT_BYTES:
-                        raise ClientError("events", "invalid_event")
-                    event = _object(line, "events", "invalid_event")
-                    try:
-                        validate_mounted("event", event)
-                    except ContractError:
-                        raise ClientError("events", "invalid_event") from None
-                    sequence = event["seq"]
-                    if sequence != last + 1:
-                        raise ClientError("events", "invalid_event")
-                    if event["type"] == "result":
-                        self._check_run(event["result"], run_id, "events")
-                        terminal = True
-                    last = sequence
-                    yield event
-        except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
-            raise ClientError("events", "stream_interrupted") from None
-        if not terminal:
-            raise ClientError("events", "stream_incomplete")
+        terminal = False
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + (
+            self._client.timeout if timeout is None else _time_limit(timeout)
+        )
+        while (remaining := deadline - clock()) > 0:
+            try:
+                async with self._client._connection().get(
+                    path,
+                    params={"after": str(last)},
+                    headers=self._headers,
+                    timeout=self._client._deadline(remaining),
+                    allow_redirects=False,
+                ) as response:
+                    await _require_success(response, "events")
+                    async for line in response.content:
+                        if terminal or len(line) > _MAX_EVENT_BYTES:
+                            raise ClientError("events", "invalid_event")
+                        if not line.endswith(b"\n"):
+                            break
+                        event = _object(line, "events", "invalid_event")
+                        try:
+                            validate_mounted("event", event)
+                        except ContractError:
+                            raise ClientError("events", "invalid_event") from None
+                        if event["seq"] != last + 1:
+                            raise ClientError("events", "invalid_event")
+                        if event["type"] == "result":
+                            self._check_run(event["result"], run_id, "events")
+                            terminal = True
+                        last = event["seq"]
+                        yield event
+            except ClientError as error:
+                if error.run_status is not None:
+                    self._check_run(error.run_status, run_id, "events")
+                raise
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                pass
+            except ValueError:
+                raise ClientError("events", "invalid_event") from None
+            if terminal:
+                return
+            await asyncio.sleep(min(0.2, max(0, deadline - clock())))
+        raise ClientError("events", "stream_interrupted")
 
     async def close(self) -> CloseReport:
         """Остановить серверную среду до отзыва доступа к локальной папке."""

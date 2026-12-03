@@ -42,11 +42,6 @@ USER 0:0
 RUN chown 0:0 /state
 CMD ["python", "-m", "services.workspace_broker.server"]
 
-FROM runtime AS runner
-COPY baf/__init__.py /app/baf/__init__.py
-COPY baf/runner /app/baf/runner
-ENTRYPOINT ["python", "-m", "baf.runner", "--protocol", "v0"]
-
 FROM runtime AS harness
 COPY --from=codex-source /usr/local/bin/codex /usr/local/bin/codex
 COPY --from=codex-source /usr/local/share/codex-build /usr/local/share/codex-build

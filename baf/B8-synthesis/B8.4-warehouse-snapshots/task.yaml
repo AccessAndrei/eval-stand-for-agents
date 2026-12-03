@@ -1,0 +1,14 @@
+id: B8.4
+baf: B8
+level: own
+messages:
+- Собери остатки товаров из файлов warehouses/*.csv. Для каждого товара на каждом складе используй
+  запись с самой поздней датой, затем сложи значения по складам. Создай totals.json со словарём
+  код товара -> целый остаток. Учитывай товары, которых нет на части складов.
+answer_file: totals.json
+timeout_s: 180
+fixture_files:
+- warehouses/west.csv
+- warehouses/north.csv
+- warehouses/east.csv
+check: Перед суммированием оставлена последняя запись каждой пары склад и товар.

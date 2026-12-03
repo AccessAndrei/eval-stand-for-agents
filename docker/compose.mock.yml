@@ -28,7 +28,7 @@ services:
         target: /mock-scripts
         read_only: true
         bind: {create_host_path: false}
-    cpus: 0.05
+    cpus: ${MOCK_PROVIDER_CPUS:-0.05}
     mem_limit: 64000000
     memswap_limit: 64000000
     pids_limit: 32

@@ -1,0 +1,15 @@
+report.md:
+  format: markdown_report
+  value:
+    rows:
+    - - region
+      - amount
+    - - east
+      - '11000'
+    - - north
+      - '20000'
+    - - west
+      - '10000'
+    lines:
+    - 'Total: 41000'
+    - 'Top: north'

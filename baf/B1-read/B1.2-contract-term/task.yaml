@@ -1,0 +1,11 @@
+id: B1.2
+baf: B1
+level: medium
+messages:
+- Какой срок оплаты принятой партии в календарных днях установлен договором contract.md? Запиши
+  в answer.txt только целое число.
+answer_file: answer.txt
+timeout_s: 240
+fixture_files:
+- contract.md
+check: Точный срок оплаты, а не сроки передачи или приёмки.

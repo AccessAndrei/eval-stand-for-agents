@@ -1,5 +1,5 @@
-"""Проверяемые контракты v0 без сетевых обращений при разрешении схем."""
+"""Общие типы и контракты сохранённых результатов."""
 
-from .validation import ContractError, fingerprint, schema, validate
+from .validation import ContractError, schema, validate
 
-__all__ = ["ContractError", "fingerprint", "schema", "validate"]
+__all__ = ["ContractError", "schema", "validate"]

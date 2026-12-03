@@ -6,29 +6,37 @@ import asyncio
 import base64
 import hashlib
 import json
-import os
+import logging
 import re
 import secrets
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from aiohttp import ClientError, web
 
 from contracts import ContractError
 from contracts.mounted import validate_mounted
-from services.common.storage import StorageBudgetExceeded, encode
+from services.common.storage import StorageBudgetExceeded, encode, sync_directory
 from services.gateway.clients import Client, RemoteError
 from services.gateway.store import RunStore
+
+if TYPE_CHECKING:
+    from .mounted_runs import MountedRuns
 
 SESSION_ID = re.compile(r"[a-f0-9]{32}")
 SESSION_PROOF = re.compile(r"[a-f0-9]{64}")
 MANAGER_HANDLE = re.compile(r"[a-f0-9]{48}")
 OWNER_HEADER = "X-Session-Proof"
 SESSION_RESERVE_BYTES = 128 * 1024
+SESSION_CLOSE_TIMEOUT = 80
+SESSION_PREPARE_TIMEOUT = 120
+LOGGER = logging.getLogger(__name__)
 ACTIVE_ENVIRONMENTS = {"ready", "executing", "quiescing", "collected"}
 PROFILE_FIELDS = (
     "model",
@@ -83,6 +91,9 @@ class MountedSession:
     cleanup_status: str = "not_started"
     mount_error: str | None = None
     cleanup_error: str | None = None
+    admission_requested: bool = False
+    admitted: bool = False
+    prepare_deadline: float | None = None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -159,16 +170,13 @@ class MountedSessions:
         self.root = store.path / ".mounted-sessions"
         self.root.mkdir(mode=0o700, exist_ok=True)
         # Устойчивая запись в подкаталоге опирается на его имя в общем томе.
-        directory = os.open(store.path, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(store.path)
         self.manager, self.broker, self.proxy = manager, broker, proxy
         self.project_id, self.ssh_port = project_id, ssh_port
         self.locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self.require_inactive: Callable[[str], None] | None = None
-        self.dispose_context: Callable[[str], Awaitable[None]] | None = None
+        self.watched: set[str] = set()
+        self.checks: dict[str, asyncio.Task[None]] = {}
+        self.monitor: asyncio.Task[None] | None = None
 
     def _lock(self, session_id: str) -> asyncio.Lock:
         lock = self.locks.get(session_id)
@@ -199,6 +207,12 @@ class MountedSessions:
             self._record(record.session_id),
             asdict(record),
         )
+        if record.state in {"pending_mount", "ready", "closing"} or (
+            record.state == "failed" and record.cleanup_status != "failed"
+        ):
+            self.watched.add(record.session_id)
+        else:
+            self.watched.discard(record.session_id)
         return record
 
     def _accept(self, record: MountedSession) -> MountedSession:
@@ -319,11 +333,15 @@ class MountedSessions:
                 record, state="ready", manager_handle=handle, mount_error=None
             )
         if state in {"failed", "released"}:
+            lost = record.state == "ready" or any(
+                error.get("code") == "workspace_mount_lost"
+                for error in reply.get("errors", [])
+            )
             return self._change(
                 record,
                 state="failed",
                 manager_handle=handle,
-                mount_error="mount_failed",
+                mount_error="mount_lost" if lost else "mount_failed",
             )
         if state == "provisioning":
             return self._change(record, manager_handle=handle)
@@ -350,7 +368,7 @@ class MountedSessions:
         if reply is not None:
             return self._observe(record, reply)
         if record.manager_handle is not None:
-            return self._change(record, state="failed", mount_error="mount_missing")
+            return self._change(record, state="failed", mount_error="mount_lost")
         return record
 
     async def open(self, request: web.Request) -> web.Response:
@@ -374,6 +392,10 @@ class MountedSessions:
             if previous is not None:
                 if previous.fingerprint != fingerprint:
                     raise SessionError(409, "session_conflict")
+                if self._preparation_expired(previous):
+                    raise SessionError(409, "session_inactive")
+                if previous.state == "pending_mount" and not previous.admitted:
+                    previous = await self._admit(previous)
                 return web.json_response((await self._reconcile(previous)).public())
             snapshot = await self._preflight(profile)
             record = self._accept(
@@ -385,9 +407,34 @@ class MountedSessions:
                     fingerprint,
                     secrets.token_hex(16),
                     snapshot,
+                    prepare_deadline=time.time() + SESSION_PREPARE_TIMEOUT,
                 )
             )
-            return web.json_response(record.public(), status=201)
+            return web.json_response((await self._admit(record)).public(), status=201)
+
+    async def _admit(self, record: MountedSession) -> MountedSession:
+        previously_requested = record.admission_requested
+        record = self._change(record, admission_requested=True)
+        try:
+            reply = await self._remote(
+                self.manager,
+                "manager",
+                "POST",
+                "/v1/environments/admit",
+                self._provision_body(record),
+            )
+        except SessionError as error:
+            if not previously_requested and error.status in {409, 507}:
+                self._record(record.session_id).unlink()
+                self.watched.discard(record.session_id)
+                sync_directory(self.root)
+                (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
+                    missing_ok=True
+                )
+            raise
+        if reply.get("status") != "reserved":
+            raise SessionError(502, "manager_invalid_reply")
+        return self._change(record, admitted=True)
 
     async def status(self, request: web.Request) -> web.Response:
         async with self.locked(request) as record:
@@ -395,7 +442,11 @@ class MountedSessions:
 
     async def tunnel(self, request: web.Request) -> web.Response:
         async with self.locked(request) as record:
-            if record.state not in {"pending_mount", "ready"}:
+            if (
+                record.state not in {"pending_mount", "ready"}
+                or not record.admitted
+                or self._preparation_expired(record)
+            ):
                 raise SessionError(409, "session_inactive")
             body = await _body(request)
             if set(body) != {"tunnel_public_key", "export_host_public_key"}:
@@ -446,6 +497,8 @@ class MountedSessions:
         async with self.locked(request) as record:
             if await _body(request) != {}:
                 raise SessionError(400, "invalid_request")
+            if self._preparation_expired(record):
+                raise SessionError(409, "session_inactive")
             record = await self._reconcile(record)
             if record.state == "ready":
                 return web.json_response(record.public())
@@ -469,96 +522,234 @@ class MountedSessions:
             )
             return web.json_response(self._observe(record, reply).public())
 
-    async def _release(self, record: MountedSession) -> None:
-        if record.mount_requested:
-            environment = await self._lookup(record)
-            if environment is None:
-                if record.manager_handle is not None:
-                    raise SessionError(502, "manager_cleanup_unconfirmed")
-                # У Manager нет записи: под его lock запрещаем запоздалый provision
-                # перед отзывом файлового канала.
-                environment = await self._remote(
-                    self.manager,
-                    "manager",
-                    "DELETE",
-                    f"/v1/environments/by-session/{record.session_id}",
-                    self._provision_body(record),
-                    timeout=80,
-                )
-                if (
-                    environment.get("state") != "released"
-                    or environment.get("cleanup_status") != "success"
-                ):
-                    raise SessionError(502, "manager_cleanup_unconfirmed")
+    async def _release_environment(self, record: MountedSession) -> None:
+        environment = await self._lookup(record)
+        if environment is None:
+            if record.manager_handle is not None:
+                raise SessionError(502, "manager_cleanup_unconfirmed")
+            # Manager под своим lock запрещает запоздалый provision.
+            released = await self._remote(
+                self.manager,
+                "manager",
+                "DELETE",
+                f"/v1/environments/by-session/{record.session_id}",
+                self._provision_body(record),
+                timeout=80,
+            )
+        else:
             handle = self._validate_environment(record, environment)
             if (
-                environment.get("state") not in ("released", "failed")
-                or environment.get("cleanup_status") != "success"
+                environment.get("state") in ("released", "failed")
+                and environment.get("cleanup_status") == "success"
             ):
-                released = await self._remote(
-                    self.manager,
-                    "manager",
-                    "POST",
-                    f"/v1/environments/{handle}/release",
-                    {
-                        "version": "v1",
-                        "project_id": self.project_id,
-                        "session_id": record.session_id,
-                        "handle": handle,
-                    },
-                    timeout=80,
-                )
-                self._validate_environment(record, released)
-                if (
-                    released.get("state") != "released"
-                    or released.get("cleanup_status") != "success"
-                ):
-                    raise SessionError(502, "manager_cleanup_unconfirmed")
-        if record.tunnel_fingerprint is not None:
-            await self._remote(
-                self.broker, "broker", "DELETE", f"/v1/slots/{record.workspace_ref}"
+                return
+            released = await self._remote(
+                self.manager,
+                "manager",
+                "POST",
+                f"/v1/environments/{handle}/release",
+                {
+                    "version": "v1",
+                    "project_id": self.project_id,
+                    "session_id": record.session_id,
+                    "handle": handle,
+                },
+                timeout=80,
             )
+        self._validate_environment(record, released)
+        if (
+            released.get("state") not in {"released", "failed"}
+            or released.get("cleanup_status") != "success"
+        ):
+            raise SessionError(502, "manager_cleanup_unconfirmed")
 
-    async def close(self, request: web.Request) -> web.Response:
+    async def close(self, request: web.Request, *, runs: MountedRuns) -> web.Response:
         async with self.locked(request) as record:
-            if record.state == "closed":
-                return web.json_response(record.public())
-            if self.require_inactive is not None:
-                self.require_inactive(record.session_id)
-            if record.cleanup_status != "failed":
-                record = self._change(record, state="closing")
-            failed = False
-            try:
-                await self._release(record)
-            except SessionError:
-                failed = True
-            if self.dispose_context is not None:
-                try:
-                    await self.dispose_context(record.session_id)
-                except (RemoteError, ClientError, TimeoutError, OSError, ValueError):
-                    failed = True
-            if failed:
-                record = self._change(
-                    record,
-                    state="failed",
-                    cleanup_status="failed",
-                    cleanup_error="cleanup_unconfirmed",
-                )
-                return web.json_response(record.public(), status=502)
-            record = self._change(
-                record, state="closed", cleanup_status="success", cleanup_error=None
+            record = await self._close(record, runs)
+            return web.json_response(
+                record.public(),
+                status=502 if record.cleanup_status == "failed" else 200,
             )
-            (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
-                missing_ok=True
-            )
-            return web.json_response(record.public())
 
-    def routes(self) -> list[web.RouteDef]:
+    async def _close(self, record: MountedSession, runs: MountedRuns) -> MountedSession:
+        if record.state == "closed":
+            return record
+        if record.cleanup_status != "failed":
+            record = self._change(record, state="closing")
+        stopped = False
+        released = False
+        disposed = False
+        admission_returned = not record.admission_requested
+        try:
+            async with asyncio.timeout(SESSION_CLOSE_TIMEOUT):
+                stopped = await runs.stop_session(record.session_id)
+                released, disposed = await asyncio.gather(
+                    self._release_resources(record),
+                    self._dispose_context(record.session_id, runs),
+                )
+                if stopped and released and disposed and record.admission_requested:
+                    admission_returned = await self._return_admission(record)
+        except TimeoutError:
+            pass
+        if not (stopped and released and disposed and admission_returned):
+            return self._change(
+                record,
+                state="failed",
+                cleanup_status="failed",
+                cleanup_error="cleanup_unconfirmed",
+            )
+        record = self._change(
+            record, state="closed", cleanup_status="success", cleanup_error=None
+        )
+        (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
+            missing_ok=True
+        )
+        return record
+
+    async def _release_resources(self, record: MountedSession) -> bool:
+        try:
+            if record.mount_requested or record.admission_requested:
+                await self._release_environment(record)
+            if record.tunnel_fingerprint is not None:
+                await self._remote(
+                    self.broker,
+                    "broker",
+                    "DELETE",
+                    f"/v1/slots/{record.workspace_ref}",
+                )
+        except SessionError:
+            return False
+        return True
+
+    async def _return_admission(self, record: MountedSession) -> bool:
+        try:
+            reply = await self._remote(
+                self.manager,
+                "manager",
+                "DELETE",
+                "/v1/environments/admit",
+                self._provision_body(record),
+            )
+        except SessionError:
+            return False
+        return reply.get("status") == "released"
+
+    @staticmethod
+    async def _dispose_context(session_id: str, runs: MountedRuns) -> bool:
+        try:
+            await runs.dispose_context(session_id)
+        except (RemoteError, ClientError, TimeoutError, OSError, ValueError):
+            return False
+        return True
+
+    def start_watch(self, runs: MountedRuns) -> None:
+        self.monitor = asyncio.create_task(self._watch(runs))
+
+    async def stop_watch(self) -> None:
+        if self.monitor is not None:
+            self.monitor.cancel()
+            await asyncio.gather(self.monitor, return_exceptions=True)
+            self.monitor = None
+        checks = tuple(self.checks.values())
+        for task in checks:
+            task.cancel()
+        await asyncio.gather(*checks, return_exceptions=True)
+
+    async def _watch(self, runs: MountedRuns) -> None:
+        recovering = {path.stem for path in self.root.glob("*.json")}
+        while True:
+            for session_id in self.watched | runs.unsafe_sessions.keys() | recovering:
+                if session_id not in self.checks:
+                    self.checks[session_id] = asyncio.create_task(
+                        self._check_session(session_id, runs, session_id in recovering)
+                    )
+            recovering.clear()
+            await asyncio.sleep(1)
+
+    async def _check_session(
+        self, session_id: str, runs: MountedRuns, recovering: bool
+    ) -> None:
+        try:
+            async with self._lock(session_id):
+                record = self._load(session_id)
+                if record is None or record.state == "closed":
+                    self.watched.discard(session_id)
+                    runs.unsafe_sessions.pop(session_id, None)
+                    if record is not None:
+                        (
+                            self.disk.root / (self._reservation(record) + ".reserve")
+                        ).unlink(missing_ok=True)
+                    return
+                if record.state == "closing" or session_id in runs.unsafe_sessions:
+                    if runs.unsafe_sessions.get(session_id) == "mount_lost":
+                        record = self._change(record, mount_error="mount_lost")
+                    await self._close(record, runs)
+                    runs.unsafe_sessions.pop(session_id, None)
+                    return
+                if record.state == "failed":
+                    if recovering or record.cleanup_status != "failed":
+                        if record.mount_error == "mount_lost":
+                            runs.workspace_lost(session_id)
+                        await self._close(record, runs)
+                    else:
+                        self.watched.discard(session_id)
+                    return
+                if record.state == "pending_mount":
+                    self.watched.add(session_id)
+                    if record.prepare_deadline is None:
+                        record = self._change(
+                            record,
+                            prepare_deadline=time.time() + SESSION_PREPARE_TIMEOUT,
+                        )
+                    if self._preparation_expired(record):
+                        record = self._change(record, mount_error="mount_timeout")
+                        await self._close(record, runs)
+                        return
+                if record.state == "ready":
+                    self.watched.add(session_id)
+                    record = await self._reconcile(record)
+                    if record.state == "ready" and not await self._tunnel_ready(record):
+                        record = self._change(
+                            record, state="failed", mount_error="mount_lost"
+                        )
+                    if record.state == "failed":
+                        runs.workspace_lost(session_id)
+                        await self._close(record, runs)
+                elif record.mount_requested:
+                    # A reply lost during provision can still identify a live mount.
+                    record = await self._reconcile(record)
+                    if record.state == "failed" or (
+                        recovering and record.state != "ready"
+                    ):
+                        await self._close(record, runs)
+        except SessionError:
+            # Transient unreachability is distinct from a confirmed mount loss.
+            pass
+        except (OSError, StorageBudgetExceeded):
+            LOGGER.error("Не удалось сохранить исход смонтированной сессии")
+        finally:
+            self.checks.pop(session_id, None)
+
+    async def _tunnel_ready(self, record: MountedSession) -> bool:
+        slot = await self._remote(
+            self.broker, "broker", "GET", f"/v1/slots/{record.workspace_ref}"
+        )
+        return slot.get("ready") is True
+
+    @staticmethod
+    def _preparation_expired(record: MountedSession) -> bool:
+        return (
+            record.state == "pending_mount"
+            and record.prepare_deadline is not None
+            and time.time() >= record.prepare_deadline
+        )
+
+    def routes(self, runs: MountedRuns) -> list[web.RouteDef]:
         session = "/v1/sessions/{session_id}"
         return [
             web.post("/v1/sessions", self.open),
             web.get(session, self.status),
             web.post(session + "/tunnel", self.tunnel),
             web.post(session + "/mount", self.mount),
-            web.delete(session, self.close),
+            web.delete(session, partial(self.close, runs=runs)),
         ]

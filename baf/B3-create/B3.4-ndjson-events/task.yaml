@@ -1,0 +1,13 @@
+id: B3.4
+baf: B3
+level: own
+messages:
+- 'По строкам event-spec.txt создай events.ndjson в UTF-8. На каждой строке запиши ровно один
+  объект JSON с полями id и message, в исходном порядке. Маркер <LF> означает символ перевода
+  строки внутри значения message: в JSON он должен быть экранирован. Обе величины остаются
+  строками.'
+answer_file: events.ndjson
+timeout_s: 180
+fixture_files:
+- event-spec.txt
+check: Три объекта NDJSON, ведущие нули, кавычки, LF и обратная косая сохранены.

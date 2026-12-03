@@ -5,8 +5,8 @@ import ctypes
 import os
 import stat
 import sys
-from collections.abc import AsyncGenerator, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -14,6 +14,8 @@ from unicodedata import normalize
 from weakref import WeakSet
 
 import asyncssh
+
+WriteReservation = Callable[[int], AbstractContextManager[None]]
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
@@ -85,6 +87,7 @@ class _Tree:
         write_limit: int,
         entry_limit: int,
         protected: tuple[_FoldedParts, ...],
+        spend_write: WriteReservation | None,
     ) -> None:
         self.fd = fd
         self.device = os.fstat(fd).st_dev
@@ -92,12 +95,22 @@ class _Tree:
         self.remaining_bytes = write_limit
         self.remaining_entries = entry_limit
         self.protected = protected
+        self.spend_write = spend_write
         self.live = True
         self.uncertain = False
 
     def require_live(self) -> None:
         if not self.live:
             raise asyncssh.SFTPConnectionLost("Экспорт закрыт")
+
+    @contextmanager
+    def writing(self) -> Iterator[None]:
+        """После ошибки файловой системы чекер не может доверять дереву."""
+        try:
+            yield
+        except OSError:
+            self.uncertain = True
+            raise
 
     def permit_write(self, parts: _PathParts) -> None:
         self.require_live()
@@ -114,6 +127,9 @@ class _Tree:
         if size > self.remaining_bytes:
             raise asyncssh.SFTPFailure("Исчерпан лимит записи экспорта")
         self.remaining_bytes -= size
+
+    def reserve_write(self, size: int = 0) -> AbstractContextManager[None]:
+        return self.spend_write(size) if self.spend_write is not None else nullcontext()
 
     def create_entry(self) -> None:
         if not self.remaining_entries:
@@ -270,7 +286,10 @@ class _ExportSFTP(asyncssh.SFTPServer):
         if append:
             flags |= os.O_APPEND
         permissions = 0o666 if attrs.permissions is None else attrs.permissions & 0o777
-        with self._tree.directory(parts[:-1]) as parent:
+        with (
+            self._tree.reserve_write() if writable else nullcontext(),
+            self._tree.directory(parts[:-1]) as parent,
+        ):
             leaf = parts[-1]
             try:
                 previous = self._tree.entry(parent, leaf)
@@ -292,11 +311,8 @@ class _ExportSFTP(asyncssh.SFTPServer):
                 if previous is not None and _identity(previous) != _identity(current):
                     raise asyncssh.SFTPFailure("Объект изменён локально")
                 if pflags & asyncssh.FXF_TRUNC:
-                    try:
+                    with self._tree.writing():
                         os.ftruncate(descriptor, 0)
-                    except OSError:
-                        self._tree.uncertain = True
-                        raise
             except BaseException:
                 os.close(descriptor)
                 raise
@@ -318,20 +334,18 @@ class _ExportSFTP(asyncssh.SFTPServer):
         status = self._fresh(file)
         if not data:
             return 0
-        self._tree.charge(
+        size = (
             len(data)
             if file.append
             else max(len(data), offset + len(data) - status.st_size)
         )
-        try:
+        self._tree.charge(size)
+        with self._tree.writing(), self._tree.reserve_write(size):
             count = (
                 os.write(file.fd, data)
                 if file.append
                 else os.pwrite(file.fd, data, offset)
             )
-        except OSError:
-            self._tree.uncertain = True
-            raise
         if count != len(data):
             self._tree.uncertain = True
             raise asyncssh.SFTPFailure("Неполная запись в файл")
@@ -341,11 +355,8 @@ class _ExportSFTP(asyncssh.SFTPServer):
         if not isinstance(file_obj, _File) or file_obj not in self._files:
             return
         self._files.remove(file_obj)
-        try:
+        with self._tree.writing():
             os.close(file_obj.fd)
-        except OSError:
-            self._tree.uncertain = True
-            raise
 
     def stat(self, path: bytes) -> os.stat_result:
         return self._tree.info(_parts(path))
@@ -377,20 +388,19 @@ class _ExportSFTP(asyncssh.SFTPServer):
             raise asyncssh.SFTPOpUnsupported(
                 "Изменение владельца или расширенных атрибутов запрещено"
             )
+        growth = 0
         if attrs.size is not None:
             if not stat.S_ISREG(info.st_mode) or not 0 <= attrs.size <= _MAX_OFFSET:
                 raise asyncssh.SFTPFailure("Недопустимый размер файла")
-            self._tree.charge(max(0, attrs.size - info.st_size))
-        try:
+            growth = max(0, attrs.size - info.st_size)
+            self._tree.charge(growth)
+        with self._tree.writing(), self._tree.reserve_write(growth):
             if attrs.size is not None:
                 os.ftruncate(fd, attrs.size)
             if attrs.permissions is not None:
                 os.fchmod(fd, attrs.permissions & 0o777)
             if attrs.atime is not None and attrs.mtime is not None:
                 os.utime(fd, ns=(attrs.atime * 10**9, attrs.mtime * 10**9))
-        except OSError:
-            self._tree.uncertain = True
-            raise
 
     def setstat(self, path: bytes, attrs: asyncssh.SFTPAttrs) -> None:
         parts = _parts(path)
@@ -455,8 +465,12 @@ class _ExportSFTP(asyncssh.SFTPServer):
         available = 0 if readonly else self._tree.remaining_bytes
         entries = 0 if readonly else self._tree.remaining_entries
         limit = available // max(1, attrs.frsize)
-        attrs.bfree = min(attrs.bfree, limit)
-        attrs.bavail = min(attrs.bavail, limit)
+        if self._tree.spend_write is None:
+            attrs.bfree = min(attrs.bfree, limit)
+            attrs.bavail = min(attrs.bavail, limit)
+        else:
+            # Блоки этого лимита выделены в файле резерва.
+            attrs.bfree = attrs.bavail = limit
         attrs.ffree = min(attrs.ffree, entries)
         attrs.favail = min(attrs.favail, entries)
         if readonly:
@@ -467,21 +481,21 @@ class _ExportSFTP(asyncssh.SFTPServer):
         parts = _parts(path)
         self._tree.permit_write(parts)
         permissions = 0o777 if attrs.permissions is None else attrs.permissions & 0o777
-        with self._tree.directory(parts[:-1]) as parent:
+        with self._tree.reserve_write(), self._tree.directory(parts[:-1]) as parent:
             self._tree.create_entry()
             os.mkdir(parts[-1], permissions, dir_fd=parent)
 
     def remove(self, path: bytes) -> None:
         parts = _parts(path)
         self._tree.permit_write(parts)
-        with self._tree.directory(parts[:-1]) as parent:
+        with self._tree.reserve_write(), self._tree.directory(parts[:-1]) as parent:
             self._tree.entry(parent, parts[-1])
             os.unlink(parts[-1], dir_fd=parent)
 
     def rmdir(self, path: bytes) -> None:
         parts = _parts(path)
         self._tree.permit_write(parts)
-        with self._tree.directory(parts[:-1]) as parent:
+        with self._tree.reserve_write(), self._tree.directory(parts[:-1]) as parent:
             self._tree.entry(parent, parts[-1])
             os.rmdir(parts[-1], dir_fd=parent)
 
@@ -496,6 +510,7 @@ class _ExportSFTP(asyncssh.SFTPServer):
         self._tree.permit_write(old)
         self._tree.permit_write(new)
         with (
+            self._tree.reserve_write(),
             self._tree.directory(old[:-1]) as src,
             self._tree.directory(new[:-1]) as dst,
         ):
@@ -568,6 +583,7 @@ class WorkspaceExport:
         write_limit: int,
         protected_paths: Iterable[str] = (),
         entry_limit: int = 256,
+        spend_write: WriteReservation | None = None,
     ) -> None:
         if sys.platform not in ("darwin", "linux"):
             raise RuntimeError("SFTP-экспорт поддерживается на macOS и Linux")
@@ -577,6 +593,7 @@ class WorkspaceExport:
         self._mode = mode
         self._write_limit = write_limit
         self._entry_limit = entry_limit
+        self._spend_write = spend_write
         self._protected = tuple(
             tuple(_fold(part) for part in _parts(os.fsencode(path)))
             for path in protected_paths
@@ -585,7 +602,7 @@ class WorkspaceExport:
             raise ValueError("Для защиты всей папки используйте режим ro")
         self._host_key = asyncssh.generate_private_key("ssh-ed25519")
         self._listener: asyncssh.SSHAcceptor | None = None
-        self._startup: asyncio.Task[asyncssh.SSHAcceptor] | None = None
+        self._startup: asyncio.Future[asyncssh.SSHAcceptor] | None = None
         self._connections: set[asyncssh.SSHServerConnection] = set()
         self._sessions: set[_ExportSFTP] = set()
         self._tree: _Tree | None = None
@@ -609,7 +626,7 @@ class WorkspaceExport:
         return session
 
     @staticmethod
-    def _close_canceled_listener(task: asyncio.Task[asyncssh.SSHAcceptor]) -> None:
+    def _close_canceled_listener(task: asyncio.Future[asyncssh.SSHAcceptor]) -> None:
         if not task.cancelled() and task.exception() is None:
             task.result().close()
 
@@ -633,10 +650,11 @@ class WorkspaceExport:
                     self._write_limit,
                     self._entry_limit,
                     self._protected,
+                    self._spend_write,
                 )
 
-                async def listen() -> asyncssh.SSHAcceptor:
-                    return await asyncssh.create_server(
+                startup = asyncio.ensure_future(
+                    asyncssh.create_server(
                         lambda: _Auth(self, key),
                         "127.0.0.1",
                         0,
@@ -646,8 +664,7 @@ class WorkspaceExport:
                         sftp_version=3,
                         login_timeout=8,
                     )
-
-                startup = asyncio.create_task(listen())
+                )
                 try:
                     self._listener = await asyncio.shield(startup)
                 except asyncio.CancelledError:

@@ -28,16 +28,6 @@ from services.llm_proxy.stream import SSEObserver
 CLOSE_TIMEOUT = 10
 
 
-def _reference(request: web.Request) -> str:
-    if "proxy_ref" in request.match_info:
-        return request.match_info["proxy_ref"]
-    return request.match_info["run_id"]
-
-
-def _belongs(request: web.Request, ledger: Ledger) -> bool:
-    return ("proxy_ref" in request.match_info) == (ledger.binding is not None)
-
-
 class Proxy:
     def __init__(
         self,
@@ -71,17 +61,15 @@ class Proxy:
                 raise ValueError("duplicate_run_binding")
         self.ledgers[reference] = ledger
 
-    def authorize(self, request: web.Request, token: str | None = None) -> None:
-        if not valid_bearer(
-            request.headers.get("Authorization", ""), token or self.token
-        ):
+    def authorize(self, request: web.Request) -> None:
+        if not valid_bearer(request.headers.get("Authorization", ""), self.token):
             raise web.HTTPUnauthorized()
 
     def ledger(self, request: web.Request) -> Ledger:
-        reference = _reference(request)
+        reference = request.match_info["proxy_ref"]
         run_path(self.state_dir, reference)
         ledger = self.ledgers.get(reference)
-        if ledger is None or not _belongs(request, ledger):
+        if ledger is None or ledger.binding is None:
             raise web.HTTPNotFound()
         return ledger
 
@@ -89,7 +77,7 @@ class Proxy:
         profile = self.profiles.get(name)
         if profile is None:
             raise ProfileError("unknown_profile")
-        await self.check_profile(profile)
+        self.check_profile(profile)
         if profile.budget_mode == "observed_usage":
             return profile
         async with self.session.get(
@@ -113,7 +101,7 @@ class Proxy:
                 raise ProfileError("token_bound_unverified")
         return profile
 
-    async def check_profile(self, profile: Profile) -> None:
+    def check_profile(self, profile: Profile) -> None:
         profile.compatible()
         api_key(profile, self.environ)
 
@@ -135,6 +123,7 @@ class Proxy:
             "provider_profile": ledger.data["profile"],
             "model": snapshot["model"] if snapshot else None,
             "provider_snapshot": snapshot,
+            "observed_model": ledger.data.get("observed_model"),
             "profile_unknown_reason": None
             if snapshot
             else "legacy_run_without_profile_snapshot",
@@ -146,7 +135,7 @@ class Proxy:
         }
 
     def _existing_run(
-        self, path: Path, profile: str, binding: RunBinding | None
+        self, path: Path, profile: str, binding: RunBinding
     ) -> Ledger | None:
         if self.storage_failed:
             raise web.HTTPServiceUnavailable(text="proxy_state_unavailable")
@@ -160,7 +149,7 @@ class Proxy:
             ledger.data["profile"] != profile or ledger.binding != binding
         ):
             raise web.HTTPConflict(text="run_conflict")
-        if binding is not None and self.bindings.get(binding, path.stem) != path.stem:
+        if self.bindings.get(binding, path.stem) != path.stem:
             raise web.HTTPConflict(text="run_conflict")
         return ledger
 
@@ -170,13 +159,8 @@ class Proxy:
         if not isinstance(body, dict) or "provider_profile" not in body:
             raise ValueError("invalid_open_request")
         name = body.pop("provider_profile")
-        if "proxy_ref" in request.match_info:
-            binding = RunBinding.read(body)
-        elif body:
-            raise ValueError("invalid_open_request")
-        else:
-            binding = None
-        reference = _reference(request)
+        binding = RunBinding.read(body)
+        reference = request.match_info["proxy_ref"]
         path = run_path(self.state_dir, reference)
         ledger = self._existing_run(path, name, binding)
         if ledger is None:
@@ -203,13 +187,13 @@ class Proxy:
     async def get_run(self, request: web.Request) -> web.Response:
         self.authorize(request)
         ledger = self.ledger(request)
-        return web.json_response(self.status(_reference(request), ledger))
+        return web.json_response(self.status(request.match_info["proxy_ref"], ledger))
 
     async def close_run(self, request: web.Request) -> web.Response:
         self.authorize(request)
-        reference = _reference(request)
+        reference = request.match_info["proxy_ref"]
         path = run_path(self.state_dir, reference)
-        if "proxy_ref" in request.match_info and reference not in self.ledgers:
+        if reference not in self.ledgers:
             # Даже если открытие ещё проверяет профиль, оно больше не выдаст grant.
             try:
                 atomic_json(path.with_suffix(".closed"), {"version": "v1"})
@@ -231,13 +215,11 @@ class Proxy:
         return web.json_response(self.status(reference, ledger))
 
     async def responses(self, request: web.Request) -> web.StreamResponse:
-        reference = _reference(request)
+        reference = request.match_info["proxy_ref"]
         ledger = self.ledgers.get(reference)
-        if ledger is None or not _belongs(request, ledger):
+        if ledger is None or ledger.binding is None:
             raise web.HTTPUnauthorized()
-        if ledger.binding is None:
-            self.authorize(request, ledger.data["token"])
-        elif not ledger.matches_v1_grant(request.headers.get("Authorization", "")):
+        if not ledger.matches_v1_grant(request.headers.get("Authorization", "")):
             raise web.HTTPUnauthorized()
         ledger.check_open()
         if reference in self.tasks:
@@ -248,9 +230,8 @@ class Proxy:
             raise ProfileError("profile_snapshot_missing")
         profile = Profile(**snapshot)
         try:
-            await self.check_profile(profile)
+            self.check_profile(profile)
         except ProviderAuthError:
-            ledger.check_open()
             ledger.fail("auth_error")
             raise
         body = await request.json()
@@ -298,7 +279,9 @@ class Proxy:
         finished = False
         downstream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         try:
-            upstream = await self.post_model(profile, body, _reference(request))
+            upstream = await self.post_model(
+                profile, body, request.match_info["proxy_ref"]
+            )
             async with upstream:
                 if upstream.status != 200:
                     await self.record_rejection(upstream, ledger)
@@ -320,17 +303,19 @@ class Proxy:
                         await downstream.write(chunk)
                 if observer.terminal is None or observer.buffer.strip():
                     raise ValueError("incomplete_response_stream")
-                if observer.usage is None:
-                    ledger.fail("upstream_usage_unconfirmed")
-                else:
+                if observer.usage is not None:
                     ledger.settle(request_id, observer.usage)
                     settled = True
+                if profile.auth == "api_key":
+                    ledger.observe_model(observer.model)
+                if observer.usage is None:
+                    ledger.fail("upstream_usage_unconfirmed")
                 if observer.terminal != "response.completed":
                     ledger.fail("provider_error")
                 finished = True
             # Codex может начать следующий запрос сразу после completed;
             # запрос upstream и резерв финализируются до отправки этого события.
-            self.tasks.pop(_reference(request), None)
+            self.tasks.pop(request.match_info["proxy_ref"], None)
             await downstream.write(ending)
             await downstream.write_eof()
             return downstream
@@ -450,10 +435,6 @@ def create_app(
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get("/health", proxy.health)
     app.router.add_get("/v0/profiles/{profile}", proxy.preflight)
-    app.router.add_post("/v0/runs/{run_id}", proxy.open_run)
-    app.router.add_get("/v0/runs/{run_id}", proxy.get_run)
-    app.router.add_post("/v0/runs/{run_id}/close", proxy.close_run)
-    app.router.add_post("/v0/runs/{run_id}/responses", proxy.responses)
     app.router.add_post("/v1/runs/{proxy_ref}", proxy.open_run)
     app.router.add_get("/v1/runs/{proxy_ref}", proxy.get_run)
     app.router.add_post("/v1/runs/{proxy_ref}/close", proxy.close_run)

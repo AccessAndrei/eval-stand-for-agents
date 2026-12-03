@@ -225,6 +225,23 @@ class Ledger:
         self._active_grant = None
         self.save()
 
+    def observe_model(self, model: object) -> None:
+        """Сохранить идентификатор upstream без текста ответа."""
+        if model is None:
+            return
+        if not isinstance(model, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model
+        ):
+            self.fail("invalid_provider_model")
+            raise BudgetError("invalid_provider_model")
+        previous = self.data.get("observed_model")
+        if previous is None:
+            self.data["observed_model"] = model
+            self.save()
+        elif previous != model:
+            self.fail("model_version_changed")
+            raise BudgetError("model_version_changed")
+
     def close(self) -> None:
         self.data["closed"] = True
         self._active_grant = None

@@ -9,10 +9,18 @@ from services.sandbox_manager.manager import ManagerError
 from services.sandbox_manager.tunnel import _pipe, _request
 
 TOKEN = "t" * 32
+HANDLE = "a" * 48
+RUN_ID = "b" * 32
+SESSION_ID = "c" * 32
+CONNECT = (
+    f"CONNECT /v1/environments/{HANDLE} HTTP/1.1\r\n"
+    f"Authorization: Bearer {TOKEN}\r\nX-Project-ID: project\r\n"
+    f"X-Run-ID: {RUN_ID}\r\nX-Session-ID: {SESSION_ID}\r\n\r\n"
+).encode()
 
 
-def parse(header: bytes) -> tuple[str, str, str]:
-    async def check() -> tuple[str, str, str]:
+def parse(header: bytes) -> tuple[str, str, str, str]:
+    async def check() -> tuple[str, str, str, str]:
         reader = asyncio.StreamReader(limit=16384)
         reader.feed_data(header)
         reader.feed_eof()
@@ -22,30 +30,26 @@ def parse(header: bytes) -> tuple[str, str, str]:
 
 
 def test_connect_is_authenticated_and_bound_to_run() -> None:
-    header = (
-        "CONNECT /v0/environments/handle-1 HTTP/1.1\r\n"
-        f"Authorization: Bearer {TOKEN}\r\nX-Project-ID: project\r\n"
-        "X-Run-ID: run-1\r\n\r\n"
-    ).encode()
-    assert parse(header) == ("handle-1", "run-1", "project")
+    assert parse(CONNECT) == (HANDLE, RUN_ID, "project", SESSION_ID)
     with pytest.raises(ManagerError, match="unauthorized"):
-        parse(header.replace(TOKEN.encode(), b"wrong"))
+        parse(CONNECT.replace(TOKEN.encode(), b"wrong"))
     with pytest.raises(ContractError):
-        parse(header.replace(b"X-Run-ID: run-1\r\n", b""))
+        parse(CONNECT.replace(f"X-Run-ID: {RUN_ID}\r\n".encode(), b""))
     with pytest.raises(ContractError):
-        parse(header.replace(b"handle-1", b"../other"))
+        parse(CONNECT.replace(f"X-Session-ID: {SESSION_ID}\r\n".encode(), b""))
+    with pytest.raises(ContractError):
+        parse(CONNECT.replace(HANDLE.encode(), b"../other"))
 
 
 def test_connect_rejects_duplicate_auth_and_arbitrary_docker_route() -> None:
-    header = (
-        "CONNECT /v0/environments/h HTTP/1.1\r\n"
-        f"Authorization: Bearer {TOKEN}\r\nX-Project-ID: project\r\n"
-        "X-Run-ID: run-1\r\n\r\n"
-    ).encode()
     with pytest.raises(ManagerError, match="invalid_connect"):
-        parse(header.replace(b"/v0/environments/h", b"/containers/json"))
+        parse(
+            CONNECT.replace(f"/v1/environments/{HANDLE}".encode(), b"/containers/json")
+        )
+    with pytest.raises(ManagerError, match="invalid_connect"):
+        parse(CONNECT.replace(b"/v1/", b"/v0/"))
     with pytest.raises(ManagerError, match="duplicate_header"):
-        parse(header.replace(b"X-Run-ID:", b"Authorization: duplicate\r\nX-Run-ID:"))
+        parse(CONNECT.replace(b"X-Run-ID:", b"Authorization: duplicate\r\nX-Run-ID:"))
 
 
 def test_pipe_preserves_utf8_split_bytes_and_applies_backpressure() -> None:

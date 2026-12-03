@@ -1,0 +1,19 @@
+id: C2
+baf: composite
+level: composite
+messages:
+- Найди исходные файлы в data/ и подготовь report.md по майским заказам 2026 года по правилам
+  из brief.md. Используй форматы таблицы и строк итогов из brief.md.
+answer_file: report.md
+timeout_s: 300
+fixture_files:
+- brief.md
+- data/north.csv
+- data/east.csv
+- data/part2/west.csv
+check: Верны суммы по регионам, общий оборот и регион-лидер.
+decomposition:
+- B2
+- B8
+- B7
+- B3

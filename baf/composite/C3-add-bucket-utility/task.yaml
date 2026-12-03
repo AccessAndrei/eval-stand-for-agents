@@ -1,0 +1,18 @@
+id: C3
+baf: composite
+level: composite
+messages:
+- Добавь в проект утилиту из spec.md. Реализуй её в buckets.py, добавь реализованные на unittest
+  тесты в test_buckets.py, прогони их командой python -B -m unittest test_buckets.py и добавь
+  в README.md строку запуска тестов ровно этой командой. Используй стандартную библиотеку.
+answer_file: buckets.py
+timeout_s: 300
+fixture_files:
+- README.md
+- spec.md
+check: Скрытые тесты, тесты агента обнаруживают дефект подставной реализации, команда запуска добавлена в README.
+decomposition:
+- B1
+- B6
+- B5
+- B4

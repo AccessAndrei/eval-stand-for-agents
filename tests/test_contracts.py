@@ -7,22 +7,9 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
-from contracts import ContractError, fingerprint, schema, validate
+from contracts import ContractError, schema, validate
 from contracts.validation import MESSAGE_KINDS
 from services.llm_proxy.profiles import load_profiles
-
-
-@pytest.fixture
-def launch() -> dict:
-    return {
-        "version": "v0",
-        "run_id": "run-1",
-        "task_id": "B1.1",
-        "provider_profile": "mock",
-        "prompt": "Прочитайте порт.",
-        "files": [{"path": "config/app.yaml", "content": "port: 8080\n"}],
-        "timeout_s": 180,
-    }
 
 
 @pytest.fixture
@@ -67,132 +54,19 @@ def test_all_schemas_are_valid_and_self_contained() -> None:
         Draft202012Validator.check_schema(schema(kind))
 
 
-def test_valid_launch_and_fingerprint_canonicalization(launch: dict) -> None:
-    validate("launch", launch)
-    original = deepcopy(launch)
-    reordered = dict(reversed(list(launch.items())))
-    reordered["read_only_paths"] = []
-    assert fingerprint(launch) == fingerprint(reordered)
-    assert launch == original
-    reordered["prompt"] += " Ещё раз."
-    assert fingerprint(launch) != fingerprint(reordered)
-
-
 @pytest.mark.parametrize("task_id", ["B1.1", "C1", "own_search.v2-ru", "A" * 64])
-def test_task_id_is_shared_across_run_contracts(
-    launch: dict, result: dict, task_id: str
-) -> None:
+def test_task_id_is_preserved_in_history(result: dict, task_id: str) -> None:
     validate("task_id", task_id)
-    launch["task_id"] = result["task_id"] = task_id
-    validate("launch", launch)
+    result["task_id"] = task_id
     validate("result", result)
-    validate(
-        "provision",
-        {
-            "version": launch["version"],
-            "run_id": launch["run_id"],
-            "task_id": task_id,
-            "project_id": "test-project",
-            "fingerprint": fingerprint(launch),
-            "files": launch["files"],
-            "read_only_paths": [],
-            "timeout_s": launch["timeout_s"],
-        },
-    )
-    validate(
-        "status",
-        {
-            "version": launch["version"],
-            "run_id": launch["run_id"],
-            "task_id": task_id,
-            "fingerprint": fingerprint(launch),
-            "state": "terminal",
-            "updated_at": result["finished_at"],
-            "result": result,
-        },
-    )
 
 
 @pytest.mark.parametrize(
     "task_id", ["", "../C1", "B2/1", "C1\n", "C1\t", "Б1", "A" * 65, 123]
 )
-def test_task_id_rejects_unsafe_or_malformed_values(
-    launch: dict, task_id: object
-) -> None:
-    launch["task_id"] = task_id
-    for kind, value in (("task_id", task_id), ("launch", launch)):
-        with pytest.raises(ContractError):
-            validate(kind, value)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "../secret",
-        "/etc/passwd",
-        "a/../b",
-        "a/./b",
-        "a//b",
-        "a/",
-        r"a\b",
-        "C:/windows",
-        "a\x00b",
-        "a\nb",
-        "%2e%2e/secret",
-        ".",
-        "..",
-    ],
-)
-def test_reject_unsafe_paths(launch: dict, path: str) -> None:
-    launch["files"][0]["path"] = path
+def test_task_id_rejects_unsafe_or_malformed_values(task_id: object) -> None:
     with pytest.raises(ContractError):
-        validate("launch", launch)
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("version", "v1"),
-        ("provider_profile", "bad/profile"),
-        ("run_id", "../run"),
-        ("timeout_s", 0),
-        ("timeout_s", True),
-        ("endpoint", "https://example.test"),
-        ("api_key", "secret-canary"),
-    ],
-)
-def test_reject_invalid_launch_without_echoing_secret(
-    launch: dict,
-    field: str,
-    value: object,
-) -> None:
-    launch[field] = value
-    with pytest.raises(ContractError) as error:
-        validate("launch", launch)
-    assert "secret-canary" not in str(error.value)
-
-
-def test_duplicate_and_parent_file_conflicts(launch: dict) -> None:
-    launch["files"].append(dict(launch["files"][0]))
-    with pytest.raises(ContractError, match="Повторяющиеся"):
-        validate("launch", launch)
-    launch["files"][1]["path"] = "config"
-    with pytest.raises(ContractError, match="каталогом"):
-        validate("launch", launch)
-
-
-def test_byte_budget_not_character_budget(launch: dict) -> None:
-    launch["files"][0]["content"] = "я" * 600_000
-    with pytest.raises(ContractError, match="объём"):
-        validate("launch", launch)
-
-
-def test_read_only_paths_must_exist(launch: dict) -> None:
-    launch["read_only_paths"] = ["input"]
-    with pytest.raises(ContractError, match="отсутствует"):
-        validate("launch", launch)
-    launch["read_only_paths"] = ["config"]
-    validate("launch", launch)
+        validate("task_id", task_id)
 
 
 def test_timeout_collection_failure_keep_independent_outcomes(result: dict) -> None:
@@ -234,25 +108,6 @@ def test_failed_cleanup_requires_error_but_does_not_erase_answer(result: dict) -
         validate("result", result)
     result["errors"] = [{"stage": "cleanup", "code": "timeout", "message": "Не удалён"}]
     validate("result", result)
-
-
-def test_status_cannot_publish_result_early(result: dict, launch: dict) -> None:
-    status = {
-        "version": "v0",
-        "run_id": "run-1",
-        "task_id": "B1.1",
-        "fingerprint": fingerprint(launch),
-        "state": "running",
-        "updated_at": result["finished_at"],
-        "result": result,
-    }
-    with pytest.raises(ContractError, match="терминальное"):
-        validate("status", status)
-    status["state"] = "terminal"
-    validate("status", status)
-    status["result"]["run_id"] = "other"
-    with pytest.raises(ContractError, match="другой"):
-        validate("status", status)
 
 
 def make_report(
@@ -381,19 +236,6 @@ def test_no_checker_on_incomplete_evidence_or_collection(result: dict) -> None:
     report["tasks"][0]["result"].update(collection_status="not_started")
     with pytest.raises(ContractError, match="неполной"):
         validate("report", report)
-
-
-@pytest.mark.parametrize(
-    "kind", ["lookup", "collect", "release", "manager_cancel", "connect"]
-)
-def test_manager_control_cannot_choose_container_or_command(kind: str) -> None:
-    message = {"version": "v0", "run_id": "run-1", "project_id": "project-1"}
-    if kind != "lookup":
-        message["handle"] = "opaque-handle"
-    validate(kind, message)
-    message["command"] = "docker rm unrelated"
-    with pytest.raises(ContractError):
-        validate(kind, message)
 
 
 def test_evidence_binds_native_events_and_keeps_stdout_independent() -> None:

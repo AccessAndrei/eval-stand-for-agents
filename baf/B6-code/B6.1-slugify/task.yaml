@@ -6,3 +6,4 @@ messages:
 answer_file: slug.py
 timeout_s: 180
 fixture_files: [spec.md]
+check: Скрытые тесты на ASCII, регистр, разделители и пустой результат.

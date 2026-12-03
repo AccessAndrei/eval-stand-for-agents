@@ -3,20 +3,33 @@
 import csv
 import json
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from baf.runner.catalog import load_dataset
 from contracts import ContractError
+from contracts.mounted_report import course_model_status, validate_course_model_evidence
 from contracts.tool_evidence import B5_COMMAND_KIND
-from scripts.analyze_baf import main, runs_from_report
+from scripts.analyze_baf import main, runs_from_report, summarize
 
 DATASET = Path("baf/control.yaml")
 STARTED = "2026-11-20T10:00:00+00:00"
 FINISHED = "2026-11-20T10:01:00+00:00"
 COMMIT = "01fc69f4026735edfdf6789820549727a4867b11"
 IMAGE = "sha256:" + "a" * 64
+MODEL_VERSION = "rated-model-2026-11-21"
+COURSE_EVIDENCE = {
+    "model_version": MODEL_VERSION,
+    "intelligence_index": 34,
+    "checked_at": STARTED,
+    "comparison": "exact",
+    "source": "https://artificialanalysis.ai/models/test-pair",
+    "baseline_model_version": "DeepSeek V4 Flash (Max)",
+    "baseline_intelligence_index": 33,
+    "baseline_source": "https://artificialanalysis.ai/models/test-baseline",
+}
 
 
 def pending(task_id: str) -> dict:
@@ -215,6 +228,43 @@ def test_v1_analyzer_preserves_result_and_counters_in_eda(
     } == {"evaluated": 2, "wrong_answers": 1, "technical_skips": 3, "success": False}
 
 
+def test_v1_source_hashes_include_checker_inputs_and_grader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: dict
+) -> None:
+    dataset = Path("baf/catalog.yaml")
+    tasks = load_dataset(dataset, mounted=True)
+    report.update(
+        tasks=[pending(task.id) for task in tasks],
+        evaluated=0,
+        wrong_answers=0,
+        technical_skips=len(tasks),
+    )
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze_baf",
+            "--dataset",
+            str(dataset),
+            "--report",
+            str(report_path),
+            "--output",
+            str(tmp_path),
+        ],
+    )
+    main()
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    sources = {source["path"]: source["sha256"] for source in summary["sources"]}
+    for path in (
+        "baf/B3-create/B3.2-sorted-csv/expected.yaml",
+        "baf/B4-edit/B4.2-rename-total/edits.yaml",
+        "baf/runner/python_grader.py",
+    ):
+        assert sources[path] == sha256(Path(path).read_bytes()).hexdigest()
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -333,3 +383,96 @@ def test_historical_v0_report_keeps_original_columns() -> None:
     ]
     assert rows[0]["tokens_total"] == report["tasks"][0]["result"]["tokens"]["actual"]
     assert "session_id" not in rows[0]
+
+
+def test_smoke_analysis_has_smoke_verdicts_only(report: dict) -> None:
+    tasks = load_dataset(DATASET, mounted=True)
+    report.update(mode="smoke", evaluated=0, wrong_answers=0, technical_skips=4)
+    for row, status in zip(
+        report["tasks"], ("passed", "technical_skip", *["not_run"] * 3), strict=True
+    ):
+        row.update(smoke_status=status, checker_status="not_run", checker_reason=None)
+    report["tasks"][1]["skip_reason"] = "Ошибка очистки"
+
+    rows = runs_from_report(report, tasks)
+    summary = summarize([], rows)["results"]
+    assert summary["smoke_statuses"] == {"passed": 1, "technical_skip": 1, "not_run": 3}
+    assert "checker_statuses" not in summary and "checker_status" not in rows[0]
+
+    report["tasks"][1].update(smoke_status="passed", skip_reason=None)
+    with pytest.raises(ContractError, match="подтверждения файлов и очистки"):
+        runs_from_report(report, tasks)
+
+
+@pytest.mark.parametrize(
+    ("comparison", "index", "observed_model", "expected"),
+    [
+        ("exact", 34, MODEL_VERSION, "confirmed"),
+        ("exact", 34, "different-model-2026-11-21", "unconfirmed"),
+        ("model_upper_bound", 28, MODEL_VERSION, "unconfirmed"),
+        ("model_upper_bound", 34, MODEL_VERSION, "unconfirmed"),
+    ],
+)
+def test_course_eligibility_uses_observed_version_and_comparable_rating(
+    report: dict, comparison: str, index: int, observed_model: str, expected: str
+) -> None:
+    task = load_dataset(DATASET, mounted=True)[0]
+    attempt_row = report["tasks"][0]
+    result = attempt_row["result"]
+    result.update(model="requested-model-alias", observed_model=observed_model)
+    result["provider_snapshot"].update(model="requested-model-alias", auth="api_key")
+    declared = {
+        **COURSE_EVIDENCE,
+        "intelligence_index": index,
+        "comparison": comparison,
+    }
+    validate_course_model_evidence(declared)
+    status = course_model_status([attempt_row], declared)
+    assert status["status"] == expected
+    report.update(
+        tasks=[attempt_row], technical_skips=0, evaluated=1, course_model_status=status
+    )
+    [analyzed] = runs_from_report(report, (task,))
+    assert analyzed["model"] == "requested-model-alias"
+    assert analyzed["observed_model"] == observed_model
+    # Неверный ответ не отменяет проверку допуска, но подделанный статус отклоняется.
+    assert analyzed["checker_status"] == "failed"
+    status["status"] = "unconfirmed" if expected == "confirmed" else "confirmed"
+    status["reason"] = "Неподтверждённый источник" if expected == "confirmed" else None
+    with pytest.raises(ContractError, match="Статус допуска модели"):
+        runs_from_report(report, (task,))
+
+
+@pytest.mark.parametrize("observed_in_failed_attempt", [False, True])
+def test_course_eligibility_requires_version_and_usage_in_same_live_attempt(
+    observed_in_failed_attempt: bool,
+) -> None:
+    live = attempt("B1.1", 1, cleanup_failed=False)
+    live["result"].update(model=MODEL_VERSION)
+    live["result"]["provider_snapshot"].update(model=MODEL_VERSION, auth="api_key")
+    rows = [live]
+    if observed_in_failed_attempt:
+        failed = attempt("B2.1", 2, cleanup_failed=False)
+        failed["result"].update(
+            model=MODEL_VERSION,
+            observed_model=MODEL_VERSION,
+            execution_status="provider_error",
+        )
+        failed["result"]["provider_snapshot"].update(
+            model=MODEL_VERSION, auth="api_key"
+        )
+        rows.append(failed)
+
+    status = course_model_status(rows, COURSE_EVIDENCE)
+    assert status["status"] == "unconfirmed"
+    assert status["model_version"] == MODEL_VERSION
+    status = course_model_status(
+        rows,
+        {
+            **COURSE_EVIDENCE,
+            "comparison": "model_upper_bound",
+            "intelligence_index": 28,
+        },
+    )
+    assert status["status"] == "unconfirmed"
+    assert "ниже" in status["reason"] and status["intelligence_index"] == 28

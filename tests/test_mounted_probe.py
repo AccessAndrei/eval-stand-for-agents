@@ -1,6 +1,7 @@
 """Диагностика mounted probe при неполной очистке среды."""
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,9 @@ def test_mount_failure_remains_visible_when_cleanup_also_fails(
         async def __aexit__(self, *error: object) -> None:
             pass
 
-        def session(self, folder: Path, *, profile: str, mode: str) -> Session:
+        def session(
+            self, folder: Path, *, profile: str, mode: str, write_limit: int
+        ) -> Session:
             assert (
                 folder / "container-marker.txt"
             ).read_bytes() == mounted_probe.MARKER
@@ -66,3 +69,48 @@ def test_mount_failure_remains_visible_when_cleanup_also_fails(
             "volume_absent": False,
         }
     }
+
+
+def test_trace_keeps_only_ordered_run_metadata(tmp_path: Path) -> None:
+    hidden = "private-payload"
+    result = {
+        "session_id": "session",
+        "run_id": "run",
+        "trace_id": "trace",
+        "provider_profile": "mock",
+        "model": "mock-codex",
+        "started_at": "2026-11-21T00:00:00+00:00",
+        "finished_at": "2026-11-21T00:00:01+00:00",
+        "duration_s": 1.0,
+        "execution_status": "cancelled",
+        "collection_status": "complete",
+        "writers_stopped": True,
+        "proxy_closed": True,
+        "errors": [{"stage": "execution", "code": "cancelled", "message": hidden}],
+        "tokens": {"actual": None, "reserved": 20, "inference_token": hidden},
+        "provider_snapshot": {"endpoint": hidden},
+        "evidence": {"output": hidden},
+    }
+    events = [
+        {"seq": 1, "type": "message", "text": hidden},
+        {
+            "seq": 2,
+            "type": "tool",
+            "tool": {"exit_code": 0, "phase": "completed", "cmd": hidden},
+        },
+        {"seq": 3, "type": "result", "result": result},
+    ]
+    path = tmp_path / "cancel.jsonl"
+    mounted_probe._save_trace(path, events, result, scenario="client_cancel")
+    saved = path.read_text()
+    assert hidden not in saved
+    message, tool, final = map(json.loads, saved.splitlines())
+    assert [entry["seq"] for entry in (message, tool, final)] == [1, 2, 3]
+    assert {
+        (entry["session_id"], entry["run_id"], entry["trace_id"])
+        for entry in (message, tool, final)
+    } == {("session", "run", "trace")}
+    assert tool["tool"] == {"exit_code": 0, "phase": "completed"}
+    assert final["scenario"] == "client_cancel"
+    assert final["result"]["execution_status"] == "cancelled"
+    assert final["result"]["tokens"] == {"actual": None, "reserved": 20}

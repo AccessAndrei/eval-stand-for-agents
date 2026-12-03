@@ -75,8 +75,8 @@ def _pairs(events: list[dict], evidence: dict) -> EvidenceResult:
             finished.add(item)
             succeeded |= (
                 is_b5_command(event.get("command"))
-                and event.get("cwd") == "/work"
-                and event.get("source") in ("agent", "unifiedExecStartup")
+                and event.get("cwd") == B5_CWD
+                and event.get("source") in B5_SOURCES
                 and event["exit_code"] == 0
             )
         else:

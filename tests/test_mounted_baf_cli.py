@@ -166,4 +166,4 @@ def test_smoke_rejects_legacy_protocol_before_dataset_loading(
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2
-    assert "--smoke требует протокол v1" in capsys.readouterr().err
+    assert "unrecognized arguments: --protocol v0" in capsys.readouterr().err

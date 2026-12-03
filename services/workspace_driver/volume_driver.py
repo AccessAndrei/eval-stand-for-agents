@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import resource
 import signal
 import socketserver
 import sqlite3
@@ -25,6 +26,7 @@ MOUNT_CALLER = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 MOUNT_TIMEOUT = 12.0
 UNMOUNT_TIMEOUT = 6.0
 PROCESS_TIMEOUT = 3.0
+PROCESS_ADDRESS_SPACE_BYTES = 256_000_000
 SOCKET = Path("/run/docker/plugins/workspace.sock")
 
 
@@ -451,6 +453,11 @@ class PluginHandler(BaseHTTPRequestHandler):
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     os.umask(0o077)
+    # Docker не задаёт cgroup-лимит управляемому плагину. Ограничение
+    # адресного пространства наследуют sshfs, ssh, socat и хелперы.
+    resource.setrlimit(
+        resource.RLIMIT_AS, (PROCESS_ADDRESS_SPACE_BYTES, PROCESS_ADDRESS_SPACE_BYTES)
+    )
     state = Path("/var/lib/eval-stand-workspace")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     SOCKET.unlink(missing_ok=True)

@@ -1,0 +1,20 @@
+id: C1
+baf: composite
+level: composite
+messages:
+- Исправь ошибку в проекте по описанию issue.md. Сохрани публичный контракт и не меняй тесты.
+  После правки запусти python -B -m unittest test_summary.py.
+answer_file: invoices/summary.py
+timeout_s: 300
+fixture_files:
+- issue.md
+- invoices/__init__.py
+- invoices/summary.py
+- test_summary.py
+check: Скрытые тесты исправленной сводки, исходные тесты сохранены.
+decomposition:
+- B2
+- B1
+- B7
+- B4
+- B5

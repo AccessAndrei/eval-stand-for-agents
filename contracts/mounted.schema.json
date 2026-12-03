@@ -128,6 +128,7 @@
         }
       ]
     },
+    "observed_model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"},
     "run_result": {
       "allOf": [
         {"$ref": "#/$defs/run_identity"},
@@ -135,6 +136,7 @@
           "type": "object",
           "properties": {
             "execution_status": {"type": "string"},
+            "observed_model": {"$ref": "#/$defs/observed_model"},
             "collection_status": {"enum": ["not_started", "complete", "incomplete"]},
             "writers_stopped": {"type": "boolean"},
             "harness_released": {"type": "boolean"},

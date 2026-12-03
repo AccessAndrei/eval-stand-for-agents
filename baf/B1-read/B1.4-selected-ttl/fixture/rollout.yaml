@@ -1,0 +1,11 @@
+active: edge
+defaults: {ttl_seconds: 600}
+profiles:
+  edge:
+    deprecated_ttl_seconds: 300
+    policy: {ttl_seconds: 45}
+  staging:
+    policy: {ttl_seconds: 120}
+previous:
+  profile: edge
+  ttl_seconds: 90

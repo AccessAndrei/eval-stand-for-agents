@@ -1,4 +1,4 @@
-# Для base + live-auth или base + mock после preflight --shared-cpu.
+# Для base + live или base + mock после успешного preflight.
 # Docker engine / VM с NCPU=1 задаёт общий потолок; это не 1 CPU на сервис.
 services:
   gateway: {cpus: 1}
@@ -6,6 +6,5 @@ services:
   sandbox-manager: {cpus: 1}
   workspace-broker: {cpus: 1}
   llm-proxy: {cpus: 1}
-  runner: {cpus: 1}
   codex-source: {cpus: 1}
   sandbox-image: {cpus: 1}

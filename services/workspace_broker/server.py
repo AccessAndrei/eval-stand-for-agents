@@ -21,7 +21,7 @@ import asyncssh
 from aiohttp import web
 
 from services.common.http import authenticated
-from services.common.storage import atomic_json
+from services.common.storage import atomic_json, sync_directory
 
 WORKSPACE_REF = re.compile(r"[0-9a-f]{32}")
 TRANSIENT_DIR = re.compile(r"\.[0-9a-f]{32}\.(?:pending|revoked)")
@@ -45,14 +45,6 @@ def public_key(value: object) -> asyncssh.SSHKey:
 
 def openssh(key: asyncssh.SSHKey) -> str:
     return key.export_public_key("openssh").decode().strip()
-
-
-def sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def private_key(path: Path) -> asyncssh.SSHKey:

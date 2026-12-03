@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from client import __main__ as headless
 from client import session as mounted
 from client.session import ClientError, MountedClient
 
@@ -36,6 +37,10 @@ class Gateway:
         self.drop_stream = False
         self.fail_cleanup = False
         self.history_unavailable = False
+        self.hold_stream = False
+        self.stream_started = asyncio.Event()
+        self.stream_released = asyncio.Event()
+        self.terminal: dict[str, Any] | None = None
         self.ready = False
         self.export_key = public_key(self.export_client_key)
 
@@ -69,6 +74,14 @@ class Gateway:
         session = {"version": "v1", "session_id": session_id, "state": "ready"}
         run = {"version": "v1", "session_id": session_id, "run_id": RUN}
         if request.method == "DELETE":
+            if self.hold_stream:
+                self.terminal = {
+                    **run,
+                    "run_id": self.turns[-1]["run_id"],
+                    "execution_status": "cancelled",
+                    "last_seq": 1,
+                }
+                self.stream_released.set()
             if self.fail_cleanup:
                 return web.json_response(
                     {
@@ -110,11 +123,19 @@ class Gateway:
             self.cancellations.append(path[-2])
             return web.json_response({**run, "run_id": path[-2], "state": "running"})
         if path[-1] == "events":
+            if self.hold_stream:
+                self.stream_started.set()
+                await self.stream_released.wait()
             cursor = int(request.query["after"])
             self.cursors.append(cursor)
             if self.history_unavailable:
                 return web.json_response(
-                    {"error": "history_unavailable", "earliest_seq": 2}, status=409
+                    {
+                        "error": "history_unavailable",
+                        "earliest_seq": 2,
+                        "run_status": {**run, "run_id": path[-2], "state": "running"},
+                    },
+                    status=409,
                 )
             replay = [
                 {"seq": 1, "type": "message", "text": "Файл обработан"},
@@ -144,18 +165,24 @@ class Gateway:
                     },
                 },
             ]
-            if self.drop_stream:
+            partial = self.drop_stream
+            if partial:
                 replay = replay[:1]
                 self.drop_stream = False
-            return web.Response(
-                text="".join(
-                    json.dumps(event) + "\n"
-                    for event in replay
-                    if event["seq"] > cursor
-                ),
-                content_type="application/x-ndjson",
+            text = "".join(
+                json.dumps(event) + "\n" for event in replay if event["seq"] > cursor
             )
-        return web.json_response({**run, "run_id": path[-1], "state": "running"})
+            if partial:
+                text += '{"seq": 2'
+            return web.Response(text=text, content_type="application/x-ndjson")
+        return web.json_response(
+            {
+                **run,
+                "run_id": path[-1],
+                "state": "terminal" if self.terminal is not None else "running",
+                "result": self.terminal,
+            }
+        )
 
 
 def public_key(key: asyncssh.SSHKey) -> str:
@@ -271,13 +298,11 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
             assert (await session.run_status(RUN))["state"] == "running"
             gateway.drop_stream = True
             received = []
-            with pytest.raises(ClientError, match="stream_incomplete"):
-                async for event in session.events(RUN):
-                    received.append(event)
-            assert (await session.cancel_run(RUN))["run_id"] == RUN
-            assert calls[-1] == f"POST {path}/runs/{RUN}/cancel"
-            async for event in session.events(RUN, after=received[-1]["seq"]):
+            async for event in session.events(RUN):
                 received.append(event)
+                if event["seq"] == 1:
+                    assert (await session.cancel_run(RUN))["run_id"] == RUN
+                    assert calls[-1] == f"POST {path}/runs/{RUN}/cancel"
             assert [event["type"] for event in received] == [
                 "message",
                 "tool",
@@ -302,6 +327,7 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
                 async for _ in session.events(RUN):
                     pytest.fail("История недоступна")
             assert history.value.earliest_seq == 2
+            assert history.value.run_status["run_id"] == RUN
 
             report = await session.close()
             assert report.ok and report.export_drained and report.tunnel_closed
@@ -334,6 +360,55 @@ def test_wrong_token_fails_before_tunnel_registration(tmp_path: Path) -> None:
     asyncio.run(scenario())
     assert calls == ["POST /v1/sessions"]
     assert gateway.registrations == []
+
+
+def test_headless_interrupt_prints_persisted_run_outcome_and_session_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    printed: list[dict] = []
+    gateway = Gateway(calls)
+    gateway.hold_stream = True
+    monkeypatch.setattr(headless, "_print_event", printed.append)
+    patch_export(monkeypatch, calls, gateway.export_key, folder=tmp_path)
+    patch_tunnel(monkeypatch, calls, gateway)
+
+    async def scenario() -> None:
+        async with TestServer(gateway.app) as server:
+            arguments = headless._arguments().parse_args(
+                [
+                    "--gateway",
+                    str(server.make_url("/")),
+                    "--directory",
+                    str(tmp_path),
+                    "--profile",
+                    "mock",
+                    "--prompt",
+                    "обработай файл",
+                ]
+            )
+            async with asyncio.timeout(4):
+                task = asyncio.create_task(headless._main(arguments, TOKEN))
+                await gateway.stream_started.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert [event["type"] for event in printed] == [
+            "session",
+            "result",
+            "session_closed",
+        ]
+        assert len(gateway.turns) == 1
+        recorded = printed[1]["result"]
+        assert recorded["run_id"] == gateway.turns[0]["run_id"]
+        assert recorded["execution_status"] == "cancelled"
+        assert printed[2]["ok"] is True
+        path = f"/v1/sessions/{recorded['session_id']}"
+        assert calls.index(f"DELETE {path}") < calls.index(
+            f"GET {path}/runs/{recorded['run_id']}"
+        )
+
+    asyncio.run(scenario())
 
 
 def test_ssh_broker_with_a_different_host_key_is_rejected(

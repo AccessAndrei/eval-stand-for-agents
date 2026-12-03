@@ -2,13 +2,13 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
 
-from baf.runner.batch import run_batch
 from baf.runner.catalog import CatalogError, load_dataset
-from baf.runner.transport import GatewayClient
+from contracts import ContractError
 
 LOCAL_ENV = Path(__file__).resolve().parents[2] / ".env"
 HOST_SETTINGS = (
@@ -57,57 +57,58 @@ def main() -> int:
         "--profile", required=True, help="Имя настроенного профиля провайдера"
     )
     parser.add_argument("--results", type=Path)
-    parser.add_argument("--protocol", choices=("v1", "v0"), default="v1")
     parser.add_argument(
         "--smoke", action="store_true", help="Проверить создание файлов"
     )
+    parser.add_argument(
+        "--course-model-evidence", type=Path, help="JSON с данными Artificial Analysis"
+    )
     args = parser.parse_args()
-    if args.smoke and args.protocol == "v0":
-        parser.error("--smoke требует протокол v1")
+    if args.smoke and args.course_model_evidence is not None:
+        parser.error("--course-model-evidence применяется к оценке качества")
     try:
-        mounted = args.protocol == "v1"
-        tasks = load_dataset(args.dataset, mounted=mounted)
-        if mounted:
-            from baf.runner.mounted_batch import run_mounted_batch
-            from client.session import MountedClient
+        tasks = load_dataset(args.dataset, mounted=True)
+        from baf.runner.mounted_batch import run_mounted_batch
+        from client.session import MountedClient
 
-            settings = _host_settings()
-            if "GATEWAY_URL" in settings:
-                gateway = _host_value(settings, "GATEWAY_URL")
-            else:
-                port = _host_value(settings, "GATEWAY_PORT") or "8080"
-                gateway = f"http://127.0.0.1:{port}"
-            options = {"smoke": True} if args.smoke else {}
-            path, report = asyncio.run(
-                run_mounted_batch(
-                    MountedClient(gateway, _host_value(settings, "CLIENT_TOKEN")),
-                    tasks=tasks,
-                    profile=args.profile,
-                    results=args.results
-                    or Path(_host_value(settings, "RESULTS_PATH") or "results"),
-                    storage_limit=int(
-                        _host_value(settings, "RUNNER_STORAGE_BYTES") or "1000000000"
-                    ),
-                    **options,
-                )
+        options = {"smoke": True} if args.smoke else {}
+        if args.course_model_evidence is not None:
+            evidence = json.loads(
+                args.course_model_evidence.read_text(encoding="utf-8")
             )
+            if not isinstance(evidence, dict):
+                raise ContractError("Ожидался JSON-объект с данными рейтинга")
+            options["model_evidence"] = evidence
+        settings = _host_settings()
+        if "GATEWAY_URL" in settings:
+            gateway = _host_value(settings, "GATEWAY_URL")
         else:
-            path, report = run_batch(
-                GatewayClient(
-                    os.getenv("GATEWAY_URL", "http://127.0.0.1:8080"),
-                    os.getenv("CLIENT_TOKEN", ""),
-                ),
+            port = _host_value(settings, "GATEWAY_PORT") or "8080"
+            gateway = f"http://127.0.0.1:{port}"
+        path, report = asyncio.run(
+            run_mounted_batch(
+                MountedClient(gateway, _host_value(settings, "CLIENT_TOKEN")),
                 tasks=tasks,
                 profile=args.profile,
-                results=args.results or Path("results"),
-                storage_limit=int(os.getenv("RUNNER_STORAGE_BYTES", "1000000000")),
+                results=args.results
+                or Path(_host_value(settings, "RESULTS_PATH") or "results"),
+                storage_limit=int(
+                    _host_value(settings, "RUNNER_STORAGE_BYTES") or "1000000000"
+                ),
+                **options,
             )
+        )
     except CatalogError as error:
         print(f"Ошибка датасета: {error}", file=sys.stderr)
         return 2
     except HostSettingsError as error:
         print(f"Ошибка настроек: {error}", file=sys.stderr)
         return 2
+    except ContractError as error:
+        print(f"Ошибка данных рейтинга: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
     except (ValueError, OSError, RuntimeError) as error:
         print(
             f"Не удалось начать или сохранить набор: {type(error).__name__}",
@@ -115,6 +116,9 @@ def main() -> int:
         )
         return 2
     print(f"Отчёт: {path.resolve()}")
+    if report.get("interrupted"):
+        print("Прогон прерван оператором.", file=sys.stderr)
+        return 130
     if args.smoke:
         passed = sum(task["smoke_status"] == "passed" for task in report["tasks"])
         print(f"Проверку файлов smoke прошли {passed}/{len(report['tasks'])} задач.")

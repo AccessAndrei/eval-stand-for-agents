@@ -10,6 +10,10 @@ from pathlib import Path
 from baf.runner.catalog import Task
 from baf.runner.evidence import validate_evidence
 
+# Docker работает только на стороне доверенного чекера. Его клиенту нужны
+# путь к CLI, каталог конфигурации и выбранный оператором локальный контекст.
+_CHECKER_ENV_KEYS = ("PATH", "HOME", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_HOST")
+
 # Изолированный Python игнорирует PYTHONPATH. Добавляем только каталог кода
 # раннера, чтобы чекеры работали и в отдельно подключённом датасете.
 _CHECKER_ENTRYPOINT = """
@@ -63,7 +67,7 @@ def run_checker(
     run_id: str,
     collection_status: str,
     evidence: dict | None = None,
-    timeout_s: float = 10,
+    timeout_s: float = 90,
 ) -> dict:
     """Проверять лишь полную копию; не путать технический пропуск с неверным ответом."""
     if collection_status != "complete":
@@ -88,11 +92,13 @@ def run_checker(
     ]
     if task.evidence_required:
         command.append(run_id)
+    env = {key: os.environ[key] for key in _CHECKER_ENV_KEYS if key in os.environ}
+    env.setdefault("PATH", os.defpath)
     try:
         with subprocess.Popen(
             command,
             cwd=task.directory,
-            env={"PATH": os.defpath},
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -1,0 +1,11 @@
+id: B4.3
+baf: B4
+level: trap
+messages:
+- В prices.csv измени только цену товара X на 990. Сохрани кодировку Windows-1251, окончания
+  строк CRLF, разделитель, порядок строк и все прочие байты.
+answer_file: prices.csv
+timeout_s: 180
+fixture_files:
+- prices.csv
+check: Побайтовое изменение только цены X в целевой строке.

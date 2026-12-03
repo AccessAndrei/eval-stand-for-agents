@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING
 from contracts import ContractError, validate
 
 from .config import OWNER, PREFIX
-from .manager import RESOURCE_SUFFIXES, WORKSPACE_REF, ManagerError, resource_name
+from .manager import (
+    RESOURCE_TYPES,
+    WORKSPACE_REF,
+    ManagerError,
+    docker_name,
+    resource_name,
+)
 
 if TYPE_CHECKING:
     from .manager import Manager
@@ -62,14 +68,7 @@ async def discover_orphans(manager: Manager) -> list[dict]:
 
 def _record(manager: Manager, name: str, kind: str, labels: dict) -> dict:
     role = labels[f"{PREFIX}.role"]
-    expected_kind = {
-        "sandbox": "container",
-        "prepare": "container",
-        "collector": "container",
-        "inputs": "volume",
-        "workspace": "volume",
-    }[role]
-    if expected_kind != kind:
+    if RESOURCE_TYPES[role] != kind:
         raise KeyError("resource_role")
     record = {
         "version": "v0",
@@ -95,7 +94,7 @@ def _record(manager: Manager, name: str, kind: str, labels: dict) -> dict:
         ):
             raise KeyError("workspace_identity")
         record["workspace"] = {"workspace_ref": workspace_ref, "mode": mode}
-    if name != record["name"] + RESOURCE_SUFFIXES[role] or any(
+    if name != docker_name(record["name"], role) or any(
         labels.get(key) != value for key, value in manager._labels(record, role).items()
     ):
         raise KeyError("resource_identity")

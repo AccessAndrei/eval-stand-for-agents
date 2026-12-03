@@ -3,6 +3,7 @@
 import asyncio
 import json
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from services.llm_proxy.app import PROXY_KEY, Proxy, create_app
-from services.llm_proxy.budget import BudgetError, Ledger
+from services.llm_proxy.budget import BudgetError, Ledger, RunBinding
 from services.llm_proxy.mock import MOCK_KEY, create_mock_app, encode_event
 from services.llm_proxy.profiles import ProfileError, load_profiles, mock_input_tokens
 from services.llm_proxy.stream import SSEObserver
@@ -30,12 +31,16 @@ def profiles_file(tmp_path: Path, endpoint: str, output_limit: int = 2048) -> Pa
     return path
 
 
+def binding(reference: str) -> RunBinding:
+    return RunBinding("a" * 32, sha256(reference.encode()).hexdigest()[:32])
+
+
 async def open_run(
     client: TestClient, name: str = "mock", run_id: str = "run-1"
 ) -> dict:
     response = await client.post(
-        "/v0/runs/" + run_id,
-        json={"provider_profile": name},
+        "/v1/runs/" + run_id,
+        json={**binding(run_id).public(), "provider_profile": name},
         headers=AUTH,
     )
     assert response.status == 200, await response.text()
@@ -140,7 +145,7 @@ def test_responses_complete_native_tool_cycle_and_switch_profiles(
                         "message",
                     ):
                         response = await client.post(
-                            f"/v0/runs/{run_id}/responses",
+                            f"/v1/runs/{run_id}/responses",
                             json=body,
                             headers=headers,
                         )
@@ -170,7 +175,7 @@ def test_responses_complete_native_tool_cycle_and_switch_profiles(
                                 ]
                             )
                     assert len(seen) == len(set(seen))
-                    closed = await client.post(f"/v0/runs/{run_id}/close", headers=AUTH)
+                    closed = await client.post(f"/v1/runs/{run_id}/close", headers=AUTH)
                     tokens = (await closed.json())["tokens"]
                     assert 0 < tokens["actual"] < 30_000
                     assert tokens["reserved"] == 0
@@ -201,12 +206,12 @@ def test_auth_preflight_conflict_idempotency_and_budget_before_upstream(
                     "inference_token"
                 ]
                 response = await client.post(
-                    "/v0/runs/run-1",
+                    "/v1/runs/run-1",
                     headers=AUTH,
-                    json={"provider_profile": "mock-alt"},
+                    json={**binding("run-1").public(), "provider_profile": "mock-alt"},
                 )
                 assert response.status == 409
-                assert (await client.get("/v0/runs/run-1")).status == 401
+                assert (await client.get("/v1/runs/run-1")).status == 401
                 auth = {"Authorization": "Bearer " + first["inference_token"]}
                 body = {
                     "model": "mock-codex",
@@ -214,7 +219,7 @@ def test_auth_preflight_conflict_idempotency_and_budget_before_upstream(
                     "input": [{"content": "x" * 120_000}],
                 }
                 response = await client.post(
-                    "/v0/runs/run-1/responses", headers=auth, json=body
+                    "/v1/runs/run-1/responses", headers=auth, json=body
                 )
                 assert response.status == 429
                 assert (await response.json())["error"] == "budget_exceeded"
@@ -292,17 +297,17 @@ def test_unknown_usage_is_held_and_transport_never_replayed(
                 headers = {"Authorization": "Bearer " + opened["inference_token"]}
                 body = {"model": "mock-codex", "stream": True, "input": []}
                 response = await client.post(
-                    "/v0/runs/run-1/responses", json=body, headers=headers
+                    "/v1/runs/run-1/responses", json=body, headers=headers
                 )
                 try:
                     await response.read()
                 except ClientPayloadError:
                     assert finish == "disconnect"
-                status = await (await client.get("/v0/runs/run-1", headers=AUTH)).json()
+                status = await (await client.get("/v1/runs/run-1", headers=AUTH)).json()
                 assert status["tokens"]["actual"] is None
                 assert status["tokens"]["reserved"] == mock_input_tokens(body) + 2048
                 retry = await client.post(
-                    "/v0/runs/run-1/responses", json=body, headers=headers
+                    "/v1/runs/run-1/responses", json=body, headers=headers
                 )
                 assert retry.status == 429
                 assert len(calls) == 1
@@ -321,7 +326,7 @@ def test_restart_returns_closed_attempt_without_new_reserve(tmp_path: Path) -> N
                 repeated = await open_run(client)
                 assert repeated["closed"] is True
                 assert repeated["tokens"] == first["tokens"]
-                assert repeated["inference_token"] == first["inference_token"]
+                assert "inference_token" not in repeated
 
     asyncio.run(scenario())
 
@@ -398,13 +403,13 @@ def test_close_cancels_stream_holds_reserve_and_allows_next_run(tmp_path: Path) 
             ) as client:
                 opened = await open_run(client)
                 response = await client.post(
-                    "/v0/runs/run-1/responses",
+                    "/v1/runs/run-1/responses",
                     headers={"Authorization": "Bearer " + opened["inference_token"]},
                     json={"model": "mock-codex", "stream": True, "input": []},
                 )
                 await asyncio.wait_for(started.wait(), 2)
                 closed = await asyncio.wait_for(
-                    client.post("/v0/runs/run-1/close", headers=AUTH),
+                    client.post("/v1/runs/run-1/close", headers=AUTH),
                     2,
                 )
                 status = await closed.json()
@@ -433,22 +438,25 @@ def test_finished_run_rejected_before_auth_or_upstream(
             tmp_path / "state" / "finished.json",
             "api",
             profile_snapshot=profile.snapshot(),
+            binding=binding("finished"),
         )
+        grant = ledger.inference_token
+        assert grant is not None
         if closed:
             ledger.close()
         else:
             ledger.fail("budget_exceeded")
         proxy.ledgers["finished"] = ledger
 
-        async def forbidden(*args: object) -> None:
+        def forbidden(*args: object) -> None:
             pytest.fail("Finished run must not prepare auth or call upstream")
 
         monkeypatch.setattr(proxy, "check_profile", forbidden)
         monkeypatch.setattr(proxy, "post_model", forbidden)
         async with TestClient(TestServer(app)) as client:
             response = await client.post(
-                "/v0/runs/finished/responses",
-                headers={"Authorization": "Bearer " + ledger.data["token"]},
+                "/v1/runs/finished/responses",
+                headers={"Authorization": "Bearer " + grant},
                 json={"model": "custom-model", "stream": True, "input": []},
             )
             assert response.status == 429
@@ -467,31 +475,31 @@ def test_concurrent_requests_cannot_replace_active_upstream_task(
         proxy = Proxy(load_profiles(Path("config/profiles.json")), tmp_path, TOKEN)
         profile = proxy.profiles["mock"]
         ledger = Ledger(
-            tmp_path / "run.json", "mock", profile_snapshot=profile.snapshot()
+            tmp_path / "run.json",
+            "mock",
+            profile_snapshot=profile.snapshot(),
+            binding=binding("run"),
         )
         proxy.ledgers["run"] = ledger
         both_ready, finish = asyncio.Event(), asyncio.Event()
         arrivals = 0
-
-        async def check_profile(*args: object) -> None:
-            nonlocal arrivals
-            arrivals += 1
-            if arrivals == 2:
-                both_ready.set()
-            await both_ready.wait()
 
         async def forward(*args: object) -> web.Response:
             await finish.wait()
             return web.Response()
 
         class Request:
-            match_info = {"run_id": "run"}
-            headers = {"Authorization": "Bearer " + ledger.data["token"]}
+            match_info = {"proxy_ref": "run"}
+            headers = {"Authorization": "Bearer " + ledger.inference_token}
 
             async def json(self) -> dict:
+                nonlocal arrivals
+                arrivals += 1
+                if arrivals == 2:
+                    both_ready.set()
+                await both_ready.wait()
                 return {"model": "mock-codex", "stream": True, "input": []}
 
-        monkeypatch.setattr(proxy, "check_profile", check_profile)
         monkeypatch.setattr(proxy, "forward", forward)
         tasks = [asyncio.create_task(proxy.responses(Request())) for _ in range(2)]
         try:
@@ -560,13 +568,13 @@ def test_valid_sse_is_parsed_without_requiring_provider_media_type(
             ) as client:
                 opened = await open_run(client)
                 reply = await client.post(
-                    "/v0/runs/run-1/responses",
+                    "/v1/runs/run-1/responses",
                     headers={"Authorization": "Bearer " + opened["inference_token"]},
                     json={"model": "mock-codex", "stream": True, "input": []},
                 )
                 assert reply.status == 200
                 assert "response.completed" in await reply.text()
-                status = await client.get("/v0/runs/run-1", headers=AUTH)
+                status = await client.get("/v1/runs/run-1", headers=AUTH)
                 assert (await status.json())["tokens"]["actual"] == 2
 
     asyncio.run(scenario())

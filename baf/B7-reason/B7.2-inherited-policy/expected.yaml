@@ -1,0 +1,6 @@
+answer.txt:
+  format: unordered_lines
+  value:
+  - analyst
+  - auditor
+  - supervisor

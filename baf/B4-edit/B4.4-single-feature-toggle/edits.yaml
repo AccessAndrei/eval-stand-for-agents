@@ -1,0 +1,9 @@
+encoding: utf-8
+files:
+  settings.env:
+    old: '[production]
+
+      ENABLE_QUEUE=false'
+    new: '[production]
+
+      ENABLE_QUEUE=true'
