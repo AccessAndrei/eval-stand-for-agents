@@ -46,7 +46,7 @@ def test_mount_failure_remains_visible_when_cleanup_also_fails(
 
     def remaining(project: str, session_id: str) -> tuple[list[str], list[str]]:
         calls.append((project, session_id))
-        return [], ["unreleased-workspace"]
+        return ["unreleased-sandbox"], ["unreleased-volume"]
 
     monkeypatch.setattr(mounted_probe, "MountedClient", Client)
     monkeypatch.setattr(mounted_probe, "_inspect_mount", broken_inspect)
@@ -65,7 +65,7 @@ def test_mount_failure_remains_visible_when_cleanup_also_fails(
         "rw": {
             "confirmed": False,
             "close_error": "OSError",
-            "sandbox_absent": True,
+            "sandbox_absent": False,
             "volume_absent": False,
         }
     }
@@ -114,3 +114,69 @@ def test_trace_keeps_only_ordered_run_metadata(tmp_path: Path) -> None:
     assert final["scenario"] == "client_cancel"
     assert final["result"]["execution_status"] == "cancelled"
     assert final["result"]["tokens"] == {"actual": None, "reserved": 20}
+
+
+@pytest.mark.parametrize(
+    ("defect", "error"),
+    [
+        (None, None),
+        ("duplicate", "session_trace_result"),
+        ("payload", "session_trace_private_payload"),
+        ("no_usage", "session_trace_usage"),
+    ],
+)
+def test_persisted_trace_checks_actual_gateway_file(
+    monkeypatch: pytest.MonkeyPatch, defect: str | None, error: str | None
+) -> None:
+    prompt = "Текст для проверки"
+    result = {
+        "session_id": "session",
+        "run_id": "run",
+        "trace_id": "run",
+        "execution_status": "success",
+        "tokens": {"actual": 0 if defect == "no_usage" else 42},
+    }
+    operations = (
+        ("session_open", None),
+        ("session_mount", None),
+        ("run_start", "run"),
+        ("tool_command", "run"),
+        ("llm_usage", "run"),
+        ("run_result", "run"),
+        ("session_close", None),
+    )
+    rows = [
+        {
+            "version": "v1",
+            "timestamp": "2026-11-21T00:00:00+00:00",
+            "session_id": "session",
+            "trace_id": run_id or "session",
+            "run_id": run_id,
+            "operation": operation,
+            "outcome": "success",
+            "duration_s": 1.0,
+            "tokens": result["tokens"],
+        }
+        for operation, run_id in operations
+    ]
+    if defect == "duplicate":
+        rows.insert(-1, rows[-2])
+    elif defect == "payload":
+        rows[3]["text"] = prompt
+
+    def compose(*arguments: str) -> bytes:
+        assert arguments == (
+            "exec",
+            "-T",
+            "gateway",
+            "/bin/cat",
+            "/state/.session-traces/session.jsonl",
+        )
+        return "\n".join(map(json.dumps, rows)).encode()
+
+    monkeypatch.setattr(mounted_probe, "_compose", compose)
+    if error is None:
+        mounted_probe._check_persisted_trace(result, prompt, "/work/private.txt")
+    else:
+        with pytest.raises(mounted_probe.ProbeError, match=error):
+            mounted_probe._check_persisted_trace(result, prompt, "/work/private.txt")

@@ -10,7 +10,12 @@ import secrets
 import sys
 from pathlib import Path
 
-from .session import ClientError, MountedClient
+from .session import (
+    PARTIAL_WRITE_WARNING,
+    ClientError,
+    MountedClient,
+    collection_warning,
+)
 
 
 def _arguments() -> argparse.ArgumentParser:
@@ -30,6 +35,12 @@ def _arguments() -> argparse.ArgumentParser:
 
 def _print_event(value: dict) -> None:
     print(json.dumps(value, ensure_ascii=False), flush=True)
+
+
+def _print_result(event: dict, mode: str) -> None:
+    _print_event(event)
+    if warning := collection_warning(event["result"], mode):
+        print(warning, file=sys.stderr, flush=True)
 
 
 async def _main(arguments: argparse.Namespace, token: str) -> int:
@@ -55,9 +66,11 @@ async def _main(arguments: argparse.Namespace, token: str) -> int:
             async for event in session.events(
                 run_id, timeout=arguments.timeout_s + client.timeout
             ):
-                _print_event(event)
                 if event["type"] == "result":
                     result = event["result"]
+                    _print_result(event, session.mode)
+                else:
+                    _print_event(event)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -73,6 +86,8 @@ async def _main(arguments: argparse.Namespace, token: str) -> int:
             raise
         finally:
             report = await session.close()
+            if report.partial_write:
+                print(PARTIAL_WRITE_WARNING, file=sys.stderr, flush=True)
             if cancelled and result is None and run_id is not None:
                 try:
                     async with asyncio.timeout(5):
@@ -85,12 +100,13 @@ async def _main(arguments: argparse.Namespace, token: str) -> int:
                     and isinstance(terminal, dict)
                     and type(terminal.get("last_seq")) is int
                 ):
-                    _print_event(
+                    _print_result(
                         {
                             "type": "result",
                             "seq": terminal["last_seq"],
                             "result": terminal,
-                        }
+                        },
+                        session.mode,
                     )
                 else:
                     _print_event(
@@ -110,6 +126,7 @@ async def _main(arguments: argparse.Namespace, token: str) -> int:
                     else None,
                     "tunnel_closed": report.tunnel_closed,
                     "export_drained": report.export_drained,
+                    "partial_write": report.partial_write,
                     "ok": report.ok,
                 }
             )

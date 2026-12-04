@@ -12,8 +12,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from services.llm_proxy.providers import ADAPTERS
-
 MOCK_BUDGET = "mock-utf8-quarter-v1"
 OBSERVED_BUDGET = "observed-usage-v1"
 
@@ -47,8 +45,6 @@ class Profile:
     budget_mechanism: str | None
     enabled: bool = True
     budget_mode: str = "strict"
-    # Чтение старых сохранённых снимков; новые профили не зависят от отчётов.
-    output_limit_proof: str | None = None
     api_key_env: str | None = None
 
     def compatible(self) -> None:
@@ -85,7 +81,7 @@ class Profile:
                 loopback = url.hostname == "localhost"
             if not loopback:
                 raise ProfileError("https_required_for_api_key")
-        if self.protocol not in ADAPTERS:
+        if self.protocol != "responses":
             raise ProfileError("unsupported_protocol")
         if (
             type(self.timeout_s) not in {int, float}
@@ -106,26 +102,9 @@ class Profile:
         else:
             raise ProfileError("invalid_budget_mode")
 
-    def public(self) -> dict[str, Any]:
-        return {
-            "provider_profile": self.name,
-            "model": self.model,
-            "endpoint": self.endpoint,
-            "protocol": self.protocol,
-            "auth": self.auth,
-            "timeout_s": self.timeout_s,
-            "token_limit": 30_000,
-            "budget_mode": self.budget_mode,
-            "output_limit": self.output_limit,
-            "api_key_required": self.auth == "api_key",
-            "budget_mechanism": self.budget_mechanism,
-        }
-
     def snapshot(self) -> dict[str, Any]:
         """Только неизменяемые параметры; credentials в Profile не хранятся."""
-        snapshot = asdict(self)
-        snapshot.pop("output_limit_proof")
-        return snapshot
+        return asdict(self)
 
 
 def load_profiles(

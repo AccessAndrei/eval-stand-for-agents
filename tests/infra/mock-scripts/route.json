@@ -2,7 +2,7 @@
   {
     "type": "function_call",
     "name": "exec_command",
-    "arguments": "{\"cmd\": \"touch /work/route-ready && for i in $(seq 1 220); do if test -f /work/route-release; then cat /work/container-marker.txt; exit; fi; sleep 0.1; done; exit 1\", \"yield_time_ms\": 30000}"
+    "arguments": "{\"cmd\": \"id -u > /work/route-uid && touch /work/route-ready && for i in $(seq 1 220); do if test -f /work/route-release; then cat /work/container-marker.txt; exit; fi; sleep 0.1; done; exit 1\", \"yield_time_ms\": 30000}"
   },
   {
     "type": "custom_tool_call",

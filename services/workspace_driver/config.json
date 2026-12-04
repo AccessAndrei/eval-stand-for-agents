@@ -13,7 +13,7 @@
   "Mounts": [
     {
       "Name": "ipc",
-      "Description": "Сокеты обратных туннелей и ключи экспортов",
+      "Description": "Сокеты SFTP-сессий Workspace Broker",
       "Source": "/ipc",
       "Destination": "/ipc",
       "Type": "bind",

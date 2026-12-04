@@ -31,7 +31,7 @@ def _host_settings() -> dict[str, str]:
     if LOCAL_ENV.exists():
         if not LOCAL_ENV.is_file():
             raise ValueError("Ожидался обычный файл .env")
-        from scripts.configure_local import assignments
+        from scripts.env_file import assignments
 
         values = assignments(LOCAL_ENV.read_text(encoding="utf-8").splitlines())
     return {
@@ -67,7 +67,7 @@ def main() -> int:
     if args.smoke and args.course_model_evidence is not None:
         parser.error("--course-model-evidence применяется к оценке качества")
     try:
-        tasks = load_dataset(args.dataset, mounted=True)
+        tasks = load_dataset(args.dataset)
         from baf.runner.mounted_batch import run_mounted_batch
         from client.session import MountedClient
 

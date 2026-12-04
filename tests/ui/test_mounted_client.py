@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-import socket
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +11,25 @@ import asyncssh
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from asyncssh.packet import Byte, SSHPacket, String, UInt32, UInt64
+from asyncssh.sftp import (
+    FX_OK,
+    FXP_CLOSE,
+    FXP_DATA,
+    FXP_HANDLE,
+    FXP_INIT,
+    FXP_OPEN,
+    FXP_READ,
+    FXP_STATUS,
+    FXP_VERSION,
+    FXP_WRITE,
+)
 
 from client import __main__ as headless
 from client import session as mounted
 from client.session import ClientError, MountedClient
+from services.workspace_broker.server import Broker
+from services.workspace_broker.server import create_app as create_broker_app
 
 TOKEN = "test-mount-token-that-is-long-enough"
 SLOT = "a" * 32
@@ -21,12 +37,13 @@ RUN = "b" * 32
 
 
 class Gateway:
-    def __init__(self, calls: list[str]) -> None:
+    def __init__(self, calls: list[str], broker: Broker | None = None) -> None:
         self.app = web.Application()
         self.app.router.add_route("*", "/{path:.*}", self.handle)
         self.calls = calls
+        self.broker = broker
+        self.wrong_export_key = False
         self.ssh_port = 2222
-        self.ssh_host_key = asyncssh.generate_private_key("ssh-ed25519")
         self.export_client_key = asyncssh.generate_private_key("ssh-ed25519")
         self.opens: list[tuple[str, dict[str, Any]]] = []
         self.turns: list[dict[str, Any]] = []
@@ -38,6 +55,7 @@ class Gateway:
         self.fail_cleanup = False
         self.history_unavailable = False
         self.hold_stream = False
+        self.collection_status = "complete"
         self.stream_started = asyncio.Event()
         self.stream_released = asyncio.Event()
         self.terminal: dict[str, Any] | None = None
@@ -79,6 +97,8 @@ class Gateway:
                     **run,
                     "run_id": self.turns[-1]["run_id"],
                     "execution_status": "cancelled",
+                    "collection_status": self.collection_status,
+                    "writers_stopped": True,
                     "last_seq": 1,
                 }
                 self.stream_released.set()
@@ -92,23 +112,37 @@ class Gateway:
                     },
                     status=502,
                 )
+            if self.broker is not None:
+                await self.broker.revoke(SLOT)
             return web.json_response(
                 {**session, "state": "closed", "cleanup_status": "success"}
             )
         if path[-1] == "tunnel":
-            self.registrations.append(await request.json())
-            return web.json_response(
-                {
-                    "ssh_username": SLOT,
-                    "ssh_port": self.ssh_port,
-                    "ssh_host_key": public_key(self.ssh_host_key),
+            keys = await request.json()
+            self.registrations.append(keys)
+            registration = (
+                await self.broker.put(SLOT, {**keys, "mode": self.opens[-1][1]["mode"]})
+                if self.broker is not None
+                else {
                     "export_client_key": self.export_key,
                 }
             )
+            if self.wrong_export_key:
+                registration["export_client_key"] = self.export_key
+            return web.json_response(
+                {
+                    **registration,
+                    "ssh_port": self.ssh_port,
+                }
+            )
         if path[-1] == "mount":
+            if self.broker is not None:
+                async with asyncio.timeout(2):
+                    while not self.broker.ready(SLOT):
+                        await asyncio.sleep(0.01)
             self.ready = True
             assert await request.json() == {}
-            return web.json_response({**session, "state": "mounting"})
+            return web.json_response({**session, "state": "pending_mount"})
         if len(path) == 4:
             assert self.ready
             return web.json_response(session)
@@ -153,10 +187,11 @@ class Gateway:
                     "type": "result",
                     "result": {
                         **run,
+                        "run_id": path[-2],
                         "execution_status": "cancelled"
                         if path[-2] in self.cancellations
                         else "success",
-                        "collection_status": "complete",
+                        "collection_status": self.collection_status,
                         "writers_stopped": True,
                         "evidence_status": "not_required",
                         "errors": [],
@@ -192,74 +227,45 @@ def public_key(key: asyncssh.SSHKey) -> str:
 def patch_export(
     monkeypatch: pytest.MonkeyPatch,
     calls: list[str],
-    expected_key: str,
+    gateway: Gateway,
     *,
     folder: Path,
     mode: str = "rw",
+    partial_write: bool = False,
 ) -> None:
-    class Export:
-        host_public_key = public_key(asyncssh.generate_private_key("ssh-ed25519"))
-
-        def __init__(self, root: Path, **options: Any) -> None:
-            assert root == folder and root.is_dir()
-            assert options["mode"] == mode
-
-        async def start(self, export_client_key: str) -> int:
-            assert export_client_key == expected_key
-            calls.append("export_start")
-            return 12_345
-
-        async def close(self, timeout: float = 5.0) -> bool:
-            assert timeout > 0
-            calls.append("export_drain")
-            return True
-
-    monkeypatch.setattr(mounted, "WorkspaceExport", Export)
-
-
-def patch_tunnel(
-    monkeypatch: pytest.MonkeyPatch, calls: list[str], gateway: Gateway
-) -> None:
-    class Forward:
-        def close(self) -> None:
-            calls.append("forward_close")
-
-        async def wait_closed(self) -> None:
-            calls.append("forward_closed")
-
     class Connection:
-        async def forward_remote_path_to_port(
-            self, path: str, local_host: str, local_port: int
-        ) -> Forward:
-            assert (path, local_host, local_port) == (
-                f"/ipc/{SLOT}/reverse.sock",
-                "127.0.0.1",
-                12_345,
-            )
-            calls.append("forward_ready")
-            return Forward()
-
         def close(self) -> None:
             calls.append("ssh_close")
 
         async def wait_closed(self) -> None:
             calls.append("ssh_closed")
 
-    async def connect(host: str, port: int, **options: Any) -> Connection:
-        assert (host, port) == ("127.0.0.1", gateway.ssh_port)
-        assert options["username"] == SLOT
-        assert options["config"] is None and options["agent_path"] is None
-        assert (
-            public_key(options["client_keys"][0])
-            == gateway.registrations[-1]["tunnel_public_key"]
-        )
-        assert [public_key(key) for key in options["known_hosts"][0]] == [
-            public_key(gateway.ssh_host_key)
-        ]
-        calls.append("ssh_ready")
-        return Connection()
+    class Export:
+        host_public_key = public_key(asyncssh.generate_private_key("ssh-ed25519"))
 
-    monkeypatch.setattr(mounted.asyncssh, "connect", connect)
+        def __init__(self, root: Path, **options: Any) -> None:
+            assert root == folder and root.is_dir()
+            assert options["mode"] == mode
+            self.partial_write = partial_write
+
+        async def connect(
+            self, host: str, port: int, key: asyncssh.SSHKey, *, timeout: float
+        ) -> Connection:
+            assert (host, port) == ("127.0.0.1", gateway.ssh_port)
+            assert public_key(key) == gateway.export_key
+            assert timeout > 0
+            assert gateway.registrations[-1] == {
+                "export_host_public_key": self.host_public_key,
+            }
+            calls.append("ssh_ready")
+            return Connection()
+
+        async def close(self, timeout: float = 5.0) -> bool:
+            assert timeout > 0
+            calls.append("export_drain")
+            return not self.partial_write
+
+    monkeypatch.setattr(mounted, "WorkspaceExport", Export)
 
 
 def test_mount_run_reconnect_and_close_share_the_same_session(
@@ -267,8 +273,7 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
 ) -> None:
     calls: list[str] = []
     gateway = Gateway(calls)
-    patch_export(monkeypatch, calls, gateway.export_key, folder=tmp_path)
-    patch_tunnel(monkeypatch, calls, gateway)
+    patch_export(monkeypatch, calls, gateway, folder=tmp_path)
 
     async def scenario() -> None:
         async with (
@@ -289,7 +294,8 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
                 "mode": "rw",
             }
             path = f"/v1/sessions/{session.session_id}"
-            assert calls.index("forward_ready") < calls.index(f"POST {path}/mount")
+            assert calls.index("ssh_ready") < calls.index(f"POST {path}/mount")
+            assert calls.count(f"GET {path}") == 1
 
             run = await session.start_run(
                 "обработай файл", timeout_s=5, task_id="B5.1", run_id=RUN
@@ -302,7 +308,6 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
                 received.append(event)
                 if event["seq"] == 1:
                     assert (await session.cancel_run(RUN))["run_id"] == RUN
-                    assert calls[-1] == f"POST {path}/runs/{RUN}/cancel"
             assert [event["type"] for event in received] == [
                 "message",
                 "tool",
@@ -311,7 +316,9 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
             assert received[0]["text"] == "Файл обработан"
             assert received[1]["tool"]["exit_code"] == 0
             assert received[2]["result"]["execution_status"] == "cancelled"
-            assert gateway.cancellations == [RUN]
+            assert [call for call in calls if call.endswith("/cancel")] == [
+                f"POST {path}/runs/{RUN}/cancel"
+            ]
             assert gateway.cursors == [0, 1]
             assert gateway.turns == [
                 {
@@ -321,6 +328,11 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
                     "task_id": "B5.1",
                 }
             ]
+
+            gateway.collection_status = "invalid"
+            with pytest.raises(ClientError, match="invalid_event"):
+                async for event in session.events(RUN):
+                    assert event["type"] != "result"
 
             gateway.history_unavailable = True
             with pytest.raises(ClientError, match="history_unavailable") as history:
@@ -333,7 +345,7 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
             assert report.ok and report.export_drained and report.tunnel_closed
             assert await session.close() == report
             revoked = calls.index(f"DELETE {path}")
-            assert revoked < calls.index("forward_close") < calls.index("export_drain")
+            assert revoked < calls.index("ssh_close") < calls.index("export_drain")
             assert calls.count(f"DELETE {path}") == 1
 
     asyncio.run(scenario())
@@ -362,16 +374,25 @@ def test_wrong_token_fails_before_tunnel_registration(tmp_path: Path) -> None:
     assert gateway.registrations == []
 
 
-def test_headless_interrupt_prints_persisted_run_outcome_and_session_cleanup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("interrupt", "partial_write"),
+    [(False, False), (True, False), (False, True)],
+    ids=["stream", "interrupt", "partial_write"],
+)
+def test_headless_reports_run_outcome_collection_and_session_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    interrupt: bool,
+    partial_write: bool,
 ) -> None:
     calls: list[str] = []
-    printed: list[dict] = []
     gateway = Gateway(calls)
-    gateway.hold_stream = True
-    monkeypatch.setattr(headless, "_print_event", printed.append)
-    patch_export(monkeypatch, calls, gateway.export_key, folder=tmp_path)
-    patch_tunnel(monkeypatch, calls, gateway)
+    gateway.hold_stream = interrupt
+    gateway.collection_status = "incomplete"
+    patch_export(
+        monkeypatch, calls, gateway, folder=tmp_path, partial_write=partial_write
+    )
 
     async def scenario() -> None:
         async with TestServer(gateway.app) as server:
@@ -388,134 +409,154 @@ def test_headless_interrupt_prints_persisted_run_outcome_and_session_cleanup(
                 ]
             )
             async with asyncio.timeout(4):
-                task = asyncio.create_task(headless._main(arguments, TOKEN))
-                await gateway.stream_started.wait()
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-        assert [event["type"] for event in printed] == [
-            "session",
-            "result",
-            "session_closed",
-        ]
-        assert len(gateway.turns) == 1
-        recorded = printed[1]["result"]
-        assert recorded["run_id"] == gateway.turns[0]["run_id"]
-        assert recorded["execution_status"] == "cancelled"
-        assert printed[2]["ok"] is True
+                if interrupt:
+                    task = asyncio.create_task(headless._main(arguments, TOKEN))
+                    await gateway.stream_started.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    assert await headless._main(arguments, TOKEN) == int(partial_write)
+
+    asyncio.run(scenario())
+    output = capsys.readouterr()
+    printed = [json.loads(line) for line in output.out.splitlines()]
+    expected_events = ["session", "result", "session_closed"]
+    if not interrupt:
+        expected_events[1:1] = ["message", "tool"]
+    assert [event["type"] for event in printed] == expected_events
+    assert len(gateway.turns) == 1
+    recorded = printed[-2]["result"]
+    assert recorded["run_id"] == gateway.turns[0]["run_id"]
+    assert recorded["execution_status"] == ("cancelled" if interrupt else "success")
+    assert recorded["collection_status"] == "incomplete"
+    assert printed[-1]["ok"] is not partial_write
+    assert printed[-1]["export_drained"] is not partial_write
+    assert printed[-1]["partial_write"] is partial_write
+    warnings = [
+        "Сбор результатов не подтверждён. "
+        "Изменения в рабочей папке могли сохраниться частично."
+    ]
+    if partial_write:
+        warnings.append(headless.PARTIAL_WRITE_WARNING)
+    assert output.err.splitlines() == warnings
+    if interrupt:
         path = f"/v1/sessions/{recorded['session_id']}"
         assert calls.index(f"DELETE {path}") < calls.index(
             f"GET {path}/runs/{recorded['run_id']}"
         )
 
-    asyncio.run(scenario())
 
-
-def test_ssh_broker_with_a_different_host_key_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("handshake", ["success", "wrong_key", "tcp_refusal"])
+def test_reverse_broker_relays_sftp_only_with_registered_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, handshake: str
 ) -> None:
-    calls: list[str] = []
-    gateway = Gateway(calls)
-    patch_export(monkeypatch, calls, gateway.export_key, folder=tmp_path)
-
-    async def scenario() -> None:
-        ssh_server = await asyncssh.listen(
-            "127.0.0.1",
-            0,
-            config=None,
-            server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
-        )
-        try:
-            gateway.ssh_port = ssh_server.get_port()
-            async with (
-                TestServer(gateway.app) as server,
-                MountedClient(str(server.make_url("/")), TOKEN, timeout=5) as client,
-            ):
-                with pytest.raises(ClientError, match="ssh_host_key_mismatch"):
-                    await client.open_session(tmp_path, profile="mock")
-        finally:
-            ssh_server.close()
-            await ssh_server.wait_closed()
-
-    asyncio.run(scenario())
-    assert not any(call.endswith("/mount") for call in calls)
-    assert len([call for call in calls if call.startswith("DELETE")]) == 1
-    assert calls[-1] == "export_drain"
-
-
-def test_read_and_write_through_the_real_ssh_reverse_listener(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    gateway = Gateway([])
-    monkeypatch.chdir(tmp_path)
     work = tmp_path / "files"
     work.mkdir()
     fixture = work / "bytes.bin"
     fixture.write_bytes(b"\xff\x00")
 
-    class Broker(asyncssh.SSHServer):
-        def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
-            self.connection = conn
+    async def scenario(ipc: Path) -> None:
+        broker = Broker(ipc, tmp_path / "broker-state")
+        socket_path = ipc / f"{SLOT}.sock"
+        gateway = Gateway([], broker)
+        gateway.wrong_export_key = handshake == "wrong_key"
+        listen_reverse = asyncssh.listen_reverse
 
-        def public_key_auth_supported(self) -> bool:
-            return True
+        async def listen(*args: Any, **kwargs: Any) -> asyncssh.SSHAcceptor:
+            acceptor = await listen_reverse(*args, **kwargs)
+            gateway.ssh_port = acceptor.get_port()
+            return acceptor
 
-        def validate_public_key(self, username: str, key: asyncssh.SSHKey) -> bool:
-            return (
-                username == SLOT
-                and public_key(key) == gateway.registrations[-1]["tunnel_public_key"]
-            )
-
-        async def unix_server_requested(self, listen_path: str) -> asyncssh.SSHListener:
-            assert listen_path == f"/ipc/{SLOT}/reverse.sock"
-            # Отображаем серверный /ipc в изолированный каталог теста.
-            return await self.connection.forward_local_path("reverse.sock", listen_path)
-
-    async def scenario() -> None:
-        ssh_server = await asyncssh.listen(
-            "127.0.0.1",
-            0,
-            config=None,
-            server_factory=Broker,
-            server_host_keys=[gateway.ssh_host_key],
-        )
-        try:
-            gateway.ssh_port = ssh_server.get_port()
-            async with (
-                TestServer(gateway.app) as server,
-                MountedClient(str(server.make_url("/")), TOKEN, timeout=5) as client,
-            ):
-                session = await client.open_session(work, profile="mock")
-                export_key = asyncssh.import_public_key(
-                    gateway.registrations[-1]["export_host_public_key"]
+        monkeypatch.setattr(asyncssh, "listen_reverse", listen)
+        broker_app = create_broker_app(broker, TOKEN, ssh_host="127.0.0.1", ssh_port=0)
+        async with (
+            TestServer(broker_app),
+            TestServer(gateway.app) as server,
+            MountedClient(str(server.make_url("/")), TOKEN, timeout=5) as client,
+        ):
+            if handshake == "wrong_key":
+                with pytest.raises(ClientError, match="ssh_tunnel_failed"):
+                    await client.open_session(work, profile="mock")
+                assert not any(call.endswith("/mount") for call in gateway.calls)
+                assert (
+                    len([call for call in gateway.calls if call.startswith("DELETE")])
+                    == 1
                 )
-                with socket.socket(socket.AF_UNIX) as unix:
-                    unix.setblocking(False)
-                    await asyncio.get_running_loop().sock_connect(unix, "reverse.sock")
-                    async with (
-                        asyncssh.connect(
-                            "export.test",
-                            sock=unix,
-                            username="export",
-                            config=None,
-                            agent_path=None,
-                            client_keys=[gateway.export_client_key],
-                            known_hosts=([export_key], [], [], [], [], [], []),
-                            login_timeout=5,
-                        ) as connection,
-                        connection.start_sftp_client() as sftp,
-                    ):
-                        async with sftp.open("bytes.bin", "rb") as handle:
-                            assert await handle.read() == b"\xff\x00"
-                        async with sftp.open("bytes.bin", "wb") as handle:
-                            await handle.write(b"\xfe\x00")
+                assert not socket_path.exists()
+                return
+
+            session = client.session(work, profile="mock")
+            if handshake == "tcp_refusal":
+                descriptors: list[int] = []
+
+                async def refuse_connection(
+                    *args: Any, **kwargs: Any
+                ) -> asyncssh.SSHServerConnection:
+                    descriptors.append(session._exporter._tree.fd)
+                    raise ConnectionRefusedError
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(asyncssh, "connect_reverse", refuse_connection)
+                    with pytest.raises(ClientError, match="ssh_tunnel_failed"):
+                        await session.mount()
+                (descriptor,) = descriptors
+                with pytest.raises(OSError):
+                    os.fstat(descriptor)
+                assert not any(call.endswith("/mount") for call in gateway.calls)
+                assert not socket_path.exists()
+            assert (await session.mount())["state"] == "ready"
+            if handshake == "tcp_refusal":
+                assert len(gateway.registrations) == 2
+                assert gateway.registrations[0] == gateway.registrations[1]
+            assert broker.slots[SLOT].mode == "rw"
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+
+            async def exchange(kind: int, payload: bytes, expected: int) -> SSHPacket:
+                writer.write(UInt32(len(payload) + 1) + Byte(kind) + payload)
+                await writer.drain()
+                length = int.from_bytes(await reader.readexactly(4), "big")
+                response = SSHPacket(await reader.readexactly(length))
+                assert response.get_byte() == expected
+                return response
+
+            try:
+                async with asyncio.timeout(3):
+                    version = await exchange(FXP_INIT, UInt32(3), FXP_VERSION)
+                    assert version.get_uint32() == 3
+                    opened = await exchange(
+                        FXP_OPEN,
+                        UInt32(1)
+                        + String(b"bytes.bin")
+                        + UInt32(asyncssh.FXF_READ | asyncssh.FXF_WRITE)
+                        + UInt32(0),
+                        FXP_HANDLE,
+                    )
+                    assert opened.get_uint32() == 1
+                    handle = String(opened.get_string())
+                    data = await exchange(
+                        FXP_READ, UInt32(2) + handle + UInt64(0) + UInt32(2), FXP_DATA
+                    )
+                    assert data.get_uint32() == 2 and data.get_string() == b"\xff\x00"
+                    changed = await exchange(
+                        FXP_WRITE,
+                        UInt32(3) + handle + UInt64(0) + String(b"\xfe\x00"),
+                        FXP_STATUS,
+                    )
+                    assert changed.get_uint32() == 3 and changed.get_uint32() == FX_OK
+                    closed = await exchange(FXP_CLOSE, UInt32(4) + handle, FXP_STATUS)
+                    assert closed.get_uint32() == 4 and closed.get_uint32() == FX_OK
                 assert fixture.read_bytes() == b"\xfe\x00"
                 assert (await session.close()).ok
-        finally:
-            ssh_server.close()
-            await ssh_server.wait_closed()
+                assert SLOT not in broker.slots
+                assert await asyncio.wait_for(reader.read(), timeout=1) == b""
+            finally:
+                writer.close()
+                await writer.wait_closed()
 
-    asyncio.run(scenario())
+    # AF_UNIX ограничивает длину пути, а tmp_path на macOS превышает лимит.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="broker-") as ipc:
+        asyncio.run(scenario(Path(ipc)))
 
 
 def test_failed_server_cleanup_does_not_hide_local_export_revocation(
@@ -523,8 +564,7 @@ def test_failed_server_cleanup_does_not_hide_local_export_revocation(
 ) -> None:
     calls: list[str] = []
     gateway = Gateway(calls)
-    patch_export(monkeypatch, calls, gateway.export_key, folder=tmp_path, mode="ro")
-    patch_tunnel(monkeypatch, calls, gateway)
+    patch_export(monkeypatch, calls, gateway, folder=tmp_path, mode="ro")
 
     async def scenario() -> None:
         async with (

@@ -40,9 +40,8 @@ class FakeRecovery:
         return self.records.get(run_id)
 
     def begin_attempt(
-        self, run_id: str, home: Path, *, mounted: tuple[str, str]
-    ) -> dict:
-        session_id, fingerprint = mounted
+        self, run_id: str, session_id: str, fingerprint: str
+    ) -> tuple[Path, str]:
         self.records[run_id] = {
             "done": False,
             "released": False,
@@ -50,7 +49,7 @@ class FakeRecovery:
             "session_id": session_id,
             "request_fingerprint": fingerprint,
         }
-        return {"EVAL_STAND_ATTEMPT_OWNER": "private-attempt-owner"}
+        return self.session_home(session_id), "private-attempt-owner"
 
     async def complete(self, run_id: str, snapshot: dict) -> dict:
         home = self.session_home(self.records[run_id]["session_id"])

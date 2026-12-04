@@ -24,7 +24,6 @@ RUN --mount=type=cache,id=eval-stand-codex-cargo-registry,target=/usr/local/carg
     --mount=type=cache,id=eval-stand-codex-target,target=/src/codex-rs/target \
     cargo build --locked --jobs 1 --profile dev-small --package codex-cli --bin codex \
     && mkdir -p /out && cp target/dev-small/codex /out/codex \
-    && /out/codex --version \
     && python3 /opt/build_codex.py --write-provenance /src/codex-rs
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime

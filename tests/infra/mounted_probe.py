@@ -22,7 +22,7 @@ import aiohttp
 from baf.runner.mounted_batch import _trace_event
 from client.session import ClientError, MountedClient, MountedSession
 from services.sandbox_manager.config import AGENT_UID, OWNER, PREFIX
-from tests.infra.offline_suite import COMPOSE, TOKENS
+from tests.infra.offline_suite import COMPOSE, TOKENS, workspace_driver_prefix
 
 MARKER = b"from-client-\xf1\xe1\r\n"
 UPDATED_MARKER = b"client-edited-\x00\xfe\n"
@@ -71,12 +71,19 @@ def _filters(project: str, session_id: str, role: str) -> list[str]:
     ]
 
 
-def _resources(project: str, session_id: str) -> tuple[list[str], list[str]]:
-    containers = (
-        _docker("ps", "-aq", "--no-trunc", *_filters(project, session_id, "sandbox"))
+def _sandboxes(
+    project: str, session_id: str, *, include_stopped: bool = True
+) -> list[str]:
+    states = "-aq" if include_stopped else "-q"
+    return (
+        _docker("ps", states, "--no-trunc", *_filters(project, session_id, "sandbox"))
         .stdout.decode()
         .splitlines()
     )
+
+
+def _resources(project: str, session_id: str) -> tuple[list[str], list[str]]:
+    containers = _sandboxes(project, session_id)
     volumes = (
         _docker("volume", "ls", "-q", *_filters(project, session_id, "workspace"))
         .stdout.decode()
@@ -198,37 +205,29 @@ def _inspect_mount(project: str, session_id: str, mode: str) -> str:
     [container], [volume] = containers, volumes
     [info] = json.loads(_docker("container", "inspect", container).stdout)
     [volume_info] = json.loads(_docker("volume", "inspect", volume).stdout)
-    for role, labels in (
-        ("sandbox", info["Config"]["Labels"]),
-        ("workspace", volume_info["Labels"]),
-    ):
-        _require(
-            all(
-                labels.get(name) == val
-                for name, val in _labels(project, session_id, role).items()
-            ),
-            "workspace_identity_mismatch",
-        )
+    sandbox_labels = info["Config"]["Labels"]
+    volume_labels = volume_info["Labels"]
     options = volume_info.get("Options") or {}
     reference = options.get("workspace_ref", "")
     _require(
         set(options) == {"mode", "workspace_ref"}
         and options["mode"] == mode
-        and isinstance(reference, str)
         and re.fullmatch(r"[0-9a-f]{32}", reference) is not None
         and all(
             labels.get(f"{PREFIX}.workspace_ref") == reference
             and labels.get(f"{PREFIX}.workspace_mode") == mode
-            for labels in (info["Config"]["Labels"], volume_info["Labels"])
+            for labels in (sandbox_labels, volume_labels)
         ),
         "workspace_volume_options",
     )
+    driver = volume_info["Driver"]
     mount = [item for item in info["Mounts"] if item["Destination"] == "/work"]
     _require(
         len(mount) == 1
         and mount[0]["Type"] == "volume"
         and mount[0]["Name"] == volume
-        and mount[0]["Driver"] == volume_info["Driver"]
+        and mount[0]["Driver"] == driver
+        and driver.startswith(workspace_driver_prefix(project))
         and mount[0]["RW"] is (mode == "rw"),
         "workspace_attach_mode",
     )
@@ -549,13 +548,79 @@ def _save_trace(path: Path, events: list[dict], result: dict, *, scenario: str) 
             output.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _check_persisted_trace(result: dict, prompt: str, private_path: str) -> None:
+    session_id, run_id = result["session_id"], result["run_id"]
+    raw = _compose(
+        "exec",
+        "-T",
+        "gateway",
+        "/bin/cat",
+        f"/state/.session-traces/{session_id}.jsonl",
+    )
+    rows = [json.loads(line) for line in raw.splitlines()]
+    _require(
+        bool(rows)
+        and all(
+            isinstance(row, dict)
+            and row.get("version") == "v1"
+            and row.get("session_id") == session_id
+            and isinstance(row.get("timestamp"), str)
+            for row in rows
+        ),
+        "session_trace_identity",
+    )
+    canonical = json.dumps(rows, ensure_ascii=False)
+    _require(
+        all(value not in canonical for value in (prompt, private_path, "ci-canary-")),
+        "session_trace_private_payload",
+    )
+    operations = {row["operation"] for row in rows if row["run_id"] is None}
+    _require(
+        {"session_open", "session_mount", "session_close"} <= operations,
+        "session_trace_lifecycle",
+    )
+    turn = [row for row in rows if row["run_id"] == run_id]
+    outcome = result["execution_status"]
+    operations = {row["operation"] for row in turn}
+    expected = (
+        {"run_start", "run_cancel"}
+        if outcome == "cancelled"
+        else {
+            "run_start",
+            "tool_command",
+            "llm_usage",
+        }
+    )
+    _require(
+        expected <= operations
+        and all(row["trace_id"] == result["trace_id"] for row in turn),
+        "session_trace_turn",
+    )
+    final = [row for row in turn if row["operation"] == "run_result"]
+    _require(
+        len(final) == 1
+        and final[0]["outcome"] == outcome
+        and type(final[0]["duration_s"]) in {int, float}
+        and final[0]["duration_s"] >= 0
+        and isinstance(final[0]["tokens"], dict)
+        and final[0]["tokens"]["actual"] == result["tokens"]["actual"],
+        "session_trace_result",
+    )
+    if outcome == "success":
+        _require(
+            type(final[0]["tokens"]["actual"]) is int
+            and final[0]["tokens"]["actual"] > 0,
+            "session_trace_usage",
+        )
+
+
 async def _route(
     session: MountedSession,
     other: MountedSession,
     folder: Path,
     turns: dict[str, dict],
     trace_dir: Path | None,
-) -> None:
+) -> dict:
     rw = turns["rw"] = {"session_id": session.session_id, "stage": "start"}
     turn = await session.start_run(ROUTE_PROMPT, timeout_s=100)
     rw.update(run_id=turn["run_id"], stage="verify_idempotency")
@@ -577,11 +642,15 @@ async def _route(
         (folder / "route-proof.txt").read_bytes() == "из сандбокса\n".encode(),
         "mounted_turn_file_missing",
     )
+    uid = (folder / "route-uid").read_text(encoding="ascii").strip()
+    _require(uid == AGENT_UID.split(":")[0] and uid != "0", "tool_effective_uid")
+    rw["effective_uid"] = int(uid)
     if trace_dir is not None:
         _save_trace(
             trace_dir / "success.jsonl", events, result, scenario="mounted_route"
         )
     rw["stage"] = "complete"
+    return result
 
 
 def _local_marker(folder: Path) -> bytes:
@@ -614,7 +683,7 @@ async def _cleanup(session: MountedSession, project: str) -> dict[str, Any]:
             _resources, project, session.session_id
         )
     except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
-        evidence["docker_error"] = type(failure).__name__
+        evidence["cleanup_probe_error"] = type(failure).__name__
     else:
         evidence.update(
             sandbox_absent=not containers,
@@ -719,8 +788,8 @@ async def _fault(
                 heartbeat.read_bytes() == frozen, f"{fault}_heartbeat_still_running"
             )
             # A retained sandbox is valid after cancel. The fixed child command must be gone.
-            containers, _ = await asyncio.to_thread(
-                _resources, project, session.session_id
+            containers = await asyncio.to_thread(
+                _sandboxes, project, session.session_id, include_stopped=False
             )
             if containers:
                 processes = await asyncio.to_thread(_docker, "top", container)
@@ -764,6 +833,11 @@ async def _fault(
             _save_trace(
                 trace_dir / "cancel.jsonl", events, result, scenario="client_cancel"
             )
+    if fault == "cancelled":
+        await asyncio.to_thread(
+            _check_persisted_trace, result, HOLD_PROMPT, "/work/heartbeat.txt"
+        )
+        report["checks"].append("cancelled_session_trace")
 
 
 async def _verify_session_limit(
@@ -801,6 +875,16 @@ async def _probe(
         async with MountedClient(gateway, token, timeout=95) as client:
             report["stage"] = "mount_rw"
             async with _mounted(client, rw, project, report) as (session, container):
+                await asyncio.to_thread(
+                    _compose,
+                    "exec",
+                    "-T",
+                    "workspace-broker",
+                    "/bin/sh",
+                    "-ec",
+                    'test "$(id -u)" != 0 && test ! -e /var/run/docker.sock',
+                )
+                report["checks"].append("broker_unprivileged_without_docker_socket")
                 report["stage"] = "isolation_rw"
                 address = await asyncio.to_thread(_network_canary)
                 report["limits"] = {
@@ -848,13 +932,20 @@ async def _probe(
                     )
                     report["stage"] = "concurrent_turns_and_reconnect"
                     report["turns"] = {}
-                    await _route(session, other, rw, report["turns"], trace_dir)
+                    result = await _route(
+                        session, other, rw, report["turns"], trace_dir
+                    )
                     report["checks"].append(
                         "parallel_turns_idempotency_and_http_reconnect"
                     )
                     report["stage"] = "write_limit"
                     await asyncio.to_thread(_check_write_limit, container, rw)
                     report["checks"].append("export_disk_quota")
+            report["stage"] = "success_session_trace"
+            await asyncio.to_thread(
+                _check_persisted_trace, result, ROUTE_PROMPT, "/work/route-proof.txt"
+            )
+            report["checks"].append("success_session_trace")
             for fault in ("cancelled", "timeout", "harness_crash", "ssh_disconnect"):
                 await _fault(client, parent / fault, project, report, trace_dir)
     report["stage"] = "complete"

@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:eval-stand-for-agents:contracts:common",
+  "title": "Общие определения контрактов",
+  "$defs": {
+    "storage_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9]",
+      "not": {
+        "pattern": "[^A-Za-z0-9_.-]"
+      }
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "tokens": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "const": 30000
+        },
+        "actual": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unknown_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reserved": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "input": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cached": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "enum": [
+            "strict",
+            "observed_usage"
+          ]
+        },
+        "output_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30000
+        },
+        "over_target": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "limit",
+        "actual",
+        "unknown_reason",
+        "reserved",
+        "input",
+        "output",
+        "cached"
+      ],
+      "additionalProperties": false,
+      "dependentRequired": {
+        "mode": [
+          "output_limit",
+          "over_target"
+        ],
+        "output_limit": [
+          "mode",
+          "over_target"
+        ],
+        "over_target": [
+          "mode",
+          "output_limit"
+        ]
+      },
+      "$comment": "limit: строгий потолок для strict, целевой расход для observed_usage. reserved в observed_usage учитывает только pending output cap, без гарантии входа. Старые записи без mode трактуются как strict."
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "codex_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commit": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "enum": [
+            "source_build",
+            "upstream_diagnostic",
+            "unavailable"
+          ]
+        },
+        "image_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "architecture": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "codex_version",
+        "commit",
+        "origin",
+        "image_digest",
+        "architecture"
+      ],
+      "additionalProperties": false
+    },
+    "execution_status": {
+      "enum": [
+        "success",
+        "command_error",
+        "timeout",
+        "sandbox_error",
+        "transport_error",
+        "provider_error",
+        "auth_error",
+        "cancelled",
+        "interrupted",
+        "budget_exceeded",
+        "storage_budget_exceeded",
+        "not_started"
+      ]
+    },
+    "course_model_status": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "confirmed",
+            "unconfirmed"
+          ]
+        },
+        "model_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "intelligence_index": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checked_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "model_version",
+        "intelligence_index",
+        "checked_at",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "provider_snapshot": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/profile"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "endpoint": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https?://[^\\s@?#]+$"
+        },
+        "protocol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        },
+        "auth": {
+          "enum": [
+            "none",
+            "chatgpt",
+            "api_key"
+          ]
+        },
+        "timeout_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 180
+        },
+        "output_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30000
+        },
+        "budget_mechanism": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "enabled": {
+          "const": true
+        },
+        "budget_mode": {
+          "enum": [
+            "strict",
+            "observed_usage"
+          ]
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "model",
+        "endpoint",
+        "protocol",
+        "auth",
+        "timeout_s",
+        "output_limit",
+        "budget_mechanism",
+        "enabled"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

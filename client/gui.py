@@ -12,10 +12,15 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from client.session import (
+    PARTIAL_WRITE_WARNING,
+    MountedClient,
+    MountedSession,
+    collection_warning,
+)
+
 if TYPE_CHECKING:
     import tkinter as tk
-
-    from client.session import MountedClient, MountedSession
 
 RUN_TIMEOUT = 120
 CLOSE_TIMEOUT = 90
@@ -36,8 +41,6 @@ RESULTS = {
 
 
 def _mounted_client(address: str, token: str) -> MountedClient:
-    from client.session import MountedClient
-
     return MountedClient(address, token)
 
 
@@ -48,17 +51,13 @@ def _error(operation: str, error: Exception) -> str:
     code = getattr(error, "code", None)
     if code == "storage_budget_exceeded":
         return "Gateway исчерпал лимит хранилища."
-    if code in {"ssh_host_key_mismatch", "ssh_key_rejected"}:
-        return "SSH-брокер отклонил подключение или его ключ изменился."
     if operation == "connect":
         if code in {
             "export_failed",
             "mount_failed",
             "mount_timeout",
-            "ssh_forward_rejected",
             "ssh_tunnel_failed",
             "tunnel_not_ready",
-            "workspace_unavailable",
         }:
             return "Не удалось смонтировать выбранную папку."
         return (
@@ -132,7 +131,7 @@ class _Chat:
                 if event_type == "message":
                     self.notify("chat", f"\nАгент: {event['text']}\n")
                 elif event_type == "result":
-                    await self._finish(event["result"])
+                    await self._finish(event["result"], session.mode)
                     return
                 elif event_type == "tool":
                     tool = event["tool"]
@@ -145,7 +144,6 @@ class _Chat:
                     code = tool.get("exit_code")
                     details = f" (код {code})" if type(code) is int else ""
                     self.notify("log", f"{subject} {action}{details}.")
-            self.notify("paused", "Поток прервался до получения итога.")
         except Exception as error:
             if getattr(error, "code", None) != "history_unavailable":
                 self.notify("paused", _error("stream", error))
@@ -163,7 +161,7 @@ class _Chat:
                 return
             result = status.get("result")
             if status.get("state") == "terminal" and isinstance(result, dict):
-                await self._finish(result)
+                await self._finish(result, session.mode)
             else:
                 self.notify(
                     "paused",
@@ -172,7 +170,7 @@ class _Chat:
         finally:
             self._task = None
 
-    def _log_outcome(self, result: dict[str, Any]) -> str:
+    def _log_outcome(self, result: dict[str, Any], mode: str) -> str:
         code = result.get("execution_status")
         message = (
             RESULTS.get(code, "неизвестный исход")
@@ -180,11 +178,13 @@ class _Chat:
             else "неизвестный исход"
         )
         self.notify("log", f"Исход запуска - {message}.")
+        if warning := collection_warning(result, mode):
+            self.notify("log", warning)
         return message
 
-    async def _finish(self, result: dict[str, Any]) -> None:
+    async def _finish(self, result: dict[str, Any], mode: str) -> None:
         self._run_id = None
-        message = self._log_outcome(result)
+        message = self._log_outcome(result, mode)
         if result.get("continuation_ready") is False:
             if any(
                 error.get("code") == "workspace_mount_lost"
@@ -229,7 +229,10 @@ class _Chat:
         try:
             if session is not None:
                 async with asyncio.timeout(CLOSE_TIMEOUT):
-                    ok = (await session.close()).ok
+                    report = await session.close()
+                    ok = report.ok
+                    if report.partial_write:
+                        self.notify("log", PARTIAL_WRITE_WARNING)
         except Exception:
             ok = False
         if session is not None and run_id is not None:
@@ -238,7 +241,7 @@ class _Chat:
                     if isinstance(
                         result := (await session.run_status(run_id)).get("result"), dict
                     ):
-                        self._log_outcome(result)
+                        self._log_outcome(result, session.mode)
                     else:
                         self.notify("log", "Итог запуска пока не подтверждён.")
             except Exception as error:

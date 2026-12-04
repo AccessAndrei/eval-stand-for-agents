@@ -28,10 +28,8 @@ async def _request(
         header = await reader.readuntil(b"\r\n\r\n")
     lines = header.decode("ascii").split("\r\n")
     method, path, protocol = lines[0].split(" ")
-    if method != "CONNECT" or protocol != "HTTP/1.1":
-        raise ManagerError("invalid_connect", 400)
     prefix = "/v1/environments/"
-    if not path.startswith(prefix):
+    if method != "CONNECT" or protocol != "HTTP/1.1" or not path.startswith(prefix):
         raise ManagerError("invalid_connect", 400)
     headers: dict[str, str] = {}
     for line in lines[1:-2]:

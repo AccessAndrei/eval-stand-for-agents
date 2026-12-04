@@ -10,13 +10,14 @@ from pathlib import Path
 
 from aiohttp import web
 
-from contracts import ContractError, validate
+from contracts import ContractError
 from contracts.mounted import validate_mounted
+from contracts.validation import is_storage_id
 from services.common import MOUNTED_SESSION_SLOTS
 from services.common.http import authenticated
 from services.harness.adapter import Adapter
 from services.harness.recovery import HarnessRecovery, RecoveryError
-from services.harness.settings import bind_recovery_owner, configure
+from services.harness.settings import OWNER_ENV, bind_recovery_owner, configure
 
 
 @dataclass
@@ -60,17 +61,10 @@ def mounted_launch(data: dict) -> tuple[str, str]:
         validate_mounted(
             "run_start", {key: launch[key] for key in ("run_id", "prompt", "timeout_s")}
         )
-        for key in ("session_id", "run_id"):
-            validate(
-                "lookup",
-                {
-                    "version": "v0",
-                    "project_id": data["project_id"],
-                    "run_id": launch[key],
-                },
-            )
     except ContractError as error:
         raise web.HTTPBadRequest(text="invalid_mounted_launch") from error
+    if not is_storage_id(data["project_id"]):
+        raise web.HTTPBadRequest(text="invalid_mounted_launch")
     encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     return launch["session_id"], hashlib.sha256(encoded).hexdigest()
 
@@ -197,12 +191,9 @@ def create_app(
                 return web.json_response(
                     {"error": "harness_context_unavailable"}, status=409
                 )
-            home = recovery.session_home(session_id)
             registered = False
             try:
-                owner = recovery.begin_attempt(
-                    run_id, home, mounted=(session_id, fingerprint)
-                )
+                home, nonce = recovery.begin_attempt(run_id, session_id, fingerprint)
                 registered = True
                 env = configure(
                     home,
@@ -217,7 +208,7 @@ def create_app(
                     session_id=session_id,
                     reuse_home=chat is not None,
                 )
-                bind_recovery_owner(home, owner)
+                bind_recovery_owner(home, nonce)
             except (RecoveryError, OSError, ValueError) as error:
                 unreleased[run_id] = None
                 fenced_sessions.add(session_id)
@@ -230,12 +221,12 @@ def create_app(
                 raise web.HTTPServiceUnavailable(
                     text="harness_registration_failed"
                 ) from error
-            env.update(owner)
+            env[OWNER_ENV] = nonce
             if chat is None:
                 chat = chats[session_id] = MountedChat(binding)
             adapter = Adapter(
                 os.environ.get("CODEX_BINARY", "/usr/local/bin/codex"),
-                (token, manager_token, data["inference_token"], *owner.values()),
+                (token, manager_token, data["inference_token"], nonce),
                 resume_thread_id=chat.thread_id,
             )
             task = asyncio.create_task(

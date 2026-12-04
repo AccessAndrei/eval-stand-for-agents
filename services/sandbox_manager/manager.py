@@ -7,13 +7,14 @@ import hashlib
 import json
 import re
 import secrets
-from collections.abc import Iterator
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from contracts import ContractError, validate
+from contracts import ContractError
 from contracts.mounted import validate_mounted
+from contracts.validation import validate_fingerprint, validate_storage_id
 from services.common.processes import stop_group
 from services.common.storage import StorageBudgetExceeded, atomic_json
 
@@ -29,10 +30,8 @@ from .docker import Docker, DockerError, DockerStorageError
 from .workspace_driver import ENGINE_RPC_TIMEOUT_S, WorkspaceDriver
 
 RESOURCE_TYPES = {
-    "sandbox": "container",
-    "prepare": "container",
     "collector": "container",
-    "inputs": "volume",
+    "sandbox": "container",
     "workspace": "volume",
 }
 WORKSPACE_REF = re.compile(r"[a-f0-9]{32}")
@@ -79,18 +78,22 @@ class Manager:
         docker: Docker | None = None,
         limits: Limits | None = None,
         *,
+        ipc_volume: str,
         minimum_free: int = DOCKER_MIN_FREE_BYTES,
     ) -> None:
-        validate(
-            "lookup", {"version": "v0", "run_id": "validation", "project_id": project}
-        )
+        validate_storage_id(project)
         if not image or image.startswith("-"):
             raise ValueError("invalid_image")
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root, self.project, self.image = root, project, image
         self.docker, self.limits = docker or Docker(), limits or Limits()
         self.capacity = MountedCapacity(root, minimum_free)
-        self.workspace_driver: WorkspaceDriver | None = None
+        self.workspace_driver = WorkspaceDriver(
+            self.docker,
+            root / "workspace-driver" / "identity.json",
+            project,
+            ipc_volume,
+        )
         self.lock = asyncio.Lock()
         self.mounted_executors: dict[tuple[str, str], MountedExecutor] = {}
         self.helper = Path(__file__).with_name("helpers.py").read_text()
@@ -99,9 +102,7 @@ class Manager:
         self.unclean_workspaces: set[str] = set()
 
     def _path(self, run_id: str) -> Path:
-        validate(
-            "lookup", {"version": "v0", "run_id": run_id, "project_id": self.project}
-        )
+        validate_storage_id(run_id)
         return self.root / f"{run_id}.json"
 
     def _load(self, run_id: str) -> dict:
@@ -110,11 +111,45 @@ class Manager:
             raise ManagerError("unknown_run", 404)
         return json.loads(path.read_text())
 
-    def pending_cleanup(self) -> Iterator[dict]:
-        for path in sorted(self.root.glob("*.json")):
+    def _read_cleanup_record(self, path: Path) -> dict:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise
+        except OSError as error:
+            raise ManagerError("cleanup_failed", 503) from error
+        try:
+            if not stat.S_ISREG(info.st_mode):
+                raise ManagerError("cleanup_failed", 503)
             record = json.loads(path.read_text())
-            if record["cleanup_status"] != "success":
-                yield record
+            validate_storage_id(path.stem)
+        except (OSError, UnicodeError, json.JSONDecodeError, ContractError) as error:
+            raise ManagerError("cleanup_failed", 503) from error
+        if (
+            not isinstance(record, dict)
+            or record.get("run_id") != path.stem
+            or record.get("cleanup_status") not in ("not_started", "success", "failed")
+        ):
+            raise ManagerError("cleanup_failed", 503)
+        if record["cleanup_status"] == "success" and record.get("workspace") is None:
+            return record
+        if (
+            record.get("project_id") != self.project
+            or record.get("name") != resource_name(self.project, path.stem)
+            or not isinstance(record.get("errors"), list)
+        ):
+            raise ManagerError("cleanup_failed", 503)
+        try:
+            validate_storage_id(record.get("handle"))
+            validate_fingerprint(record.get("fingerprint"))
+            if (turn := record.get("mounted_turn")) is not None:
+                if not isinstance(turn, dict):
+                    raise ContractError("Неизвестный формат записи запуска")
+                validate_storage_id(turn.get("run_id"))
+        except ContractError as error:
+            raise ManagerError("cleanup_failed", 503) from error
+        self._validate_cleanup_workspace(record)
+        return record
 
     def _save(self, record: dict, *, finalizing: bool = False) -> None:
         try:
@@ -179,9 +214,8 @@ class Manager:
                 labels.get(k) != v for k, v in self._labels(record, role).items()
             ):
                 raise ManagerError("foreign_resource", 403)
-            if role == "workspace" and (
-                self.workspace_driver is None
-                or info.get("Driver") != self.workspace_driver.name
+            if kind == "volume" and (
+                info.get("Driver") != self.workspace_driver.name
                 or info.get("Options") != record["workspace"]
             ):
                 raise ManagerError("foreign_resource", 403)
@@ -240,8 +274,6 @@ class Manager:
         self, request: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, str]]:
         self._validate_workspace("manager_provision", request)
-        if not WORKSPACE_REF.fullmatch(request["workspace_ref"]):
-            raise ManagerError("invalid_workspace_request", 400)
         self._validate_session_identity(request)
         workspace = {key: request[key] for key in ("mode", "workspace_ref")}
         fingerprint = hashlib.sha256(
@@ -254,8 +286,6 @@ class Manager:
 
     async def provision_mounted(self, request: dict[str, Any]) -> dict:
         normalized, workspace = self._mounted_provision_request(request)
-        if self.workspace_driver is None:
-            raise ManagerError("workspace_driver_unavailable", 503)
         record = await self._provision(normalized, workspace=workspace)
         return self._mounted_status(record)
 
@@ -270,8 +300,6 @@ class Manager:
             return record
         if self.closing:
             raise ManagerError("manager_stopping", 503)
-        if self.workspace_driver is None:
-            raise ManagerError("workspace_driver_unavailable", 503)
         if self.persistence_failed:
             raise ManagerError("storage_budget_exceeded", 507)
         active = 0
@@ -311,6 +339,8 @@ class Manager:
         normalized, workspace = self._mounted_provision_request(request)
         self._check_project(normalized["project_id"])
         async with self.lock:
+            if self.closing:
+                raise ManagerError("manager_stopping", 503)
             record = self._admit_locked(normalized, workspace, hold_slot=True)
             if record["state"] == "released":
                 raise ManagerError("workspace_already_closed")
@@ -343,14 +373,7 @@ class Manager:
         ):
             raise ManagerError("invalid_workspace_request", 400)
         try:
-            validate(
-                "lookup",
-                {
-                    "version": "v0",
-                    "project_id": request["project_id"],
-                    "run_id": request["session_id"],
-                },
-            )
+            validate_storage_id(request["project_id"])
         except ContractError as error:
             raise ManagerError("invalid_workspace_request", 400) from error
 
@@ -438,7 +461,7 @@ class Manager:
                 raise ManagerError("unknown_workspace", 404)
             status = self._mounted_status(record)
             if record["state"] in {"ready", "executing", "quiescing", "collected"}:
-                if not await self._mounted_ready(record):
+                if not await self._ready_sandbox_id(record):
                     status["state"] = "failed"
                     status["errors"] = [
                         *status["errors"],
@@ -498,11 +521,7 @@ class Manager:
         if reserve:
             keys.add("timeout_s")
         self._validate_workspace("manager_turn", request)
-        if (
-            request.keys() != keys
-            or request["handle"] != handle
-            or not WORKSPACE_REF.fullmatch(request["run_id"])
-        ):
+        if request.keys() != keys or request["handle"] != handle:
             raise ManagerError("invalid_workspace_request", 400)
         self._validate_session_identity(request)
 
@@ -542,7 +561,7 @@ class Manager:
                 self._archive_turn(record, previous)
             elif record["state"] != "ready":
                 raise ManagerError("execution_cannot_replay")
-            if not await self._mounted_ready(record):
+            if not await self._ready_sandbox_id(record):
                 await self._fail_mounted(record, "workspace_mount_lost")
                 raise ManagerError("workspace_mount_lost", 502)
             name = self.capacity.turn(record["run_id"], run_id)
@@ -639,7 +658,7 @@ class Manager:
                         ):
                             raise DockerError("mounted_executor_unconfirmed")
                         await self._quiesce_mounted(record)
-                    elif not await self._mounted_ready(record):
+                    elif not await self._ready_sandbox_id(record):
                         raise ManagerError("workspace_mount_lost", 502)
             except (DockerError, ManagerError, OSError, TimeoutError) as error:
                 record.update(state="failed", collection_status="incomplete")
@@ -700,7 +719,9 @@ class Manager:
         async with self.lock:
             record = self._admit_locked(request, workspace, hold_slot=False)
             if record["state"] != "reserved":
-                if record["state"] == "ready" and not await self._mounted_ready(record):
+                if record["state"] == "ready" and not await self._ready_sandbox_id(
+                    record
+                ):
                     await self._fail_mounted(record, "workspace_mount_lost")
                 return record
             if self.closing:
@@ -741,7 +762,6 @@ class Manager:
 
     def _new_record(self, request: dict) -> dict:
         return {
-            "version": "v0",
             "run_id": request["run_id"],
             "project_id": self.project,
             "handle": secrets.token_hex(24),
@@ -752,29 +772,26 @@ class Manager:
             "errors": [],
             "request": request,
             "name": resource_name(self.project, request["run_id"]),
-            "protected_inputs": False,
-            "input_manifest": {},
             "execution_started": False,
         }
 
     async def _create_mounted(self, record: dict) -> None:
-        if self.workspace_driver is None:
-            raise DockerError("workspace_driver_unavailable")
         workspace = record["workspace"]
         volume_name = docker_name(record["name"], "workspace")
+        driver = self.workspace_driver.name
         await self.docker.command(
             [
                 "volume",
                 "create",
                 "--driver",
-                self.workspace_driver.name,
+                driver,
                 *self._label_args(record, "workspace"),
                 "--opt",
                 f"workspace_ref={workspace['workspace_ref']}",
                 "--opt",
                 f"mode={workspace['mode']}",
                 volume_name,
-            ],
+            ]
         )
         if await self._owned(record, "workspace") is None:
             raise DockerError("workspace_volume_missing")
@@ -784,34 +801,41 @@ class Manager:
             [
                 "--mount",
                 f"type=volume,src={volume_name},dst=/work,volume-nocopy{readonly},"
-                f"volume-driver={self.workspace_driver.name}",
+                f"volume-driver={driver}",
             ],
         )
-        if not await self._mounted_ready(record):
+        sandbox_id = await self._ready_sandbox_id(record)
+        if sandbox_id is None:
             raise DockerError("workspace_mount_unconfirmed")
-        sandbox = await self._owned(record, "sandbox")
-        if sandbox is None:
-            raise DockerError("sandbox_missing")
-        record["mounted_sandbox_id"] = sandbox["Id"]
+        record["mounted_sandbox_id"] = sandbox_id
 
-    async def _mounted_ready(self, record: dict) -> bool:
+    async def _ready_sandbox_id(self, record: dict) -> str | None:
         volume = await self._owned(record, "workspace")
+        if volume is None or (volume.get("Status") or {}).get("Ready") is not True:
+            return None
         sandbox = await self._owned(record, "sandbox")
         if not (
-            volume
-            and (volume.get("Status") or {}).get("Ready") is True
-            and sandbox
+            sandbox
             and (sandbox.get("State") or {}).get("Running") is True
             and (sandbox.get("State") or {}).get("Paused") is False
-            and sandbox.get("Id") == record.get("mounted_sandbox_id", sandbox.get("Id"))
         ):
-            return False
-        return any(
-            mount.get("Destination") == "/work"
-            and mount.get("Name") == docker_name(record["name"], "workspace")
-            and mount.get("RW") is (record["workspace"]["mode"] == "rw")
-            for mount in sandbox["Mounts"]
-        )
+            return None
+
+        sandbox_id = sandbox.get("Id")
+        if (
+            sandbox_id
+            and sandbox_id == record.get("mounted_sandbox_id", sandbox_id)
+            and any(
+                mount.get("Destination") == "/work"
+                and mount.get("Type") == "volume"
+                and mount.get("Name") == volume["Name"]
+                and mount.get("Driver") == self.workspace_driver.name
+                and mount.get("RW") is (record["workspace"]["mode"] == "rw")
+                for mount in sandbox["Mounts"]
+            )
+        ):
+            return sandbox_id
+        return None
 
     async def _start_container(self, record: dict, mounts: list[str]) -> None:
         await self.docker.command(
@@ -840,14 +864,10 @@ class Manager:
             ]
         )
         await self.docker.command(
-            ["start", record["name"]],
-            timeout=ENGINE_RPC_TIMEOUT_S + 5,
+            ["start", record["name"]], timeout=ENGINE_RPC_TIMEOUT_S + 5
         )
 
-    async def _writer_control(self, record: dict, action: str) -> None:
-        sandbox = await self._owned(record, "sandbox")
-        if sandbox is None:
-            raise DockerError("sandbox_missing")
+    async def _writer_control(self, record: dict, sandbox_id: str, action: str) -> None:
         previous = await self._owned(record, "collector")
         if previous is not None:
             await self.docker.command(["rm", "-f", previous["Id"]])
@@ -860,7 +880,7 @@ class Manager:
                 *self._label_args(record, "collector"),
                 *self.limits.collector_args(),
                 "--pid",
-                "container:" + sandbox["Id"],
+                "container:" + sandbox_id,
                 "--entrypoint",
                 PYTHON,
                 self.image,
@@ -886,11 +906,13 @@ class Manager:
                 or record["execution_started"]
             ):
                 raise ManagerError("execution_cannot_replay")
-            if not await self._mounted_ready(record):
+            sandbox_id = await self._ready_sandbox_id(record)
+            if sandbox_id is None:
                 raise ManagerError("workspace_mount_lost", 502)
             marker = secrets.token_bytes(24)
             process = await self._start_executor(
                 record,
+                sandbox_id,
                 [PYTHON, "-I", "-S", "-c", MOUNTED_EXEC_WRAPPER, marker.hex(), CODEX],
             )
             link = MountedExecutor(
@@ -900,16 +922,18 @@ class Manager:
             assert process.stdout is not None
             try:
                 async with asyncio.timeout(8):
-                    if await process.stdout.readexactly(len(marker)) != marker:
-                        raise ManagerError("executor_entry_unconfirmed", 502)
-            except (TimeoutError, asyncio.IncompleteReadError, ManagerError) as error:
+                    received_marker = await process.stdout.readexactly(len(marker))
+            except (TimeoutError, asyncio.IncompleteReadError) as error:
                 link.stop_requested.set()
                 raise ManagerError("executor_entry_unconfirmed", 502) from error
+            if received_marker != marker:
+                link.stop_requested.set()
+                raise ManagerError("executor_entry_unconfirmed", 502)
             link.entered.set()
             return link
 
     async def _start_executor(
-        self, record: dict, command: list[str]
+        self, record: dict, sandbox_id: str, command: list[str]
     ) -> asyncio.subprocess.Process:
         record.update(state="executing", execution_started=True)
         self._save(record)
@@ -921,7 +945,7 @@ class Manager:
                 AGENT_UID,
                 "--workdir",
                 "/work",
-                record["name"],
+                sandbox_id,
                 "/usr/bin/env",
                 "-i",
                 "HOME=/nonexistent",
@@ -941,55 +965,66 @@ class Manager:
                 link.drained.set()
 
     async def _quiesce_mounted(self, record: dict) -> None:
-        if "mounted_sandbox_id" not in record or not await self._mounted_ready(record):
+        sandbox_id = record.get("mounted_sandbox_id")
+        if sandbox_id is None or await self._ready_sandbox_id(record) != sandbox_id:
             raise ManagerError("workspace_mount_lost", 502)
-        engine_id = record["mounted_sandbox_id"]
         try:
-            await self.docker.command(["pause", engine_id], timeout=8)
+            await self.docker.command(["pause", sandbox_id], timeout=8)
             sandbox = await self._owned(record, "sandbox")
             if (
                 sandbox is None
-                or sandbox["Id"] != engine_id
+                or sandbox["Id"] != sandbox_id
                 or sandbox["State"].get("Paused") is not True
             ):
                 raise DockerError("sandbox_pause_unconfirmed")
-            await self._writer_control(record, "kill_frozen")
+            await self._writer_control(record, sandbox_id, "kill_frozen")
         finally:
             current = await self._owned(record, "sandbox")
             if (
                 current
-                and current["Id"] == engine_id
+                and current["Id"] == sandbox_id
                 and current["State"].get("Paused") is True
             ):
-                await self.docker.command(["unpause", engine_id], timeout=8)
-        if not await self._mounted_ready(record):
+                await self.docker.command(["unpause", sandbox_id], timeout=8)
+        if await self._ready_sandbox_id(record) != sandbox_id:
             raise ManagerError("workspace_mount_lost", 502)
-        await self._writer_control(record, "verify_quiescent")
+        await self._writer_control(record, sandbox_id, "verify_quiescent")
+
+    @staticmethod
+    def _validate_cleanup_workspace(record: dict) -> None:
+        workspace = record.get("workspace")
+        if (
+            not isinstance(workspace, dict)
+            or workspace.get("mode") not in ("ro", "rw")
+            or not isinstance(workspace.get("workspace_ref"), str)
+            or not WORKSPACE_REF.fullmatch(workspace["workspace_ref"])
+        ):
+            # Без сохранённой привязки нельзя подтвердить очистку этой среды.
+            raise ManagerError("workspace_cleanup_unconfirmed", 503)
 
     async def _release_record(
         self, record: dict, *, terminal_state: str = "released"
     ) -> None:
         if record["cleanup_status"] == "success":
             return
+        self._validate_cleanup_workspace(record)
         turn = record.get("mounted_turn")
         pair = (record["run_id"], turn["run_id"]) if turn is not None else None
         link = self.mounted_executors.get(pair) if pair is not None else None
         if link is not None:
             link.stop_requested.set()
         try:
-            for role in ("collector", "sandbox", "prepare"):
+            for role, kind in RESOURCE_TYPES.items():
                 info = await self._owned(record, role)
                 if info:
-                    await self.docker.command(["rm", "-f", info["Id"]])
+                    remove = (
+                        ["volume", "rm", info["Name"]]
+                        if kind == "volume"
+                        else ["rm", "-f", info["Id"]]
+                    )
+                    await self.docker.command(remove)
                     if await self._owned(record, role) is not None:
                         raise DockerError("resource_remains")
-            volume_role = "workspace" if record.get("workspace") else "inputs"
-            if await self._owned(record, volume_role):
-                await self.docker.command(
-                    ["volume", "rm", docker_name(record["name"], volume_role)]
-                )
-                if await self._owned(record, volume_role) is not None:
-                    raise DockerError("volume_remains")
             if link is not None:
                 if not link.drained.is_set() and not await stop_group(
                     link.process, timeout=3
@@ -1006,11 +1041,10 @@ class Manager:
                     "message": "Удаление ресурсов не подтверждено",
                 }
             )
-        if record.get("workspace"):
-            if record["cleanup_status"] == "success":
-                self.unclean_workspaces.discard(record["run_id"])
-            else:
-                self.unclean_workspaces.add(record["run_id"])
+        if record["cleanup_status"] == "success":
+            self.unclean_workspaces.discard(record["run_id"])
+        else:
+            self.unclean_workspaces.add(record["run_id"])
         try:
             self._save(record, finalizing=True)
         except OSError:
@@ -1034,34 +1068,75 @@ class Manager:
     async def shutdown(self) -> None:
         self.closing = True
         async with asyncio.timeout(90), self.lock:
-            await self._cleanup_pending()
-            if self.workspace_driver is not None:
-                await self.workspace_driver.stop()
+            pending = await self._cleanup_resources()
+            if self.persistence_failed or pending:
+                raise ManagerError("cleanup_failed", 503)
+            await self.workspace_driver.stop()
 
     async def _recover_record(self, record: dict) -> None:
         async with asyncio.timeout(30):
             await self._release_record(record)
 
-    async def _cleanup_pending(self) -> None:
-        for record in self.pending_cleanup():
-            await self._recover_record(record)
+    async def _cleanup_resources(self) -> bool:
+        from .recovery import discover_orphans
+
+        failure: Exception | None = None
+        unsaved, conflicts = [], {}
+        try:
+            unsaved, conflicts = await discover_orphans(self)
+        except (DockerError, OSError) as error:
+            failure = error
+        if conflicts:
+            failure = next(iter(conflicts.values()))
+
+        async def cleanup_record(record: dict) -> None:
+            nonlocal failure
+            if record["run_id"] in conflicts or record["cleanup_status"] == "success":
+                return
+            try:
+                await self._recover_record(record)
+            except (ManagerError, OSError) as error:
+                if failure is None:
+                    failure = error
+
+        for record in unsaved:
+            await cleanup_record(record)
+        for path in sorted(self.root.glob("*.json")):
+            if path.stem in conflicts:
+                continue
+            try:
+                record = self._read_cleanup_record(path)
+            except ManagerError as error:
+                if failure is None:
+                    failure = error
+                continue
+            except FileNotFoundError:
+                if failure is None:
+                    failure = ManagerError("cleanup_failed", 503)
+                continue
+            await cleanup_record(record)
+        pending = False
+        retained = set()
+        for path in sorted(self.root.glob("*.json")):
+            try:
+                record = self._read_cleanup_record(path)
+            except (ManagerError, FileNotFoundError) as error:
+                if failure is None:
+                    failure = error
+                continue
+            session_id = record["run_id"]
+            active = record["cleanup_status"] != "success"
+            pending |= active
+            if record.get("admission_held") or active:
+                retained.add(self.capacity.session(session_id))
+            if active and (turn := record.get("mounted_turn")):
+                retained.add(self.capacity.turn(session_id, turn["run_id"]))
+        if failure is not None:
+            raise failure
+        self.capacity.reclaim(retained)
+        return pending
 
     async def recover(self) -> None:
         """Найти и удалить оставшиеся ресурсы проекта."""
         async with asyncio.timeout(90), self.lock:
-            from .recovery import discover_orphans
-
-            unsaved = await discover_orphans(self)
-            for record in unsaved:
-                await self._recover_record(record)
-            await self._cleanup_pending()
-            retained = set()
-            for path in self.root.glob("*.json"):
-                record = json.loads(path.read_text())
-                session_id = record["run_id"]
-                active = record["cleanup_status"] != "success"
-                if record.get("admission_held") or active:
-                    retained.add(self.capacity.session(session_id))
-                if active and (turn := record.get("mounted_turn")):
-                    retained.add(self.capacity.turn(session_id, turn["run_id"]))
-            self.capacity.reclaim(retained)
+            await self._cleanup_resources()

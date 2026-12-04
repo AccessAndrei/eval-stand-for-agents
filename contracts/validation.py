@@ -1,45 +1,31 @@
-"""Структурные и межполевые ограничения контрактов прогонов БАФ."""
+"""Проверки общих определений контрактов."""
 
 from __future__ import annotations
 
 import json
-import math
-from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-MESSAGE_KINDS = frozenset(
-    (
-        "task_id",
-        "result",
-        "report",
-        "lookup",
-        "manager_status",
-        "evidence",
-        "provenance",
-    )
-)
-
 
 class ContractError(ValueError):
     """Сообщение не соответствует контракту; текст не раскрывает его содержимое."""
 
 
-def schema(kind: str) -> dict[str, Any]:
-    """Вернуть автономную схему сообщения, включая локальные определения."""
-    if kind not in MESSAGE_KINDS:
-        raise ContractError("Неизвестный вид сообщения")
-    document = json.loads(Path(__file__).with_name("v0.schema.json").read_text())
-    return {**document, "$ref": f"#/$defs/{kind}"}
-
-
-@lru_cache(maxsize=len(MESSAGE_KINDS))
-def _validator(kind: str) -> Draft202012Validator:
-    document = schema(kind)
+@lru_cache(maxsize=1)
+def _common_schema() -> dict[str, Any]:
+    document = json.loads(
+        Path(__file__).with_name("common.schema.json").read_text(encoding="utf-8")
+    )
     Draft202012Validator.check_schema(document)
+    return document
+
+
+@lru_cache(maxsize=8)
+def _validator(kind: str) -> Draft202012Validator:
+    document = {**_common_schema(), "$ref": f"#/$defs/{kind}"}
     return Draft202012Validator(document, format_checker=FormatChecker())
 
 
@@ -48,28 +34,50 @@ def _require(condition: bool, message: str) -> None:
         raise ContractError(message)
 
 
-def validate(kind: str, payload: Any) -> None:
+def _validate(kind: str, payload: Any) -> None:
     """Проверить JSON-схему и семантику, не изменяя исходное сообщение."""
     try:
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         encoded.encode("utf-8")
-    except (TypeError, ValueError, UnicodeError) as exc:
+    except (TypeError, ValueError) as exc:
         raise ContractError("Ожидалось корректное UTF-8 JSON-сообщение") from exc
-    if kind != "report":
-        _require(len(encoded) <= 2_500_000, "Сообщение превышает предел размера")
+    _require(len(encoded) <= 2_500_000, "Сообщение превышает предел размера")
     error = next(_validator(kind).iter_errors(payload), None)
     if error is not None:
         # ValidationError.message может содержать секрет из отклонённого поля.
         raise ContractError(f"Нарушено ограничение схемы: {error.validator}")
-    if kind == "result":
-        _validate_result(payload)
-    elif kind == "report":
-        _validate_report(payload)
-    elif kind == "manager_status":
-        if payload["state"] == "released":
-            _require(payload["cleanup_status"] == "success", "Release не подтверждён")
-    elif kind == "evidence":
-        _validate_evidence(payload)
+
+
+def is_storage_id(value: object) -> bool:
+    return _validator("storage_id").is_valid(value)
+
+
+def validate_storage_id(value: object) -> None:
+    _validate("storage_id", value)
+
+
+def validate_fingerprint(value: object) -> None:
+    _validate("fingerprint", value)
+
+
+def validate_task_id(value: object) -> None:
+    _validate("task_id", value)
+
+
+def validate_provenance(value: object) -> None:
+    _validate("provenance", value)
+
+
+def validate_provider_snapshot(snapshot: Any, profile: str) -> None:
+    """Проверить полный снимок профиля нового запуска."""
+    _validate("provider_snapshot", snapshot)
+    _require(
+        snapshot["name"] == profile
+        and "budget_mode" in snapshot
+        and "api_key_env" in snapshot
+        and (snapshot["auth"] != "api_key" or snapshot["api_key_env"] is not None),
+        "Неполный или чужой снимок профиля",
+    )
 
 
 def _validate_tokens(tokens: dict[str, Any]) -> None:
@@ -110,142 +118,6 @@ def _validate_tokens(tokens: dict[str, Any]) -> None:
         _require(tokens["cached"] <= tokens["input"], "Кэш превышает входные токены")
 
 
-def _validate_times(payload: dict[str, Any]) -> None:
-    start = datetime.fromisoformat(payload["started_at"].replace("Z", "+00:00"))
-    finish = datetime.fromisoformat(payload["finished_at"].replace("Z", "+00:00"))
-    _require(finish >= start, "Завершение предшествует началу")
-
-
-def _validate_result(result: dict[str, Any]) -> None:
-    _validate_tokens(result["tokens"])
-    _validate_times(result)
-    snapshot = result.get("provider_snapshot")
-    if snapshot is not None:
-        _require(
-            snapshot["name"] == result["provider_profile"]
-            and snapshot["model"] == result["model"],
-            "Снимок профиля относится к другой конфигурации",
-        )
-        _require(
-            snapshot.get("budget_mode", "strict")
-            == result["tokens"].get("mode", "strict"),
-            "Режим бюджета не совпадает со снимком профиля",
-        )
-        if "output_limit" in result["tokens"]:
-            _require(
-                snapshot["output_limit"] == result["tokens"]["output_limit"],
-                "Лимит выхода не совпадает со снимком профиля",
-            )
-    if result["tokens"].get("mode") == "observed_usage":
-        _require(
-            snapshot is not None,
-            "Наблюдаемый бюджет требует снимка конфигурации провайдера",
-        )
-    _require(math.isfinite(result["duration_s"]), "Длительность должна быть конечной")
-    artifacts = result["artifacts"]
-    _require(
-        len({item["path"] for item in artifacts}) == len(artifacts),
-        "Повторяющиеся артефакты",
-    )
-    if result["collection_status"] == "not_started":
-        _require(not artifacts, "Артефакты невозможны до сбора")
-    if result["cleanup_status"] == "failed":
-        _require(
-            any(error["stage"] == "cleanup" for error in result["errors"]),
-            "Ошибка очистки требует отдельного описания",
-        )
-    if result["collection_status"] == "incomplete":
-        _require(
-            any(error["stage"] == "collection" for error in result["errors"]),
-            "Неполный сбор требует отдельного описания",
-        )
-    if result["task_id"] == "B5.1":
-        _require(
-            result["evidence_status"] != "not_required",
-            "B5.1 требует структурированных доказательств",
-        )
-    provenance = result["provenance"]
-    if provenance["origin"] != "unavailable":
-        _require(
-            all(value is not None for value in provenance.values()),
-            "Происхождение бинарника требует полной идентификации",
-        )
-
-
-def _validate_evidence(evidence: dict[str, Any]) -> None:
-    commands: dict[str, tuple[str, str]] = {}
-    completed: set[str] = set()
-    for event in evidence["events"]:
-        _require(
-            all(
-                event[key] == evidence[key]
-                for key in ("run_id", "thread_id", "turn_id")
-            ),
-            "Доказательство относится к другому вызову",
-        )
-        item_id = event["item_id"]
-        command = (event["command"], event["cwd"])
-        if event["phase"] == "started":
-            _require(item_id not in commands, "Повторное начало вызова")
-            commands[item_id] = command
-        else:
-            _require(item_id not in completed, "Повторное завершение вызова")
-            completed.add(item_id)
-            _require(
-                commands.get(item_id) == command,
-                "Завершение не соответствует началу вызова",
-            )
-    if evidence["complete"]:
-        _require(
-            commands.keys() == completed, "В полном доказательстве потеряно завершение"
-        )
-
-
-def _validate_task_report(row: dict[str, Any]) -> None:
-    result = row["result"]
-    if result is None:
-        _require(row["checker_status"] == "not_run", "Нет результата для чекера")
-        _require(row["skip_reason"] is not None, "Пропуск требует причины")
-        return
-    _validate_result(result)
-    _require(
-        all(row[key] == result[key] for key in ("run_id", "task_id")),
-        "Отчёт относится к другой попытке",
-    )
-    transfer_failed = any(
-        (error["stage"], error["code"])
-        in {
-            ("collection", "artifact_transfer_failed"),
-            ("storage", "storage_budget_exceeded"),
-        }
-        for error in row.get("errors", [])
-    )
-    if result["collection_status"] != "complete" or transfer_failed:
-        _require(
-            row["checker_status"] == "not_run_collection_failed",
-            "Чекер запрещён на неполной копии",
-        )
-    elif row["task_id"] == "B5.1" and result["evidence_status"] != "complete":
-        _require(
-            row["checker_status"] == "not_run_evidence_incomplete",
-            "Чекер B5.1 запрещён без полного доказательства",
-        )
-
-
-def _task_success(row: dict[str, Any]) -> bool:
-    result = row["result"]
-    return bool(
-        result is not None
-        and result["execution_status"] == "success"
-        and result["collection_status"] == "complete"
-        and result["cleanup_status"] == "success"
-        and result["evidence_status"] != "incomplete"
-        and row["checker_status"] == "passed"
-        and not result["errors"]
-        and not row.get("errors", [])
-    )
-
-
 def validate_course_model_status(model: dict[str, Any]) -> None:
     """Подтверждённый допуск требует версии, индекса и даты проверки."""
     if model["status"] == "confirmed":
@@ -258,29 +130,3 @@ def validate_course_model_status(model: dict[str, Any]) -> None:
         )
     else:
         _require(model["reason"] is not None, "Неподтверждённый допуск требует причины")
-
-
-def _validate_report(report: dict[str, Any]) -> None:
-    _validate_times(report)
-    rows = report["tasks"]
-    _require(
-        len({row["task_id"] for row in rows}) == len(rows),
-        "Повторяющиеся идентификаторы задач",
-    )
-    for row in rows:
-        _validate_task_report(row)
-        if row["result"] is not None:
-            _require(
-                row["result"]["provider_profile"] == report["provider_profile"],
-                "Профиль нельзя менять внутри набора",
-            )
-    evaluated = sum(row["checker_status"] in {"passed", "failed"} for row in rows)
-    wrong = sum(row["checker_status"] == "failed" for row in rows)
-    _require(report["evaluated"] == evaluated, "Неверное число оценённых ответов")
-    _require(report["wrong_answers"] == wrong, "Неверное число неправильных ответов")
-    _require(
-        report["technical_skips"] == len(rows) - evaluated,
-        "Неверное число пропусков",
-    )
-    _require(report["success"] == all(map(_task_success, rows)), "Неверный итог набора")
-    validate_course_model_status(report["course_model_status"])

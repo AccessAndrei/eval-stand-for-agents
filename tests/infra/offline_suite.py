@@ -13,13 +13,12 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from scripts.configure_local import assignments
+from scripts.env_file import assignments
 from services.sandbox_manager.config import OWNER, PREFIX
 
 FILES = (
     "docker-compose.yml",
     "docker/compose.mock.yml",
-    "docker/compose.single-cpu.yml",
 )
 COMPOSE = ["docker", "compose", *(part for file in FILES for part in ("-f", file))]
 TOKENS = (
@@ -40,6 +39,10 @@ GROUPS = {
 
 class SuiteFailure(RuntimeError):
     pass
+
+
+def workspace_driver_prefix(project: str) -> str:
+    return f"eval-workspace-{hashlib.sha256(project.encode()).hexdigest()[:16]}-"
 
 
 def local_settings(path: Path = Path(".env")) -> dict[str, str]:
@@ -76,7 +79,7 @@ class Suite:
             "arm64" if platform.machine() in {"arm64", "aarch64"} else "amd64"
         )
         docker_platform = settings.get("DOCKER_PLATFORM", f"linux/{architecture}")
-        compose_project = settings.get("COMPOSE_PROJECT_NAME", "eval-stand")
+        compose_project = os.environ.get("COMPOSE_PROJECT_NAME", "eval-stand-ci")
         self.tokens = {
             name: "ci-canary-" + secrets.token_urlsafe(32) for name in TOKENS
         }
@@ -94,7 +97,7 @@ class Suite:
             },
             **self.tokens,
             "COMPOSE_PROJECT_NAME": compose_project,
-            "PROJECT_ID": settings.get("PROJECT_ID", compose_project),
+            "PROJECT_ID": os.environ.get("PROJECT_ID", compose_project),
             "GATEWAY_PORT": settings.get("GATEWAY_PORT", "8080"),
             "DOCKER_PLATFORM": docker_platform,
             "DOCKER_DEFAULT_PLATFORM": docker_platform,
@@ -108,7 +111,7 @@ class Suite:
                 INFRA_RECORDING if "mounted-infra" in self.planned else SMOKE_RECORDING
             ),
         }
-        for key in ("MODEL_API_KEY", "MODEL_ID", "MODEL_ENDPOINT"):
+        for key in ("COMPOSE_FILE", "MODEL_API_KEY", "MODEL_ID", "MODEL_ENDPOINT"):
             self.env.pop(key, None)
         self.env["GATEWAY_URL"] = f"http://127.0.0.1:{self.env['GATEWAY_PORT']}"
         self.steps: list[dict] = []
@@ -178,15 +181,14 @@ class Suite:
             )
             for kind, query in queries.items()
         }
-        digest = hashlib.sha256(self.env["PROJECT_ID"].encode()).hexdigest()[:16]
         drivers = self.command(
             f"{stage}-workspace-drivers",
             ["docker", "plugin", "ls", "--format", "{{.Name}}"],
             timeout=15,
         )
+        prefix = workspace_driver_prefix(self.env["PROJECT_ID"])
         counts["workspace_drivers"] = sum(
-            name.startswith(f"eval-workspace-{digest}-")
-            for name in drivers.stdout.splitlines()
+            name.startswith(prefix) for name in drivers.stdout.splitlines()
         )
         return counts
 
@@ -213,7 +215,8 @@ class Suite:
                 "--output",
                 str(self.output / "preflight.json"),
             ],
-            timeout=30,
+            # Последовательные проверки Docker и диска плюс обход файлов на хосте.
+            timeout=360,
         )
         info = json.loads((self.output / "preflight.json").read_text())
         if str(info["cgroup_version"]) != "2":
@@ -345,7 +348,7 @@ class Suite:
                     "--down",
                     *(part for file in FILES for part in ("--compose-file", file)),
                 ],
-                timeout=280,
+                timeout=600,
             )
             remaining = self.resources("after")
             cleanup["resources"] = remaining

@@ -38,11 +38,10 @@ def configured_home(state: Path, run_id: str) -> Path:
     return home
 
 
-def register_turn(owner: HarnessRecovery) -> tuple[Path, dict[str, str]]:
-    home = owner.session_home(SESSION)
-    env = owner.begin_attempt("run-1", home, mounted=(SESSION, FINGERPRINT))
+def register_turn(owner: HarnessRecovery) -> tuple[Path, str]:
+    home, nonce = owner.begin_attempt("run-1", SESSION, FINGERPRINT)
     configured_home(home.parent, SESSION)
-    return home, env
+    return home, nonce
 
 
 def process(
@@ -111,13 +110,13 @@ def test_registry_precedes_spawn_and_unknown_is_not_released(
     recovery: RecoveryFixture,
 ) -> None:
     owner, _, _ = recovery
-    home, env = register_turn(owner)
-    assert len(env[OWNER_ENV]) == 64
+    _, nonce = register_turn(owner)
+    assert len(nonce) == 64
     assert owner.status("unknown") is None
     assert owner.status("run-1")["released"] is False
     assert owner.status("run-1")["done"] is False
     with pytest.raises(RecoveryError, match="attempt_already_registered"):
-        owner.begin_attempt("run-1", home, mounted=(SESSION, FINGERPRINT))
+        owner.begin_attempt("run-1", SESSION, FINGERPRINT)
     with pytest.raises(RecoveryError, match="invalid_run_id"):
         owner.status("../foreign")
 
@@ -142,8 +141,7 @@ def test_app_server_relay_and_owned_session_descendants_are_stopped(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce)
     process(proc, 500002, 500001, home, nonce, program="/trusted/python")
     process(proc, 500003, 500001, home, nonce, program="/other/owned-child")
@@ -158,8 +156,7 @@ def test_orphan_relay_with_separate_group_is_still_owned(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500002, 500001, home, nonce, program="/trusted/python")
     assert asyncio.run(owner.reconcile())["run-1"]["released"]
     assert signals == [(500002, signal.SIGTERM)]
@@ -173,8 +170,7 @@ def test_unconfirmed_ownership_preserves_processes_and_home(
     recovery: RecoveryFixture, kind: str
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(
         proc,
         500001,
@@ -205,8 +201,7 @@ def test_pid_reuse_between_scan_and_signal_never_signals_new_process(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce)
     before = owner._process(500001, home, nonce)
     shutil.rmtree(proc / "500001")
@@ -220,8 +215,7 @@ def test_ignored_first_signal_escalates_within_deadline(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce)
 
     def ignore_term(identity: ProcessIdentity, number: int) -> None:
@@ -239,8 +233,7 @@ def test_unstoppable_process_blocks_next_run_boundedly(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, _ = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce)
     owner.send_signal = lambda identity, number: None
     started = time.monotonic()
@@ -289,7 +282,7 @@ def test_mounted_attempt_registry_keeps_codex_home_outside_durable_state(
     owner = HarnessRecovery(durable, mounted_state=scratch, proc_root=proc)
     session_id = "b" * 32
     home = owner.session_home(session_id)
-    owner.begin_attempt("run-1", home, mounted=(session_id, "a" * 64))
+    owner.begin_attempt("run-1", session_id, "a" * 64)
     assert configured_home(home.parent, session_id) == home
     raw = "worktree-private-output"
     (home / "logs.sqlite").write_text(raw)
@@ -314,7 +307,7 @@ def test_shared_v1_home_survives_turn_and_cannot_be_closed_while_next_registered
     owner = HarnessRecovery(durable, mounted_state=scratch, proc_root=proc)
     session_id = "b" * 32
     home = owner.session_home(session_id)
-    a = owner.begin_attempt("run-1", home, mounted=(session_id, "a" * 64))
+    _, a = owner.begin_attempt("run-1", session_id, "a" * 64)
     configured_home(home.parent, session_id)
     rollout = home / "rollout.jsonl"
     rollout.write_text("одна история")
@@ -324,7 +317,7 @@ def test_shared_v1_home_survives_turn_and_cannot_be_closed_while_next_registered
     assert result["released"] and result["continuation_safe"]
     assert rollout.read_text() == "одна история"
     assert not (home / "config.toml").exists()
-    b = owner.begin_attempt("run-2", home, mounted=(session_id, "c" * 64))
+    _, b = owner.begin_attempt("run-2", session_id, "c" * 64)
     assert a != b
     with pytest.raises(RecoveryError, match="harness_cleanup_unconfirmed"):
         owner.close_session(session_id)
@@ -368,6 +361,40 @@ def test_unregistered_legacy_home_is_not_claimed_or_deleted(
     assert home.exists()
     assert owner.status("legacy") is None
     assert signals == []
+
+
+def test_v0_receipt_blocks_recovery_without_signalling(
+    recovery: RecoveryFixture,
+) -> None:
+    owner, proc, signals = recovery
+    _, nonce = register_turn(owner)
+    receipt = owner.receipts / "run-1.json"
+    record = json.loads(receipt.read_text())
+    record["version"] = "v0"
+    receipt.write_text(json.dumps(record))
+    home = owner.state / "run-1"
+    process(proc, 500001, 500001, home, nonce)
+
+    with pytest.raises(RecoveryError, match="invalid_recovery_receipt"):
+        asyncio.run(owner.reconcile())
+    assert json.loads(receipt.read_text()) == record
+    assert signals == []
+
+
+def test_early_v1_run_home_is_still_recovered(recovery: RecoveryFixture) -> None:
+    owner, proc, signals = recovery
+    home, nonce = register_turn(owner)
+    attempt_home = owner.mounted_state / "run-1"
+    home.rename(attempt_home)
+    receipt = owner.receipts / "run-1.json"
+    record = json.loads(receipt.read_text())
+    del record["shared_home"]
+    receipt.write_text(json.dumps(record))
+    process(proc, 500001, 500001, attempt_home, nonce)
+
+    assert asyncio.run(owner.reconcile())["run-1"]["released"]
+    assert not attempt_home.exists()
+    assert signals == [(500001, signal.SIGTERM)]
 
 
 def test_home_symlink_never_deletes_foreign_directory(
@@ -435,8 +462,7 @@ def test_unreadable_own_process_marker_cannot_prove_absence(
     from services.harness import recovery as module
 
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce)
 
     def denied(*args: object) -> None:
@@ -448,23 +474,28 @@ def test_unreadable_own_process_marker_cannot_prove_absence(
     assert home.exists()
 
 
-def test_initial_receipt_write_failure_still_stops_processes_and_retains_home(
-    recovery: RecoveryFixture,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_initial_receipt_write_failure_still_attempts_stop_and_retains_home(
+    recovery: RecoveryFixture, monkeypatch: pytest.MonkeyPatch, stop_fails: bool
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce)
 
     def disk_full(record: dict) -> None:
         raise RecoveryError("recovery_storage_failed")
 
+    def signal_failed(identity: ProcessIdentity, number: int) -> None:
+        signals.append((identity.pid, number))
+        raise RecoveryError("process_stop_failed")
+
     monkeypatch.setattr(owner, "_write", disk_full)
+    if stop_fails:
+        monkeypatch.setattr(owner, "send_signal", signal_failed)
     failed = asyncio.run(owner.complete("run-1", native_snapshot()))
     assert signals == [(500001, signal.SIGTERM)]
-    assert not (proc / "500001").exists()
-    assert home.exists()
+    assert (proc / "500001").exists() is stop_fails
+    assert (home / "environments.toml").exists()
     assert failed["released"] is False
     assert failed["execution_status"] == "success"
     assert failed["cleanup_error"] == "harness_receipt_write_failed"
@@ -477,8 +508,7 @@ def test_owned_version_probe_is_a_trusted_separate_session(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, signals = recovery
-    home, env = register_turn(owner)
-    nonce = env[OWNER_ENV]
+    home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce, arguments=("--version",))
     assert asyncio.run(owner.reconcile())["run-1"]["released"]
     assert signals == [(500001, signal.SIGTERM)]

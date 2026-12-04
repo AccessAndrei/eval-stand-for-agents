@@ -17,14 +17,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from client.session import ClientError, MountedClient, MountedSession
-from scripts.configure_local import assignments
-from services.sandbox_manager.config import OWNER, PREFIX
+from scripts.env_file import assignments
+from tests.infra.mounted_probe import _resources
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = (
     "docker-compose.yml",
     "docker/compose.mock.yml",
-    "docker/compose.single-cpu.yml",
     "docker/compose.resume-probe.yml",
 )
 MOCK = Path(__file__).with_name("mock-scripts") / "resume_probe.py"
@@ -215,24 +214,6 @@ def command(parts: list[str]) -> bytes:
     return reply.stdout
 
 
-def resources(project: str, session: str) -> tuple[list[bytes], list[bytes]]:
-    labels = (
-        f"{PREFIX}.owner={OWNER}",
-        f"{PREFIX}.project={project}",
-        f"{PREFIX}.run={session}",
-    )
-    filters = [word for label in labels for word in ("--filter", "label=" + label)]
-    return tuple(
-        command(
-            ["docker", *arguments, *filters, "--filter", f"label={PREFIX}.role={role}"]
-        ).splitlines()
-        for arguments, role in (
-            (["ps", "-aq", "--no-trunc"], "sandbox"),
-            (["volume", "ls", "-q"], "workspace"),
-        )
-    )
-
-
 class ResumeProbe:
     def __init__(
         self, project: str, gateway: str, env_file: Path, context: str
@@ -296,7 +277,7 @@ class ResumeProbe:
         return results[0]
 
     async def run(self, session: MountedSession, folder: Path) -> dict[str, Any]:
-        identity = await asyncio.to_thread(resources, self.project, session.session_id)
+        identity = await asyncio.to_thread(_resources, self.project, session.session_id)
         require(len(identity[0]) == len(identity[1]) == 1, "initial_mount_identity")
         run_a, run_b = self.runs
         await session.start_run(
@@ -381,7 +362,7 @@ class ResumeProbe:
             "resumed_turn_unconfirmed",
         )
         require(
-            await asyncio.to_thread(resources, self.project, session.session_id)
+            await asyncio.to_thread(_resources, self.project, session.session_id)
             == identity,
             "mounted_resource_changed",
         )
@@ -436,7 +417,9 @@ class ResumeProbe:
                         close = await session.close()
                 require(close.ok, "session_cleanup_unconfirmed")
                 require(
-                    await asyncio.to_thread(resources, self.project, session.session_id)
+                    await asyncio.to_thread(
+                        _resources, self.project, session.session_id
+                    )
                     == ([], []),
                     "workspace_resources_left",
                 )

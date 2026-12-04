@@ -63,9 +63,11 @@ class Rpc:
                             future.set_exception(RpcError("Codex отклонил запрос"))
                         else:
                             future.set_result(message.get("result"))
-            raise RpcError("Канал Codex закрыт")
         except (OSError, ValueError, RpcError) as error:
-            for future in self.pending.values():
-                if not future.done():
-                    future.set_exception(RpcError("Канал Codex потерян"))
-            raise RpcError("Канал Codex потерян") from error
+            cause = error
+        else:
+            cause = RpcError("Канал Codex закрыт")
+        for future in self.pending.values():
+            if not future.done():
+                future.set_exception(RpcError("Канал Codex потерян"))
+        raise RpcError("Канал Codex потерян") from cause

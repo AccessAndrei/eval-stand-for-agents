@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from contracts import validate
+from contracts.validation import validate_provenance
 from services.common.storage import atomic_json
 
 from .docker import Docker, DockerError
@@ -35,6 +35,6 @@ async def publish_provenance(docker: Docker, image: str, destination: Path) -> N
         "image_digest": digest,
         "architecture": architecture,
     }
-    validate("provenance", provenance)
+    validate_provenance(provenance)
     atomic_json(destination, provenance)
     destination.chmod(0o644)

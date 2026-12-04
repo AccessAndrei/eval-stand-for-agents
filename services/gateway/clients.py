@@ -45,7 +45,6 @@ class Client:
                             "busy",
                             "auth_error",
                             "workspace_mount_lost",
-                            "workspace_not_ready",
                             "cleanup_failed",
                             "foreign_resource",
                             "invalid_workspace_request",

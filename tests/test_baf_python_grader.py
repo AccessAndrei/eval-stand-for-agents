@@ -106,6 +106,7 @@ def test_agent_tests_need_to_catch_invalid_implementation(
     assert result["pass"] is passed
     original, mutated = requests
     original["files"]["answer.py"] = b64encode(substitute.encode()).decode("ascii")
+    original["mutant"] = True
     assert original == mutated
     assert answer.read_text() == "def solve(): return True"
 

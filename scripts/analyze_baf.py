@@ -16,7 +16,7 @@ from baf.runner.catalog import Task, load_dataset
 from baf.runner.evidence import mounted_b5_evidence, validate_evidence
 from baf.runner.mounted_batch import CONTINUE_EXECUTION
 from contracts.mounted_report import validate_mounted_report
-from contracts.validation import ContractError, validate
+from contracts.validation import ContractError
 
 ROOT = Path(__file__).resolve().parents[1]
 Row = dict[str, Any]
@@ -43,91 +43,36 @@ def source_name(path: Path) -> str:
     )
 
 
-def specifications(path: Path) -> list[Row]:
-    catalog = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if catalog.get("version") == 0:
-        return [inventory_entry(task) for task in load_dataset(path, mounted=True)]
-    rows = [
-        {
-            "task_id": item["id"],
-            "baf": baf,
-            "function": group["name"],
-            "level": item["level"],
-            "prompt": item["prompt"],
-            "check": item["check"],
-            "decomposition": "",
-        }
-        for baf, group in catalog["bafs"].items()
-        for item in group["tasks"]
-    ]
-    rows += [
-        {
-            "task_id": item["id"],
-            "baf": "composite",
-            "function": "Составная задача",
-            "level": "composite",
-            "prompt": item["prompt"],
-            "check": item["check"],
-            "decomposition": " → ".join(item["decomposition"]),
-        }
-        for item in catalog["composite"]
-    ]
-    ids = [row["task_id"] for row in rows]
-    if len(ids) != len(set(ids)):
-        raise ValueError("Каталог содержит повторяющиеся идентификаторы задач")
-    return rows
-
-
-def task_data(task: Task) -> Row:
+def inventory_entry(task: Task) -> Row:
     data = yaml.safe_load((task.directory / "task.yaml").read_text(encoding="utf-8"))
+    prompt = "\n".join(task.messages)
     return {
+        "task_id": task.id,
+        "function": data.get("title", FUNCTION_NAMES.get(task.baf, task.baf)),
+        "prompt": prompt,
+        "check": data.get("check", ""),
+        "decomposition": " → ".join(data.get("decomposition", [])),
         "ready": True,
         "directory": source_name(task.directory),
         "baf": task.baf,
         "level": data.get("level", ""),
-        "execution_prompt": "\n".join(task.messages),
+        "execution_prompt": prompt,
         "timeout_s": task.timeout_s,
         "evidence_required": task.evidence_required,
-        **({"function": data["title"]} if "title" in data else {}),
-        **({"check": data["check"]} if "check" in data else {}),
-        **(
-            {"decomposition": " → ".join(data["decomposition"])}
-            if "decomposition" in data
-            else {}
-        ),
     }
 
 
-def inventory_entry(task: Task, spec: Row | None = None) -> Row:
-    actual = task_data(task)
-    if spec is not None and all(actual[key] == spec[key] for key in ("baf", "level")):
-        return {**spec, **actual}
-    return {
-        "task_id": task.id,
-        "function": FUNCTION_NAMES.get(task.baf, task.baf),
-        "prompt": actual["execution_prompt"],
-        "check": "",
-        "decomposition": "",
-        **actual,
-    }
-
-
-def inventory(specs: list[Row], tasks: tuple[Task, ...]) -> list[Row]:
-    by_id = {task.id: task for task in tasks}
-    rows = []
-    for spec in specs:
-        task = by_id.pop(spec["task_id"], None)
-        row = inventory_entry(task, spec) if task else {"ready": False, **spec}
-        rows.append(row)
-    rows.extend(inventory_entry(task) for task in by_id.values())
-    return rows
-
-
-def report_version(report: Any) -> str:
-    version = report.get("version") if isinstance(report, dict) else None
-    if version not in ("v0", "v1"):
-        raise ContractError("Неподдерживаемая версия отчёта")
-    return version
+def inventory(catalog: tuple[Task, ...], tasks: tuple[Task, ...]) -> list[Row]:
+    rows = {task.id: inventory_entry(task) for task in catalog}
+    for task in tasks:
+        actual = inventory_entry(task)
+        canonical = rows.get(task.id)
+        if canonical is not None and all(
+            canonical[key] == actual[key] for key in ("baf", "level")
+        ):
+            actual["prompt"] = canonical["prompt"]
+        rows[task.id] = actual
+    return list(rows.values())
 
 
 def _check_mounted_verdict(task: Task, entry: Row, result: Row) -> None:
@@ -150,11 +95,7 @@ def _check_mounted_verdict(task: Task, entry: Row, result: Row) -> None:
 
 
 def runs_from_report(report: Row, tasks: tuple[Task, ...]) -> list[Row]:
-    version = report_version(report)
-    if version == "v1":
-        validate_mounted_report(report)
-    else:
-        validate("report", report)
+    validate_mounted_report(report)
     if [task.id for task in tasks] != [row["task_id"] for row in report["tasks"]]:
         raise ValueError("Состав или порядок задач в отчёте расходится с датасетом")
     smoke = report.get("mode") == "smoke"
@@ -171,8 +112,8 @@ def runs_from_report(report: Row, tasks: tuple[Task, ...]) -> list[Row]:
             verdict_field: entry[verdict_field],
             "execution_status": result.get("execution_status"),
             "collection_status": result.get("collection_status"),
-            "cleanup_status": result.get("cleanup_status"),
-            "evidence_status": result.get("evidence_status"),
+            "cleanup_status": entry["cleanup_status"],
+            "evidence_status": entry["evidence_status"],
             "duration_s": result.get("duration_s"),
             "tokens_input": tokens.get("input"),
             "tokens_output": tokens.get("output"),
@@ -186,28 +127,25 @@ def runs_from_report(report: Row, tasks: tuple[Task, ...]) -> list[Row]:
             "source_commit": provenance.get("commit"),
             "image_digest": provenance.get("image_digest"),
         }
-        if version == "v1":
-            if not smoke:
-                _check_mounted_verdict(task, entry, result)
-                row["checker_reason"] = entry["checker_reason"]
-            row.update(
-                session_id=entry["session_id"],
-                trace_id=result.get("trace_id"),
-                files_status=entry["files_status"],
-                cleanup_status=entry["cleanup_status"],
-                evidence_status=entry["evidence_status"],
-                observed_model=result.get("observed_model"),
-                provider_auth=snapshot.get("auth"),
-                skip_reason=entry["skip_reason"],
-                attempt_started_at=entry["started_at"],
-                attempt_finished_at=entry["finished_at"],
-                attempt_duration_s=entry["duration_s"],
-                tokens_unknown_reason=tokens.get("unknown_reason"),
-                provenance_origin=provenance.get("origin"),
-                architecture=provenance.get("architecture"),
-                trace_path=entry["trace_path"],
-                artifact_path=entry["artifact_path"],
-            )
+        if not smoke:
+            _check_mounted_verdict(task, entry, result)
+            row["checker_reason"] = entry["checker_reason"]
+        row.update(
+            session_id=entry["session_id"],
+            trace_id=result.get("trace_id"),
+            files_status=entry["files_status"],
+            observed_model=result.get("observed_model"),
+            provider_auth=snapshot.get("auth"),
+            skip_reason=entry["skip_reason"],
+            attempt_started_at=entry["started_at"],
+            attempt_finished_at=entry["finished_at"],
+            attempt_duration_s=entry["duration_s"],
+            tokens_unknown_reason=tokens.get("unknown_reason"),
+            provenance_origin=provenance.get("origin"),
+            architecture=provenance.get("architecture"),
+            trace_path=entry["trace_path"],
+            artifact_path=entry["artifact_path"],
+        )
         rows.append(row)
     return rows
 
@@ -332,62 +270,57 @@ def main() -> None:
     parser.add_argument("--catalog", type=Path, default=ROOT / "baf/catalog.yaml")
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--output", type=Path, default=ROOT / "docs/eda")
+    parser.add_argument("--output", type=Path, default=ROOT / "results/eda")
     parser.add_argument(
         "--plots", action="store_true", help="Построить графики (Matplotlib)"
     )
     args = parser.parse_args()
     report = json.loads(args.report.read_text(encoding="utf-8"))
-    version = report_version(report)
-    tasks = load_dataset(args.dataset, mounted=version == "v1")
+    tasks = load_dataset(args.dataset)
     runs = runs_from_report(report, tasks)
-    specs = specifications(args.catalog)
-    task_rows = inventory(specs, tasks)
+    catalog = (
+        tasks
+        if args.catalog.resolve() == args.dataset.resolve()
+        else load_dataset(args.catalog)
+    )
+    task_rows = inventory(catalog, tasks)
     summary = summarize(task_rows, runs)
     wall_s = (
         datetime.fromisoformat(report["finished_at"])
         - datetime.fromisoformat(report["started_at"])
     ).total_seconds()
+    smoke = report.get("mode") == "smoke"
+    counters = ("technical_skips", "success")
     summary["results"].update(
         {
             "batch_id": report["batch_id"],
             "started_at": report["started_at"],
             "finished_at": report["finished_at"],
             "batch_wall_s": wall_s,
-            "model_metadata_missing": [
-                key
-                for key in ("model_version", "intelligence_index", "checked_at")
-                if report.get("course_model_status", {}).get(key) is None
-            ],
+            "report_version": report["version"],
+            "mode": "smoke" if smoke else "quality",
+            "interrupted": report.get("interrupted", False),
         }
     )
-    if version == "v1":
-        smoke = report.get("mode") == "smoke"
-        counters = ("technical_skips", "success")
-        if smoke:
-            summary["results"].pop("model_metadata_missing")
-        else:
-            counters += ("evaluated", "wrong_answers")
-            summary["results"]["course_model_status"] = report["course_model_status"]
-            summary["results"]["model_metadata_missing"] += [
-                key
-                for key in (
-                    "source",
-                    "comparison",
-                    "baseline_model_version",
-                    "baseline_intelligence_index",
-                    "baseline_source",
-                )
-                if report["course_model_status"].get(key) is None
-            ]
-        summary["results"].update(
-            {
-                "report_version": version,
-                "mode": "smoke" if smoke else "quality",
-                "interrupted": report.get("interrupted", False),
-                **{field: report[field] for field in counters},
-            }
-        )
+    if not smoke:
+        counters += ("evaluated", "wrong_answers")
+        status = report["course_model_status"]
+        summary["results"]["course_model_status"] = status
+        summary["results"]["model_metadata_missing"] = [
+            key
+            for key in (
+                "model_version",
+                "intelligence_index",
+                "checked_at",
+                "source",
+                "comparison",
+                "baseline_model_version",
+                "baseline_intelligence_index",
+                "baseline_source",
+            )
+            if status.get(key) is None
+        ]
+    summary["results"].update({field: report[field] for field in counters})
     sources = {
         args.catalog.resolve(),
         args.dataset.resolve(),
@@ -397,22 +330,15 @@ def main() -> None:
         ROOT / "baf/runner/task_checks.py",
         ROOT / "baf/runner/evidence.py",
         ROOT / "contracts/validation.py",
-        ROOT / "contracts/v0.schema.json",
+        ROOT / "contracts/common.schema.json",
+        ROOT / "baf/runner/mounted_files.py",
+        ROOT / "baf/runner/python_grader.py",
+        ROOT / "contracts/mounted.py",
+        ROOT / "contracts/mounted.schema.json",
+        ROOT / "contracts/mounted_report.py",
+        ROOT / "contracts/mounted_report.schema.json",
     }
-    if version == "v1":
-        sources.update(
-            {
-                ROOT / "baf/runner/mounted_files.py",
-                ROOT / "baf/runner/python_grader.py",
-                ROOT / "contracts/mounted.py",
-                ROOT / "contracts/mounted.schema.json",
-                ROOT / "contracts/mounted_report.py",
-                ROOT / "contracts/mounted_report.schema.json",
-            }
-        )
-    for spec in specs:
-        if "directory" in spec:
-            sources.add(ROOT / spec["directory"] / "task.yaml")
+    sources.update(task.directory / "task.yaml" for task in catalog)
     for task in tasks:
         sources.update({task.directory / "task.yaml", task.checker_path})
         sources.update(task.directory.glob("*.json"))

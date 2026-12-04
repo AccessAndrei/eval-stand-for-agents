@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from baf.runner import mounted_batch
-from baf.runner.catalog import FixtureFile, Task, load_dataset
+from baf.runner.catalog import CatalogError, FixtureFile, Task, load_dataset
 from baf.runner.mounted_batch import (
     RUN_RESERVE_BYTES,
     report_reserve_bytes,
@@ -59,11 +59,7 @@ def task(root: Path, task_id: str) -> Task:
 
 
 def b5_task() -> Task:
-    return next(
-        task
-        for task in load_dataset(CONTROL_DATASET, mounted=True)
-        if task.id == "B5.1"
-    )
+    return next(task for task in load_dataset(CONTROL_DATASET) if task.id == "B5.1")
 
 
 def b5_evidence(
@@ -264,8 +260,38 @@ def test_mounted_batch_uses_one_client_and_fresh_worktrees(tmp_path: Path) -> No
         assert json.loads(trace)["events"][1]["tool"]["exit_code"] == 0
 
 
+@pytest.mark.parametrize(
+    ("smoke", "changes", "message"),
+    [
+        (False, {"timeout_s": 601}, r"Задача B2\.9 не соответствует схеме запуска v1"),
+        (
+            True,
+            {"answer_file": ".git/answer.txt"},
+            r"Задача B2\.9 задаёт недоступный путь ответа",
+        ),
+    ],
+)
+def test_direct_batch_rejects_later_invalid_task_before_opening_client(
+    tmp_path: Path, smoke: bool, changes: dict[str, Any], message: str
+) -> None:
+    first = task(tmp_path, "B1.9")
+    invalid = replace(task(tmp_path, "B2.9"), **changes)
+    client = Client()
+    results = tmp_path / "results"
+
+    with pytest.raises(CatalogError, match=message):
+        run(client, results, first, invalid, smoke=smoke)
+
+    assert client.opened == 0
+    assert not results.exists()
+
+
+@pytest.mark.parametrize(
+    "status_overrides",
+    [{}, {"writers_stopped": "true"}, {"task_id": "B9.9"}],
+)
 def test_operator_interrupt_closes_active_run_and_saves_partial_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_overrides: dict[str, Any]
 ) -> None:
     async def scenario() -> None:
         waiting = asyncio.Event()
@@ -301,6 +327,7 @@ def test_operator_interrupt_closes_active_run_and_saves_partial_report(
                     "tokens": {},
                     "provenance": {},
                     "last_seq": 3,
+                    **status_overrides,
                 }
             }
 
@@ -323,15 +350,21 @@ def test_operator_interrupt_closes_active_run_and_saves_partial_report(
         assert report["evaluated"] == 1 and report["technical_skips"] == 2
         completed, interrupted, pending = report["tasks"]
         assert completed["checker_status"] == "passed"
-        assert interrupted["result"]["execution_status"] == "cancelled"
         assert interrupted["cleanup_status"] == "success"
         assert interrupted["checker_status"] == "not_run_execution_failed"
-        assert interrupted["errors"][-1]["code"] == "operator_interrupted"
         assert not (tasks[1].directory / "checker-ran").exists()
         assert pending["run_id"] is None
         assert pending["skip_reason"] == interrupted["skip_reason"]
         trace = json.loads((path.parent / interrupted["trace_path"]).read_text())
-        assert trace["events"][-1] == {"seq": 3, "type": "result"}
+        errors = [error["code"] for error in interrupted["errors"]]
+        if status_overrides:
+            assert interrupted["result"] is None
+            assert errors == ["operator_interrupted", "invalid_result"]
+            assert trace["events"] == [{"seq": 1, "type": "message"}]
+        else:
+            assert interrupted["result"]["execution_status"] == "cancelled"
+            assert errors == ["operator_interrupted"]
+            assert trace["events"][-1] == {"seq": 3, "type": "result"}
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 

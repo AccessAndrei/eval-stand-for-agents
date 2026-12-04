@@ -1,4 +1,4 @@
-"""Docker VolumeDriver v2 для SSHFS через локальный сокет доверенного брокера."""
+"""Управляемый Docker VolumeDriver для SSHFS через сокет Workspace Broker."""
 
 import json
 import logging
@@ -6,9 +6,9 @@ import os
 import re
 import resource
 import signal
+import socket
 import socketserver
 import sqlite3
-import stat
 import subprocess
 import sys
 import time
@@ -80,63 +80,27 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
     process.wait(timeout=PROCESS_TIMEOUT)
 
 
-def _spawn(command: list[str]) -> subprocess.Popen[bytes]:
+def _spawn(
+    command: list[str], *, transport: socket.socket | None = None
+) -> subprocess.Popen[bytes]:
+    stdio = transport.fileno() if transport is not None else subprocess.DEVNULL
     return subprocess.Popen(
         command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdin=stdio,
+        stdout=stdio,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
 
 
-def _slot_ready(slot: Path) -> bool:
-    try:
-        if not stat.S_ISDIR(slot.lstat().st_mode):
-            return False
-        key = (slot / "export_client_key").lstat()
-        return (
-            stat.S_ISSOCK((slot / "reverse.sock").lstat().st_mode)
-            and stat.S_ISREG((slot / "export_known_hosts").lstat().st_mode)
-            and stat.S_ISREG(key.st_mode)
-            and key.st_mode & 0o077 == 0
-        )
-    except FileNotFoundError:
-        return False
-
-
-def _ssh_config(slot: Path) -> str:
-    return f"""\
-Host export.test
-    HostKeyAlias export.test
-    StrictHostKeyChecking yes
-    UserKnownHostsFile {slot}/export_known_hosts
-    GlobalKnownHostsFile /dev/null
-    IdentityFile {slot}/export_client_key
-    IdentityAgent none
-    IdentitiesOnly yes
-    BatchMode yes
-    ConnectTimeout 5
-    ConnectionAttempts 1
-    ServerAliveInterval 3
-    ServerAliveCountMax 2
-    UpdateHostKeys no
-    ProxyCommand /usr/bin/socat STDIO UNIX-CONNECT:{slot}/reverse.sock
-"""
-
-
 class WorkspaceDriver:
-    def __init__(
-        self, database: sqlite3.Connection, mounts: Path, ipc: Path, runtime: Path
-    ) -> None:
+    def __init__(self, database: sqlite3.Connection, mounts: Path, ipc: Path) -> None:
         self._database = database
         self._mounts = mounts
         self._ipc = ipc
-        self._runtime = runtime
         self._processes: dict[str, MountProcesses] = {}
         self._detaches: dict[str, subprocess.Popen[bytes]] = {}
-        for directory in (mounts, runtime):
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mounts.mkdir(mode=0o700, parents=True, exist_ok=True)
         with database:
             database.execute(
                 """CREATE TABLE IF NOT EXISTS volumes (
@@ -221,36 +185,31 @@ class WorkspaceDriver:
             return
         if mounted(target):
             raise DriverError("workspace_mount_conflict")
-        slot = self._ipc / volume.workspace_ref
-        if not _slot_ready(slot):
-            raise DriverError("workspace_tunnel_unavailable")
-        config = self._runtime / f"{volume.name}.ssh"
-        config.write_text(_ssh_config(slot))
-        self._claim(volume, caller)
+        stream_path = self._ipc / f"{volume.workspace_ref}.sock"
+        deadline = time.monotonic() + MOUNT_TIMEOUT
         options = (
             f"{volume.mode},allow_other,default_permissions,uid=1000,gid=1000,"
             "dir_cache=no,attr_timeout=0,entry_timeout=0,direct_io,sshfs_sync,"
-            "nodev,nosuid"
+            "nodev,nosuid,passive"
         )
-        try:
-            sshfs = _spawn(
-                [
-                    "sshfs",
-                    "-f",
-                    "-F",
-                    str(config),
-                    "export@export.test:/",
-                    str(target),
-                    "-o",
-                    options,
-                ]
-            )
-        except OSError as error:
-            raise DriverError("workspace_sshfs_start_failed") from error
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as transport:
+            try:
+                transport.settimeout(MOUNT_TIMEOUT)
+                transport.connect(str(stream_path))
+                transport.setblocking(True)
+            except OSError as error:
+                raise DriverError("workspace_tunnel_unavailable") from error
+            self._claim(volume, caller)
+            try:
+                sshfs = _spawn(
+                    ["sshfs", "-f", ":/", str(target), "-o", options],
+                    transport=transport,
+                )
+            except OSError as error:
+                raise DriverError("workspace_sshfs_start_failed") from error
         processes = MountProcesses(sshfs)
         self._processes[volume.name] = processes
         try:
-            deadline = time.monotonic() + MOUNT_TIMEOUT
             while time.monotonic() < deadline:
                 if sshfs.poll() is not None:
                     raise DriverError("workspace_sshfs_connect_failed")
@@ -270,8 +229,8 @@ class WorkspaceDriver:
 
     @staticmethod
     def _probe(target: Path, processes: MountProcesses, remaining: float) -> None:
-        # Запись mountinfo появляется до SSH. OPENDIR проверяет пустой экспорт
-        # без чтения его содержимого.
+        # Запись mountinfo может появиться раньше ответа SFTP. OPENDIR
+        # проверяет корень экспорта даже для пустой папки.
         probe = _spawn(
             [
                 sys.executable,
@@ -338,7 +297,6 @@ class WorkspaceDriver:
             except subprocess.TimeoutExpired:
                 processes.stop()
             del self._processes[volume.name]
-        (self._runtime / f"{volume.name}.ssh").unlink(missing_ok=True)
         self._claim(volume, None)
 
     def _remove(self, volume: Volume) -> None:
@@ -354,7 +312,6 @@ class WorkspaceDriver:
             target.rmdir()
         except FileNotFoundError:
             pass
-        (self._runtime / f"{volume.name}.ssh").unlink(missing_ok=True)
         with self._database:
             self._database.execute("DELETE FROM volumes WHERE name = ?", (volume.name,))
         self._processes.pop(volume.name, None)
@@ -454,7 +411,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     os.umask(0o077)
     # Docker не задаёт cgroup-лимит управляемому плагину. Ограничение
-    # адресного пространства наследуют sshfs, ssh, socat и хелперы.
+    # адресного пространства наследуют sshfs и хелперы.
     resource.setrlimit(
         resource.RLIMIT_AS, (PROCESS_ADDRESS_SPACE_BYTES, PROCESS_ADDRESS_SPACE_BYTES)
     )
@@ -469,12 +426,7 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, stop)
     with closing(sqlite3.connect(state / "volumes.sqlite3")) as database:
-        driver = WorkspaceDriver(
-            database,
-            Path("/mnt/volumes"),
-            Path("/ipc"),
-            Path("/run/eval-stand-workspace"),
-        )
+        driver = WorkspaceDriver(database, Path("/mnt/volumes"), Path("/ipc"))
         with PluginServer(SOCKET, driver) as server:
             server.timeout = 0.5
             while not stopping:

@@ -22,16 +22,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare Python and images from this commit
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker/compose.mock.yml
         run: |
           uv sync --locked
-          .venv/bin/python -m scripts.preflight --before-build
-          build_status=0
-          docker compose -f docker-compose.yml -f docker/compose.mock.yml \
-            -f docker/compose.single-cpu.yml build --builder eval-stand-compose || build_status=$?
-          stop_status=0
-          docker buildx stop eval-stand-compose || stop_status=$?
-          if [ "$build_status" -ne 0 ]; then exit "$build_status"; fi
-          exit "$stop_status"
+          make _build-stack
       - name: Run offline suites
         run: make test-ci
       - name: Save reports

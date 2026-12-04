@@ -2,7 +2,7 @@ VENV ?= .venv
 DOCKER_PLATFORM ?= $(if $(filter arm64 aarch64,$(shell uname -m)),linux/arm64,linux/amd64)
 export DOCKER_DEFAULT_PLATFORM = $(DOCKER_PLATFORM)
 export COMPOSE_PARALLEL_LIMIT = 1
-COMPOSE_LIVE = docker compose -f docker-compose.yml -f docker/compose.live.yml -f docker/compose.single-cpu.yml
+comma := ,
 
 .PHONY: lint format format-check check pre-commit
 lint:
@@ -20,7 +20,7 @@ check: lint format-check
 pre-commit:
 	$(VENV)/bin/pre-commit run --all-files
 
-.PHONY: test-offline preflight preflight-shared up down test-ci test-ui test-infra baf-smoke baf bench-fs bench-sandbox
+.PHONY: preflight up down test-ci test-ui test-infra baf-smoke baf bench-fs bench-sandbox
 baf: export BAF_DATASET := $(value DATASET)
 baf: export BAF_PROFILE := $(value PROFILE)
 baf:
@@ -29,26 +29,28 @@ baf:
 	fi
 	$(VENV)/bin/python -m baf.runner --dataset "$$BAF_DATASET" --profile "$$BAF_PROFILE"
 
-# Совместимое имя; основная команда инфраструктурных проверок — из шаблона.
-test-offline: test-infra
-
 preflight:
 	$(VENV)/bin/python -m scripts.preflight
 
-preflight-shared: preflight
+# Compose читает настройки из примера, затем из локальной .env.
+up down _build-stack: export COMPOSE_ENV_FILES ?= .env.example$(if $(wildcard .env),$(comma).env)
 
-up:
+up: _build-stack
+	docker compose up --no-build --pull never -d --wait --wait-timeout 360
+
+.PHONY: _build-stack
+_build-stack:
 	$(VENV)/bin/python -m scripts.preflight --before-build
-	@running="$$( $(COMPOSE_LIVE) ps --status running --services )" || exit $$?; \
+	@running="$$(docker compose ps --status running --services)" || exit $$?; \
 	if test -n "$$running"; then \
 		echo "Перед сборкой остановите стек: тяжёлая сборка и прогоны выполняются по очереди" >&2; \
 		exit 2; \
 	fi
-	@build_status=0; $(COMPOSE_LIVE) build --builder eval-stand-compose || build_status=$$?; \
-	stop_status=0; docker buildx stop eval-stand-compose || stop_status=$$?; \
+	@builder=eval-stand-compose; \
+	build_status=0; docker compose build --builder "$$builder" || build_status=$$?; \
+	stop_status=0; docker buildx stop "$$builder" || stop_status=$$?; \
 	if [ "$$build_status" -ne 0 ]; then exit "$$build_status"; fi; \
 	exit "$$stop_status"
-	$(COMPOSE_LIVE) up --no-build --pull never -d --wait --wait-timeout 360
 
 down:
 	$(VENV)/bin/python -m scripts.shutdown --down
@@ -57,7 +59,7 @@ test-ci:
 	$(VENV)/bin/python -m tests.infra.offline_suite
 
 test-ui:
-	$(VENV)/bin/python -m pytest --tb=short -q tests/test_mounted_gui.py tests/test_mounted_client.py
+	$(VENV)/bin/python -m pytest --tb=short -q tests/ui/test_mounted_gui.py tests/ui/test_mounted_client.py
 
 test-infra:
 	$(VENV)/bin/python -m tests.infra.offline_suite --group infra

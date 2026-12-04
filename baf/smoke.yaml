@@ -8,3 +8,4 @@ tasks:
   - {id: B6.1, directory: B6-code/B6.1-slugify}
   - {id: B7.1, directory: B7-reason/B7.1-transfer}
   - {id: B8.1, directory: B8-synthesis/B8.1-quarter-sales}
+  - {id: B9.1, directory: B9-style/B9.1-status-style}

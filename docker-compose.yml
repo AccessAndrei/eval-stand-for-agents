@@ -19,7 +19,8 @@ x-service: &service
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  cpus: 0.09
+  # Общий потолок задаёт Docker Engine с одной vCPU.
+  cpus: 1
   mem_limit: 192000000
   memswap_limit: 192000000
   pids_limit: 128
@@ -92,6 +93,7 @@ services:
       harness: {condition: service_healthy}
       sandbox-manager: {condition: service_healthy}
       llm-proxy: {condition: service_healthy}
+      workspace-broker: {condition: service_healthy}
     stop_grace_period: 100s
     healthcheck:
       <<: *health
@@ -128,14 +130,11 @@ services:
     environment:
       BROKER_TOKEN: ${BROKER_TOKEN:-}
       BROKER_STATE: /state/workspace-broker
-      BROKER_IPC: /ipc
+      WORKSPACE_IPC: /ipc
     ports: ["127.0.0.1:${WORKSPACE_SSH_PORT:-2222}:2222"]
     volumes:
-      - broker-state:/state
-      - type: volume
-        source: workspace-ipc
-        target: /ipc
-        volume: {nocopy: true}
+      - broker-state-v2:/state
+      - workspace-ipc-v2:/ipc
     stop_grace_period: 30s
     healthcheck:
       <<: *health
@@ -153,7 +152,7 @@ services:
       SANDBOX_IMAGE: eval-stand-sandbox:0.159.3
       CODEX_SOURCE_IMAGE: eval-stand-codex:0.159.3
       RUNTIME_PROVENANCE_FILE: /runtime-provenance/provenance.json
-      WORKSPACE_IPC_VOLUME: ${COMPOSE_PROJECT_NAME:-eval-stand}-workspace-ipc
+      WORKSPACE_IPC_VOLUME: ${COMPOSE_PROJECT_NAME:-eval-stand}-workspace-ipc-v2
     volumes:
       - manager-state:/state
       - type: volume
@@ -168,7 +167,7 @@ services:
       codex-source: {condition: service_completed_successfully}
       sandbox-image: {condition: service_completed_successfully}
       workspace-broker: {condition: service_healthy}
-    stop_grace_period: 100s
+    stop_grace_period: 110s
     healthcheck:
       <<: *health
       test: [CMD, python, /app/scripts/healthcheck.py, "http://127.0.0.1:8081/health", --token-env, MANAGER_TOKEN]
@@ -202,13 +201,13 @@ networks:
   proxy-egress: {}
 
 volumes:
-  broker-state:
+  broker-state-v2:
   gateway-state:
   harness-state:
   manager-state:
   proxy-state:
   runtime-provenance:
-  workspace-ipc:
-    name: ${COMPOSE_PROJECT_NAME:-eval-stand}-workspace-ipc
+  workspace-ipc-v2:
+    name: ${COMPOSE_PROJECT_NAME:-eval-stand}-workspace-ipc-v2
     labels:
       io.eval-stand.role: workspace-ipc

@@ -39,7 +39,7 @@ def test_settings_exclude_personal_and_local_environment(tmp_path: Path) -> None
     assert "MANAGER_TOKEN" not in env
     assert "inference-test" not in json.dumps(config)
     assert (home / "config.toml").stat().st_mode & 0o777 == 0o600
-    bind_recovery_owner(home, {"EVAL_STAND_ATTEMPT_OWNER": "a" * 64})
+    bind_recovery_owner(home, "a" * 64)
     relay = tomllib.loads((home / "environments.toml").read_text())["environments"][0][
         "env"
     ]
@@ -235,6 +235,8 @@ try:
             methods.write(line)
             methods.flush()
             method = request["method"]
+            if method in {"turn/start", "turn/interrupt"}:
+                print("private-stderr-marker " * 100_000, file=sys.stderr, flush=True)
             result = {}
             if method == "thread/start":
                 result = {"thread": {"id": "thread-a"}}
@@ -273,7 +275,11 @@ finally:
     [(0, False, True), (3, False, False), (0, True, False)],
 )
 def test_mounted_cancel_interrupts_once_then_drains_app_and_relay(
-    tmp_path: Path, exit_code: int, transcript_failure: bool, continuation_safe: bool
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    exit_code: int,
+    transcript_failure: bool,
+    continuation_safe: bool,
 ) -> None:
     from services.common.processes import session_members
 
@@ -315,7 +321,10 @@ def test_mounted_cancel_interrupts_once_then_drains_app_and_relay(
     assert result["execution_status"] == "cancelled"
     assert result["released"]
     assert result["continuation_safe"] is continuation_safe
-    assert "No space left on device" not in json.dumps(result)
+    serialized = json.dumps(result)
+    assert "No space left on device" not in serialized
+    assert "private-stderr-marker" not in serialized
+    assert "private-stderr-marker" not in capfd.readouterr().err
 
 
 def test_mounted_completion_after_timeout_does_not_authorize_resume(

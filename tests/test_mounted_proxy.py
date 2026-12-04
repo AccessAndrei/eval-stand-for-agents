@@ -182,7 +182,16 @@ def test_new_turn_counts_inputs_and_outputs_independently_and_denies_stale_grant
                 path, tmp_path / "proxy", TOKEN, environ={"MODEL_API_KEY": UPSTREAM_KEY}
             )
             async with TestClient(TestServer(app)) as client:
+                preflight = await client.get("/v1/profiles/api", headers=AUTH)
+                assert preflight.status == 200
+                assert UPSTREAM_KEY not in await preflight.text()
+                pinned = (await preflight.json())["provider_snapshot"]
+                assert pinned["api_key_env"] == "MODEL_API_KEY"
                 first = await _open(client, "opaque-a", _binding(profile="api"))
+                assert first["provider_snapshot"] == pinned
+                ledger = (tmp_path / "proxy" / "opaque-a.json").read_text()
+                assert UPSTREAM_KEY not in ledger
+                assert json.loads(ledger)["profile_snapshot"] == pinned
                 grant_a = first["inference_token"]
                 success = await _infer(
                     client, "opaque-a", grant_a, model="api-test-model"

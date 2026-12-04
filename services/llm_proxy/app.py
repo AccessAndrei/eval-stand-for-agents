@@ -12,8 +12,11 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
+from contracts import ContractError
+from contracts.validation import validate_provider_snapshot
 from services.common.http import valid_bearer
 from services.common.storage import atomic_json
+from services.llm_proxy.auth import ProviderAuthError, api_key
 from services.llm_proxy.budget import BudgetError, Ledger, RunBinding, run_path
 from services.llm_proxy.profiles import (
     MOCK_BUDGET,
@@ -22,7 +25,6 @@ from services.llm_proxy.profiles import (
     load_profiles,
     mock_input_tokens,
 )
-from services.llm_proxy.providers import ADAPTERS, ProviderAuthError, api_key
 from services.llm_proxy.stream import SSEObserver
 
 CLOSE_TIMEOUT = 10
@@ -78,6 +80,10 @@ class Proxy:
         if profile is None:
             raise ProfileError("unknown_profile")
         self.check_profile(profile)
+        try:
+            validate_provider_snapshot(profile.snapshot(), name)
+        except ContractError as error:
+            raise ProfileError("profile_snapshot_invalid") from error
         if profile.budget_mode == "observed_usage":
             return profile
         async with self.session.get(
@@ -114,19 +120,23 @@ class Proxy:
     async def preflight(self, request: web.Request) -> web.Response:
         self.authorize(request)
         profile = await self.verify(request.match_info["profile"])
-        return web.json_response({"compatible": True, **profile.public()})
+        return web.json_response(
+            {
+                "compatible": True,
+                "provider_profile": profile.name,
+                "provider_snapshot": profile.snapshot(),
+            }
+        )
 
-    def status(self, run_id: str, ledger: Ledger) -> dict[str, Any]:
+    def status(self, ledger: Ledger) -> dict[str, Any]:
+        assert ledger.binding is not None
         snapshot = ledger.data.get("profile_snapshot")
         return {
-            **(ledger.binding.public() if ledger.binding else {"run_id": run_id}),
+            **ledger.binding.public(),
             "provider_profile": ledger.data["profile"],
             "model": snapshot["model"] if snapshot else None,
             "provider_snapshot": snapshot,
             "observed_model": ledger.data.get("observed_model"),
-            "profile_unknown_reason": None
-            if snapshot
-            else "legacy_run_without_profile_snapshot",
             "tokens": ledger.tokens(),
             "closed": ledger.data["closed"],
             "error": ledger.data["error"],
@@ -179,7 +189,7 @@ class Proxy:
                         text="proxy_state_unavailable"
                     ) from error
                 self._remember(reference, ledger)
-        result = self.status(reference, ledger)
+        result = self.status(ledger)
         if grant := ledger.inference_token:
             result["inference_token"] = grant
         return web.json_response(result)
@@ -187,7 +197,7 @@ class Proxy:
     async def get_run(self, request: web.Request) -> web.Response:
         self.authorize(request)
         ledger = self.ledger(request)
-        return web.json_response(self.status(request.match_info["proxy_ref"], ledger))
+        return web.json_response(self.status(ledger))
 
     async def close_run(self, request: web.Request) -> web.Response:
         self.authorize(request)
@@ -212,7 +222,7 @@ class Proxy:
                     task.cancel()
                 async with asyncio.timeout(CLOSE_TIMEOUT):
                     await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        return web.json_response(self.status(reference, ledger))
+        return web.json_response(self.status(ledger))
 
     async def responses(self, request: web.Request) -> web.StreamResponse:
         reference = request.match_info["proxy_ref"]
@@ -292,7 +302,7 @@ class Proxy:
                     )
                     return web.json_response({"error": "provider_error"}, status=502)
                 await downstream.prepare(request)
-                async for chunk in ADAPTERS[profile.protocol].events(upstream):
+                async for chunk in upstream.content.iter_chunked(16_384):
                     forwarded += len(chunk)
                     if forwarded > 8_388_608:
                         raise ValueError("stream_limit_exceeded")
@@ -375,13 +385,14 @@ class Proxy:
     async def post_model(
         self, profile: Profile, body: dict, run_id: str
     ) -> aiohttp.ClientResponse:
-        outgoing = ADAPTERS[profile.protocol].prepare(
-            profile, body, run_id, api_key(profile, self.environ)
-        )
+        headers = {"X-Eval-Run-Id": run_id}
+        key = api_key(profile, self.environ)
+        if key is not None:
+            headers["Authorization"] = "Bearer " + key
         return await self.session.post(
-            outgoing.url,
-            json=outgoing.body,
-            headers=outgoing.headers,
+            profile.endpoint.rstrip("/") + "/responses",
+            json=body,
+            headers=headers,
             timeout=aiohttp.ClientTimeout(total=profile.timeout_s),
             allow_redirects=False,
         )

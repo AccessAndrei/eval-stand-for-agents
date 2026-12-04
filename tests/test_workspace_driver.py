@@ -1,11 +1,15 @@
 """Проверки контракта и аварийных состояний без выдачи FUSE тестам."""
 
+import socket
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -28,9 +32,7 @@ def create(driver: plugin.WorkspaceDriver, name: str, ref: str, mode: str) -> No
 @pytest.fixture
 def driver(tmp_path: Path) -> Iterator[plugin.WorkspaceDriver]:
     with closing(sqlite3.connect(tmp_path / "registry.sqlite3")) as database:
-        yield plugin.WorkspaceDriver(
-            database, tmp_path / "mounts", tmp_path / "ipc", tmp_path / "runtime"
-        )
+        yield plugin.WorkspaceDriver(database, tmp_path / "mounts", tmp_path / "ipc")
 
 
 class Child:
@@ -59,20 +61,40 @@ class Filesystem:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.mounts: dict[Path, Child] = {}
         self.launches: list[list[str]] = []
+        self.transports: list[MagicMock] = []
         self.detach_fails = False
         self.detach_child: Child | None = None
         self.probe_hangs = False
         self.probe_count = 0
         monkeypatch.setattr(plugin, "mounted", self.mounts.__contains__)
-        monkeypatch.setattr(plugin, "_slot_ready", lambda _: True)
+        monkeypatch.setattr(
+            plugin,
+            "socket",
+            SimpleNamespace(
+                AF_UNIX=socket.AF_UNIX,
+                SOCK_STREAM=socket.SOCK_STREAM,
+                socket=self.open_transport,
+            ),
+        )
         monkeypatch.setattr(plugin, "_spawn", self.launch)
         monkeypatch.setattr(plugin, "_stop", self.stop)
 
-    def launch(self, command: list[str]) -> Child:
+    def open_transport(self, family: int, kind: int) -> MagicMock:
+        assert family == socket.AF_UNIX and kind == socket.SOCK_STREAM
+        transport = MagicMock(spec=socket.socket)
+        transport.__enter__.return_value = transport
+        self.transports.append(transport)
+        return transport
+
+    def launch(
+        self, command: list[str], *, transport: MagicMock | None = None
+    ) -> Child:
         if command[0] == "sshfs":
+            assert transport is self.transports[-1]
+            transport.setblocking.assert_called_once_with(True)
             self.launches.append(command)
             child = Child()
-            self.mounts[Path(command[5])] = child
+            self.mounts[Path(command[3])] = child
             return child
         if command[:2] == ["fusermount3", "-u"]:
             if self.detach_child is not None:
@@ -138,21 +160,23 @@ def test_mounts_are_distinct_read_only_checked_and_cleanup_is_explicit(
     request(driver, "Mount", Name="volume-b", ID="container-b")
     assert len(fs.launches) == 2
     assert fs.probe_count == 2
-    for command, name, ref, mode in zip(
+    for command, transport, name, ref, mode in zip(
         fs.launches,
+        fs.transports,
         ("volume-a", "volume-b"),
         (REF, OTHER_REF),
         ("ro", "rw"),
         strict=True,
     ):
+        assert command[:3] == ["sshfs", "-f", ":/"]
         assert command[-1].split(",")[0] == mode
+        assert "passive" in command[-1].split(",")
         assert "dir_cache=no" in command[-1]
         assert "attr_timeout=0" in command[-1]
         assert "entry_timeout=0" in command[-1]
         assert "noexec" not in command[-1]
-        ssh_config = Path(command[3]).read_text()
-        assert "StrictHostKeyChecking yes" in ssh_config
-        assert f"{tmp_path}/ipc/{ref}/reverse.sock" in ssh_config
+        transport.connect.assert_called_once_with(str(tmp_path / "ipc" / f"{ref}.sock"))
+        transport.__exit__.assert_called_once()
         assert request(driver, "Get", Name=name)["Volume"]["Status"]["Ready"] is True
     with pytest.raises(plugin.DriverError, match="workspace_volume_in_use"):
         request(driver, "Remove", Name="volume-a")
@@ -183,7 +207,7 @@ def test_driver_restart_recognizes_old_mount_but_never_reconnects_it(
     request(driver, "Mount", Name="volume-a", ID="previous-owner")
     with closing(sqlite3.connect(tmp_path / "registry.sqlite3")) as database:
         restarted = plugin.WorkspaceDriver(
-            database, tmp_path / "mounts", tmp_path / "ipc", tmp_path / "runtime"
+            database, tmp_path / "mounts", tmp_path / "ipc"
         )
         status = request(restarted, "Get", Name="volume-a")["Volume"]["Status"]
         assert status == {"Mounted": True, "Ready": False, "Mode": "rw"}
@@ -197,26 +221,55 @@ def test_driver_restart_recognizes_old_mount_but_never_reconnects_it(
     assert request(driver, "List") == {"Volumes": []}
 
 
+@pytest.mark.parametrize("spawn_error", [False, True])
 def test_failed_sshfs_keeps_claim_until_explicit_cleanup(
-    driver: plugin.WorkspaceDriver, monkeypatch: pytest.MonkeyPatch
+    driver: plugin.WorkspaceDriver, monkeypatch: pytest.MonkeyPatch, spawn_error: bool
 ) -> None:
     fs = Filesystem(monkeypatch)
-    attempts: list[list[str]] = []
 
-    def fail(command: list[str]) -> Child:
-        attempts.append(command)
+    def fail(_command: list[str], *, transport: MagicMock) -> Child:
+        assert transport is fs.transports[-1]
+        if spawn_error:
+            raise OSError("sshfs failed to start")
         return Child(1)
 
     monkeypatch.setattr(plugin, "_spawn", fail)
     create(driver, "volume-a", REF, "ro")
-    with pytest.raises(plugin.DriverError, match="workspace_sshfs_connect_failed"):
+    code = (
+        "workspace_sshfs_start_failed"
+        if spawn_error
+        else "workspace_sshfs_connect_failed"
+    )
+    with pytest.raises(plugin.DriverError, match=code):
         request(driver, "Mount", Name="volume-a", ID="container-a")
     with pytest.raises(plugin.DriverError, match="workspace_mount_lost"):
         request(driver, "Mount", Name="volume-a", ID="container-a")
-    assert len(attempts) == 1
+    assert len(fs.transports) == 1
+    fs.transports[0].__exit__.assert_called_once()
     assert not fs.mounts
     request(driver, "Remove", Name="volume-a")
     assert request(driver, "List") == {"Volumes": []}
+
+
+def test_child_uses_connected_socket_for_both_standard_streams() -> None:
+    child_socket, peer = socket.socketpair()
+    with peer:
+        peer.settimeout(3)
+        with child_socket:
+            child = plugin._spawn(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read(4))",
+                ],
+                transport=child_socket,
+            )
+        try:
+            peer.sendall(b"sftp")
+            assert child.wait(timeout=3) == 0
+            assert peer.recv(4) == b"sftp"
+        finally:
+            plugin._stop(child)
 
 
 def test_kernel_mount_without_working_sftp_never_becomes_ready(

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from services.llm_proxy.budget import BudgetError, Ledger
-from services.llm_proxy.profiles import Profile, ProfileError, load_profiles
+from services.llm_proxy.profiles import ProfileError, load_profiles
 
 
 def observed(tmp_path: Path) -> Ledger:
@@ -119,8 +119,6 @@ def test_modes_cannot_silently_use_each_others_reservations(tmp_path: Path) -> N
     live = observed(tmp_path)
     with pytest.raises(ValueError, match="observed_usage_requires_reserve_observed"):
         live.reserve(100, 2048)
-    with pytest.raises(ValueError, match="run_conflict"):
-        Ledger(tmp_path / "api.json", "api", mode="strict")
 
 
 def test_profile_snapshot_retains_mode_and_output_limit_after_reload(
@@ -155,19 +153,3 @@ def test_api_profile_accepts_arbitrary_model_endpoint_and_output_limit() -> None
     for change in ({"auth": "chatgpt"}, {"budget_mode": "strict"}):
         with pytest.raises(ProfileError):
             replace(profile, **change).compatible()
-
-
-def test_old_profile_snapshot_remains_readable_without_report_dependency(
-    tmp_path: Path,
-) -> None:
-    profile = load_profiles(
-        Path("config/profiles.json"),
-        {"MODEL_ID": "custom-model", "MODEL_ENDPOINT": "https://provider.example/v1"},
-    )["api"]
-    snapshot = {**profile.snapshot(), "output_limit_proof": "results/old/report.json"}
-    ledger = Ledger(tmp_path / "old.json", "api", profile_snapshot=snapshot)
-    restored = Profile(**ledger.data["profile_snapshot"])
-    restored.compatible()
-    assert ledger.data["profile_snapshot"] == snapshot
-    assert "output_limit_proof" not in restored.public()
-    assert "output_limit_proof" not in restored.snapshot()

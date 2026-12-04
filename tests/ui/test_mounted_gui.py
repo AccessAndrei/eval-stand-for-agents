@@ -16,7 +16,14 @@ class _Session:
         self.checked: list[str] = []
         self.closed = False
         self.close_ok = True
+        self.partial_write = False
         self.history_gap = False
+        self.mode = "rw"
+        self.result: dict[str, object] = {
+            "execution_status": "success",
+            "collection_status": "complete",
+            "writers_stopped": True,
+        }
 
     async def mount(self) -> None:
         pass
@@ -43,18 +50,18 @@ class _Session:
             "type": "tool",
             "tool": {"type": "commandExecution", "phase": "completed", "exit_code": 0},
         }
-        yield {"seq": 4, "type": "result", "result": {"execution_status": "success"}}
+        yield {"seq": 4, "type": "result", "result": self.result}
 
     async def run_status(self, run_id: str) -> dict[str, object]:
         self.checked.append(run_id)
-        return {"state": "terminal", "result": {"execution_status": "success"}}
+        return {"state": "terminal", "result": self.result}
 
     async def cancel_run(self, run_id: str) -> None:
         self.cancelled.append(run_id)
 
     async def close(self) -> SimpleNamespace:
         self.closed = True
-        return SimpleNamespace(ok=self.close_ok)
+        return SimpleNamespace(ok=self.close_ok, partial_write=self.partial_write)
 
 
 class _Client:
@@ -71,6 +78,7 @@ class _Client:
 
     def session(self, root: Path, *, profile: str, mode: str) -> _Session:
         self.opened.append((root, profile, mode))
+        self._session.mode = mode
         return self._session
 
 
@@ -79,16 +87,25 @@ class _HistoryGap(Exception):
     earliest_seq = 4
 
 
-def test_gui_controller_resumes_same_run_after_last_event(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+_ChatUI = tuple[gui._Chat, _Session, _Client, list[tuple[str, str]]]
+
+
+@pytest.fixture
+def chat_ui(monkeypatch: pytest.MonkeyPatch) -> _ChatUI:
     session = _Session()
     client = _Client(session)
-    updates = []
+    updates: list[tuple[str, str]] = []
     monkeypatch.setattr(gui, "_mounted_client", lambda address, token: client)
+    chat = gui._Chat(lambda kind, text: updates.append((kind, text)))
+    return chat, session, client, updates
+
+
+def test_gui_controller_resumes_same_run_after_last_event(
+    chat_ui: _ChatUI, tmp_path: Path
+) -> None:
+    chat, session, client, updates = chat_ui
 
     async def scenario() -> None:
-        chat = gui._Chat(lambda kind, text: updates.append((kind, text)))
         await chat.connect(
             "http://127.0.0.1:8080", "test-token", tmp_path, "mock", "ro"
         )
@@ -110,21 +127,20 @@ def test_gui_controller_resumes_same_run_after_last_event(
     )
     assert "private_test_detail" not in str(updates)
     assert ("log", "Команда завершилась (код 0).") in updates
+    assert all("Сбор результатов не подтверждён" not in text for _, text in updates)
     assert updates[-1][0] == "disconnected"
     assert session.closed and client.exited
 
 
+@pytest.mark.parametrize("partial_write", [False, True])
 def test_gui_controller_reports_unconfirmed_cleanup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    chat_ui: _ChatUI, tmp_path: Path, partial_write: bool
 ) -> None:
-    session = _Session()
+    chat, session, client, updates = chat_ui
     session.close_ok = False
-    client = _Client(session)
-    updates = []
-    monkeypatch.setattr(gui, "_mounted_client", lambda address, token: client)
+    session.partial_write = partial_write
 
     async def scenario() -> None:
-        chat = gui._Chat(lambda kind, text: updates.append((kind, text)))
         await chat.connect(
             "http://127.0.0.1:8080", "test-token", tmp_path, "mock", "rw"
         )
@@ -132,19 +148,17 @@ def test_gui_controller_reports_unconfirmed_cleanup(
 
     asyncio.run(scenario())
     assert updates[-1][0] == "cleanup_failed"
+    assert (("log", gui.PARTIAL_WRITE_WARNING) in updates) is partial_write
     assert session.closed and client.exited
 
 
 def test_gui_controller_checks_same_run_when_earlier_events_are_gone(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    chat_ui: _ChatUI, tmp_path: Path
 ) -> None:
-    session = _Session()
+    chat, session, _, updates = chat_ui
     session.history_gap = True
-    monkeypatch.setattr(gui, "_mounted_client", lambda address, token: _Client(session))
-    updates = []
 
     async def scenario() -> None:
-        chat = gui._Chat(lambda kind, text: updates.append((kind, text)))
         await chat.connect(
             "http://127.0.0.1:8080", "test-token", tmp_path, "mock", "rw"
         )
@@ -156,3 +170,38 @@ def test_gui_controller_checks_same_run_when_earlier_events_are_gone(
     asyncio.run(scenario())
     assert session.checked == [session.started[0][0]]
     assert any("Первый доступный номер - 4" in text for _, text in updates)
+
+
+@pytest.mark.parametrize("history_gap", [False, True], ids=["stream", "status"])
+@pytest.mark.parametrize("mode", ["ro", "rw"])
+def test_gui_reports_unconfirmed_collection_separately_from_timeout(
+    chat_ui: _ChatUI, tmp_path: Path, history_gap: bool, mode: str
+) -> None:
+    chat, session, _, updates = chat_ui
+    session.history_gap = history_gap
+    session.result.update(
+        execution_status="timeout",
+        collection_status="incomplete",
+        writers_stopped=False,
+    )
+
+    async def scenario() -> None:
+        await chat.connect(
+            "http://127.0.0.1:8080", "test-token", tmp_path, "mock", mode
+        )
+        await chat.send("Прочитай файл")
+        await chat.watch()
+        await chat.disconnect()
+
+    asyncio.run(scenario())
+    assert ("log", "Исход запуска - истёк таймаут.") in updates
+    warning = "Сбор результатов не подтверждён."
+    if mode == "rw":
+        warning += " Изменения в рабочей папке могли сохраниться частично."
+    warning += " Остановка процессов записи не подтверждена."
+    warnings = [
+        text
+        for kind, text in updates
+        if kind == "log" and text.startswith("Сбор результатов")
+    ]
+    assert warnings == [warning]

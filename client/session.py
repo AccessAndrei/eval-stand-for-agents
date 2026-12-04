@@ -24,6 +24,7 @@ from .export import WorkspaceExport, WriteReservation
 _IDENTIFIER = re.compile(r"[0-9a-f]{32}")
 _MAX_RESPONSE_BYTES = 4_000_000
 _MAX_EVENT_BYTES = 1_048_576
+PARTIAL_WRITE_WARNING = "Обнаружена неполная запись в локальной рабочей папке."
 _ERROR_CODES = frozenset(
     {
         "auth_error",
@@ -32,7 +33,6 @@ _ERROR_CODES = frozenset(
         "cleanup_failed",
         "cleanup_unconfirmed",
         "conflict",
-        "history_expired",
         "history_unavailable",
         "invalid_request",
         "mount_failed",
@@ -47,7 +47,6 @@ _ERROR_CODES = frozenset(
         "storage_budget_exceeded",
         "tunnel_not_ready",
         "unauthorized",
-        "workspace_unavailable",
     }
 )
 
@@ -78,6 +77,7 @@ class CloseReport:
     server_error: ClientError | None
     tunnel_closed: bool
     export_drained: bool
+    partial_write: bool = False
 
     @property
     def ok(self) -> bool:
@@ -87,6 +87,17 @@ class CloseReport:
             and self.tunnel_closed
             and self.export_drained
         )
+
+
+def collection_warning(result: dict[str, Any], mode: str) -> str:
+    parts = []
+    if result.get("collection_status") == "incomplete":
+        parts.append("Сбор результатов не подтверждён.")
+        if mode == "rw":
+            parts.append("Изменения в рабочей папке могли сохраниться частично.")
+    if result.get("writers_stopped") is False:
+        parts.append("Остановка процессов записи не подтверждена.")
+    return " ".join(parts)
 
 
 def _time_limit(value: float) -> float:
@@ -294,13 +305,10 @@ class MountedSession:
         self.profile = profile
         self.mode = mode
         self._headers = {"X-Session-Proof": secrets.token_hex(32)}
-        self._key = asyncssh.generate_private_key("ssh-ed25519")
         self._client = client
         self._exporter = exporter
         self._path = f"/v1/sessions/{self.session_id}"
-        self._port: int | None = None
-        self._ssh: asyncssh.SSHClientConnection | None = None
-        self._forward: asyncssh.SSHListener | None = None
+        self._ssh: asyncssh.SSHServerConnection | None = None
         self._opening_sent = False
         self._ready = False
         self._closed = False
@@ -373,18 +381,17 @@ class MountedSession:
                         raise
                     if self._session_state(opened, "prepare") in {"closed", "failed"}:
                         raise ClientError("prepare", "session_unavailable")
-                    if self._forward is None:
+                    if self._ssh is None:
                         await self._open_tunnel()
                     mounted = await self._request(
                         "POST", f"{self._path}/mount", stage="prepare", payload={}
                     )
-                    while self._session_state(mounted, "prepare") in {
-                        "pending_mount",
-                        "mounting",
-                    }:
+                    state = self._session_state(mounted, "prepare")
+                    while state == "pending_mount":
                         await asyncio.sleep(0.1)
                         mounted = await self.status()
-                    if self._session_state(mounted, "prepare") != "ready":
+                        state = mounted["state"]
+                    if state != "ready":
                         raise ClientError("prepare", "mount_failed")
                     self._ready = True
                     return mounted
@@ -392,63 +399,25 @@ class MountedSession:
                 raise ClientError("prepare", "mount_timeout") from None
 
     async def _open_tunnel(self) -> None:
+        host_key = self._exporter.host_public_key
         registration = await self._request(
             "POST",
             f"{self._path}/tunnel",
             stage="prepare",
-            payload={
-                "tunnel_public_key": self._key.export_public_key("openssh")
-                .decode("ascii")
-                .strip(),
-                "export_host_public_key": self._exporter.host_public_key,
-            },
+            payload={"export_host_public_key": host_key},
         )
-        username = registration.get("ssh_username")
         port = registration.get("ssh_port")
-        if (
-            not isinstance(username, str)
-            or not _IDENTIFIER.fullmatch(username)
-            or type(port) is not int
-            or not 1 <= port <= 65_535
-        ):
+        if type(port) is not int or not 1 <= port <= 65_535:
             raise ClientError("prepare", "invalid_tunnel_registration")
-        broker_key = self._ssh_public_key(registration.get("ssh_host_key"))
-        export_key = registration.get("export_client_key")
-        self._ssh_public_key(export_key)
+        export_key = self._ssh_public_key(registration.get("export_client_key"))
         try:
-            if self._port is None:
-                self._port = await self._exporter.start(export_key)
-        except (asyncssh.Error, OSError, RuntimeError, ValueError):
-            raise ClientError("prepare", "export_failed") from None
-
-        try:
-            if self._ssh is None:
-                self._ssh = await asyncssh.connect(
-                    self._client.ssh_host,
-                    port,
-                    username=username,
-                    config=None,
-                    agent_path=None,
-                    client_keys=[self._key],
-                    preferred_auth="publickey",
-                    known_hosts=([broker_key], [], [], [], [], [], []),
-                    x509_trusted_certs=None,
-                    connect_timeout=self._client.timeout,
-                    login_timeout=self._client.timeout,
-                    keepalive_interval=5,
-                    keepalive_count_max=3,
-                )
-            self._forward = await self._ssh.forward_remote_path_to_port(
-                f"/ipc/{username}/reverse.sock", "127.0.0.1", self._port
+            self._ssh = await self._exporter.connect(
+                self._client.ssh_host, port, export_key, timeout=self._client.timeout
             )
-        except asyncssh.HostKeyNotVerifiable:
-            raise ClientError("authorization", "ssh_host_key_mismatch") from None
-        except asyncssh.PermissionDenied:
-            raise ClientError("authorization", "ssh_key_rejected") from None
         except (asyncssh.Error, OSError):
             raise ClientError("prepare", "ssh_tunnel_failed") from None
-        if self._forward is None:
-            raise ClientError("prepare", "ssh_forward_rejected")
+        except (RuntimeError, ValueError):
+            raise ClientError("prepare", "export_failed") from None
 
     @staticmethod
     def _ssh_public_key(value: object) -> asyncssh.SSHKey:
@@ -593,7 +562,10 @@ class MountedSession:
                     if server.get("cleanup_status") != "success":
                         server_error = ClientError("cleanup", "cleanup_unconfirmed")
                     elif state != "closed":
-                        raise ClientError("cleanup", "invalid_session_response")
+                        server = None
+                        server_error = ClientError(
+                            "cleanup", "invalid_session_response"
+                        )
             except ClientError as error:
                 server = None
                 server_error = error
@@ -602,7 +574,11 @@ class MountedSession:
                 export_drained = await self._drain_export()
                 self._client._sessions.discard(self)
                 self._close_report = CloseReport(
-                    server, server_error, tunnel_closed, export_drained
+                    server,
+                    server_error,
+                    tunnel_closed,
+                    export_drained,
+                    partial_write=self._exporter.partial_write,
                 )
             return self._close_report
 
@@ -610,16 +586,11 @@ class MountedSession:
         if self._ssh is None:
             return True
         try:
-            if self._forward is not None:
-                self._forward.close()
             self._ssh.close()
             async with asyncio.timeout(self._client.timeout):
                 await self._ssh.wait_closed()
-                if self._forward is not None:
-                    await self._forward.wait_closed()
         except (asyncssh.Error, OSError, RuntimeError, TimeoutError):
             return False
-        self._forward = None
         self._ssh = None
         return True
 

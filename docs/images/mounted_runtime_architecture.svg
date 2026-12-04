@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1880" height="1344" viewBox="0 0 1880 1344" role="img" aria-labelledby="title description">
 <title id="title">Архитектура eval-stand-for-agents, mounted v1</title>
-<desc id="description">GUI и раннер на macOS используют Gateway HTTP v1 и обратный SSH-туннель. Драйвер SSHFS подключает клиентскую папку как /work в сандбоксе без сети. Codex app-server обращается к модели через прокси, а к исполнителю через Sandbox Manager.</desc>
+<desc id="description">GUI и раннер на macOS используют Gateway HTTP v1. Mac открывает одно обратное SSH-соединение и отдаёт выбранную папку по SFTP. Непривилегированный Workspace Broker передаёт SFTP через Unix-сокет сессии в плагин VolumeDriver v2, который монтирует SSHFS. Sandbox Manager создаёт именованный том, а Docker Engine подключает его как /work в сандбокс без сети. Codex app-server обращается к модели через прокси, а к исполнителю через Sandbox Manager.</desc>
 <defs>
 <marker id="2367C9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2367C9"/></marker>
 <marker id="2367C9-start" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2367C9"/></marker>
@@ -19,14 +19,14 @@
 <path d="M 770 111 H 805" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round"  marker-end="url(#18816B)" />
 <text x="817" y="117" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Сессии и файлы</text>
 <rect x="24" y="144" width="1510" height="1175" rx="24" fill="#FFFFFF" stroke="#AABAD0" stroke-width="1.6" />
-<text x="47" y="181" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">MAC</text>
+<text x="47" y="181" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Клиент и сервер</text>
 <rect x="48" y="206" width="286" height="1080" rx="18" fill="#F8FAFD" stroke="#D6DFEB" stroke-width="1.6" />
 <text x="68" y="240" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">macOS</text>
 <text x="68" y="267" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Клиент</text>
 <rect x="362" y="206" width="1148" height="1080" rx="18" fill="#EAF1FB" stroke="#A9BCD8" stroke-width="1.6" />
-<text x="383" y="239" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Docker Desktop</text>
+<text x="383" y="239" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Сервер · Docker Engine</text>
 <rect x="380" y="256" width="1112" height="1012" rx="16" fill="#F5F8FE" stroke="#BCCCE2" stroke-width="1.6" />
-<text x="401" y="285" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="600" fill="#17263C" text-anchor="start">Linux-ВМ · общее ядро для контейнеров</text>
+<text x="401" y="285" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="600" fill="#17263C" text-anchor="start">Linux · Linux-ВМ Docker Desktop</text>
 <rect x="396" y="307" width="1078" height="650" rx="16" fill="#FFFFFF" stroke="#B4C6DE" stroke-width="1.6" />
 <text x="416" y="334" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="600" fill="#50627B" text-anchor="start">Docker Compose</text>
 <rect x="70" y="425" width="242" height="160" rx="16" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
@@ -37,7 +37,8 @@
 <text x="88" y="563" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Сессия на задачу</text>
 <rect x="70" y="628" width="242" height="89" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
 <text x="88" y="661" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Экспорт папки</text>
-<text x="88" y="690" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">SFTP · ro / rw</text>
+<text x="88" y="690" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">SSH-сервер · SFTP</text>
+<text x="88" y="709" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#50627B" text-anchor="start">Только выбранная папка</text>
 <rect x="70" y="740" width="242" height="150" rx="16" fill="#FFFFFF" stroke="#CBD6E4" stroke-width="1.6" />
 <text x="88" y="770" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Чекер</text>
 <text x="88" y="828" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="400" fill="#50627B" text-anchor="start">Читает локальные файлы</text>
@@ -72,23 +73,25 @@
 <rect x="1305" y="620" width="155" height="78" rx="12" fill="#EAF3FF" stroke="#A8C5EF" stroke-width="1.6" />
 <text x="1320" y="651" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="700" fill="#17263C" text-anchor="start">Mock LLM</text>
 <text x="1320" y="676" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Сеть control</text>
-<rect x="418" y="630" width="224" height="115" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
+<rect x="418" y="630" width="224" height="137" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
 <text x="436" y="661" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Workspace Broker</text>
-<text x="436" y="689" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Проверка SSH-ключей</text>
-<text x="436" y="714" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Сокет сессии</text>
+<text x="436" y="689" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">SSH-клиент · свой ключ</text>
+<text x="436" y="714" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">Передаёт SFTP</text>
+<text x="436" y="742" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">UID 10002 · cap-drop ALL</text>
 <rect x="690" y="765" width="770" height="175" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
 <text x="710" y="797" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#17263C" text-anchor="start">Sandbox Manager</text>
 <rect x="710" y="815" width="270" height="103" rx="12" fill="#FFFFFF" stroke="#A8D5C8" stroke-width="1.6" />
 <text x="728" y="844" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#17263C" text-anchor="start">Жизненный цикл</text>
-<text x="728" y="872" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Создаёт / закрывает среду</text>
-<text x="728" y="896" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Подтверждает остановку</text>
+<text x="728" y="867" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Том по workspace_ref</text>
+<text x="728" y="889" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Создаёт контейнер с /work</text>
+<text x="728" y="911" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Подтверждает остановку</text>
 <rect x="1080" y="815" width="360" height="103" rx="12" fill="#FFFFFF" stroke="#C2B6DF" stroke-width="1.6" />
 <text x="1098" y="844" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#17263C" text-anchor="start">Канал исполнителя</text>
 <text x="1098" y="872" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Проверяет сессию и run_id</text>
 <text x="1098" y="896" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Передаёт запросы инструментов</text>
 <rect x="418" y="968" width="224" height="91" rx="16" fill="#EAF7F2" stroke="#A8D5C8" stroke-width="1.6" />
-<text x="434" y="1002" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="#17263C" text-anchor="start">SSHFS VolumeDriver</text>
-<text x="434" y="1032" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">FUSE · без сети</text>
+<text x="434" y="1002" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="#17263C" text-anchor="start">VolumeDriver v2</text>
+<text x="434" y="1032" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="400" fill="#50627B" text-anchor="start">SSHFS passive · FUSE</text>
 <rect x="418" y="1100" width="224" height="130" rx="16" fill="#EDF2F8" stroke="#BCCBDC" stroke-width="1.6" />
 <text x="436" y="1134" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#17263C" text-anchor="start">Docker Engine</text>
 <text x="436" y="1165" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="400" fill="#50627B" text-anchor="start">Создаёт контейнеры</text>
@@ -147,20 +150,20 @@
 <path d="M 312 1241 H 322 V 706 H 312" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
 <path d="M 312 679 H 418" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
 <rect x="316" y="646" width="96" height="24" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
-<text x="322" y="663" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#18816B" text-anchor="start">Reverse SSH</text>
+<text x="322" y="663" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#18816B" text-anchor="start">1 SSH · SFTP</text>
 <path d="M 530 569 V 630" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
-<text x="540" y="603" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Регистрирует сокет</text>
+<text x="540" y="603" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Ключ экспорта</text>
 <path d="M 642 549 H 667 V 864 H 710" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
 <text x="679" y="721" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Создание / очистка</text>
 <text x="679" y="744" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Сбор метаданных</text>
-<path d="M 511 745 V 968" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
-<rect x="519" y="808" width="135" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
-<text x="526" y="826" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Unix-сокет</text>
+<path d="M 511 767 V 968" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
+<rect x="519" y="808" width="138" height="25" rx="5" fill="#FFFFFF" stroke="none" stroke-width="1.6" />
+<text x="526" y="826" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">/ipc · Unix-сокет</text>
+<path d="M 511 1100 V 1059" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
+<text x="526" y="1085" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">API томов</text>
 <path d="M 710 891 H 666 V 1007" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" />
 <path d="M 666 1021 V 1150 H 642" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
 <text x="680" y="978" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Docker API / socket</text>
-<path d="M 530 1100 V 1059" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" />
-<text x="437" y="1086" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">API томов</text>
 <path d="M 642 1014 H 800 V 1110" fill="none" stroke="#18816B" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#18816B)" marker-start="url(#18816B-start)" />
-<text x="810" y="1020" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Том /work</text>
+<text x="810" y="1020" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="600" fill="#18816B" text-anchor="start">Том сессии</text>
 </svg>

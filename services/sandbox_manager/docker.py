@@ -69,7 +69,7 @@ class Docker:
                     "docker_output_limit" if stdout[1] else "docker_failed"
                 )
             return DockerReply(stdout[0], stderr[0], code)
-        except (TimeoutError, OSError, BrokenPipeError) as exc:
+        except OSError as exc:
             raise DockerError("docker_transport_or_timeout") from exc
         finally:
             await stop_group(process, timeout=3)

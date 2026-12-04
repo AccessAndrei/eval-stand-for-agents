@@ -14,7 +14,6 @@ from .docker import DockerError, DockerStorageError
 from .manager import Manager, ManagerError
 from .provenance import publish_provenance
 from .tunnel import serve_tunnel
-from .workspace_driver import WorkspaceDriver
 
 MANAGER = web.AppKey("manager", Manager)
 
@@ -51,10 +50,7 @@ async def health(request: web.Request) -> web.Response:
     )
     if await manager.docker.inspect("image", manager.image) is None:
         raise ManagerError("sandbox_image_missing", 503)
-    if (
-        manager.workspace_driver is not None
-        and not await manager.workspace_driver.ready()
-    ):
+    if not await manager.workspace_driver.ready():
         raise ManagerError("workspace_driver_unavailable", 503)
     return web.json_response({"status": "ready"})
 
@@ -106,8 +102,6 @@ async def mounted_operation(request: web.Request) -> web.Response:
 async def cleanup(request: web.Request) -> web.Response:
     manager = request.app[MANAGER]
     await manager.shutdown()
-    if any(manager.pending_cleanup()):
-        raise ManagerError("cleanup_failed", 503)
     return web.json_response({"status": "stopped"})
 
 
@@ -147,8 +141,7 @@ def create_app(
         try:
             if provenance is not None:
                 await publish_provenance(manager.docker, *provenance)
-            if manager.workspace_driver is not None:
-                await manager.workspace_driver.start()
+            await manager.workspace_driver.start()
             await manager.recover()
             if tunnel_port is not None:
                 server = await serve_tunnel(manager, token, "0.0.0.0", tunnel_port)
@@ -156,31 +149,26 @@ def create_app(
         finally:
             if server:
                 server.close()
-                await server.wait_closed()
-            async with asyncio.timeout(90):
-                await manager.shutdown()
+            await manager.shutdown()
+            if server:
+                # В Python 3.13 wait_closed ждёт активные CONNECT-каналы.
+                async with asyncio.timeout(5):
+                    await server.wait_closed()
 
     app.cleanup_ctx.append(lifecycle)
     return app
 
 
 def manager_from_environment() -> Manager:
-    manager = Manager(
+    return Manager(
         Path(os.environ.get("MANAGER_STATE", "/state/manager")),
         os.environ.get("PROJECT_ID", "eval-stand"),
         os.environ.get("SANDBOX_IMAGE", "eval-stand-sandbox:0.159.3"),
         minimum_free=int(
             os.environ.get("DOCKER_MIN_FREE_BYTES", str(DOCKER_MIN_FREE_BYTES))
         ),
+        ipc_volume=os.environ["WORKSPACE_IPC_VOLUME"],
     )
-    if ipc_volume := os.environ.get("WORKSPACE_IPC_VOLUME"):
-        manager.workspace_driver = WorkspaceDriver(
-            manager.docker,
-            manager.root / "workspace-driver" / "identity.json",
-            manager.project,
-            ipc_volume,
-        )
-    return manager
 
 
 def main() -> None:
@@ -196,6 +184,8 @@ def main() -> None:
         ),
         port=8081,
         access_log=None,
+        # aiohttp может ждать этот срок дважды. Compose даёт 110 секунд.
+        shutdown_timeout=2,
     )
 
 

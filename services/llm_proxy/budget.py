@@ -53,12 +53,9 @@ class Ledger:
         self,
         path: Path,
         profile: str,
-        token: str | None = None,
-        profile_snapshot: dict[str, Any] | None = None,
         *,
+        profile_snapshot: dict[str, Any] | None = None,
         binding: RunBinding | None = None,
-        mode: str | None = None,
-        output_limit: int | None = None,
     ) -> None:
         self.path = path
         self._active_grant: str | None = None
@@ -79,29 +76,22 @@ class Ledger:
                 or not re.fullmatch(r"[0-9a-f]{64}", self.data["token_sha256"])
             ):
                 raise ValueError("invalid_run_grant_verifier")
+            if self.binding is None:
+                self.data.pop("token", None)
             self.data.setdefault("mode", "strict")
             previous = self.data.get("profile_snapshot") or {}
             self.data.setdefault("output_limit", previous.get("output_limit", 30_000))
-            if (mode is not None and mode != self.data["mode"]) or (
-                output_limit is not None and output_limit != self.data["output_limit"]
-            ):
-                raise ValueError("run_conflict")
         else:
             self.binding = binding
             snapshot = profile_snapshot or {}
-            mode = snapshot.get("budget_mode", "strict") if mode is None else mode
-            output_limit = (
-                output_limit
-                if output_limit is not None
-                else snapshot.get(
-                    "output_limit", 2048 if mode == "observed_usage" else 30_000
-                )
+            mode = snapshot.get("budget_mode", "strict")
+            output_limit = snapshot.get(
+                "output_limit", 2048 if mode == "observed_usage" else 30_000
             )
             if not isinstance(mode, str) or mode not in {"strict", "observed_usage"}:
                 raise ValueError("invalid_budget_mode")
             if type(output_limit) is not int or not 1 <= output_limit <= 30_000:
                 raise ValueError("invalid_output_limit")
-            grant = token or secrets.token_urlsafe(32)
             self.data = {
                 "profile": profile,
                 "mode": mode,
@@ -116,16 +106,15 @@ class Ledger:
                 "profile_snapshot": deepcopy(profile_snapshot),
             }
             if binding is not None:
+                grant = secrets.token_urlsafe(32)
                 self.data["binding"] = binding.public()
                 self.data["token_sha256"] = sha256(grant.encode()).hexdigest()
                 self._active_grant = grant
-            else:
-                self.data["token"] = grant
             self.save()
 
     @property
     def inference_token(self) -> str | None:
-        return self.data["token"] if self.binding is None else self._active_grant
+        return self._active_grant
 
     def matches_v1_grant(self, authorization: str) -> bool:
         scheme, _, grant = authorization.partition(" ")

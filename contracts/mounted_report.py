@@ -27,7 +27,7 @@ def _validator() -> Draft202012Validator:
         for name in (
             "mounted_report.schema.json",
             "mounted.schema.json",
-            "v0.schema.json",
+            "common.schema.json",
         )
     )
     Draft202012Validator.check_schema(report)
@@ -42,11 +42,10 @@ def _validator() -> Draft202012Validator:
 def _timestamp(value: str) -> datetime:
     try:
         moment = datetime.fromisoformat(value)
-        if moment.tzinfo is None:
-            raise ValueError("Ожидалось время с часовым поясом")
-        return moment
     except ValueError as error:
         raise ContractError("Недопустимое время в отчёте v1") from error
+    _require(moment.tzinfo is not None, "Недопустимое время в отчёте v1")
+    return moment
 
 
 def _check_times(record: dict[str, Any]) -> None:
@@ -267,7 +266,7 @@ def validate_course_model_evidence(evidence: Any) -> None:
     _timestamp(evidence["checked_at"])
     try:
         json.dumps(evidence, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (ValueError, UnicodeError) as error:
+    except ValueError as error:
         raise ContractError("Некорректные данные о рейтинге") from error
 
 
@@ -327,7 +326,7 @@ def validate_mounted_report(report: Any) -> None:
     """Проверить JSON и согласованность попыток с итоговыми счётчиками."""
     try:
         json.dumps(report, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (TypeError, ValueError, UnicodeError, RecursionError) as error:
+    except (TypeError, ValueError, RecursionError) as error:
         raise ContractError("Ожидался корректный отчёт JSON v1") from error
     error = next(_validator().iter_errors(report), None)
     if error is not None:

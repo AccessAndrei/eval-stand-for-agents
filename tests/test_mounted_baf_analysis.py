@@ -3,16 +3,17 @@
 import csv
 import json
 import sys
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
-from baf.runner.catalog import load_dataset
+from baf.runner.catalog import CatalogError, load_dataset
 from contracts import ContractError
 from contracts.mounted_report import course_model_status, validate_course_model_evidence
 from contracts.tool_evidence import B5_COMMAND_KIND
-from scripts.analyze_baf import main, runs_from_report, summarize
+from scripts.analyze_baf import inventory, main, runs_from_report, summarize
 
 DATASET = Path("baf/control.yaml")
 STARTED = "2026-11-20T10:00:00+00:00"
@@ -139,7 +140,7 @@ def attempt(task_id: str, ordinal: int, *, cleanup_failed: bool) -> dict:
 
 @pytest.fixture
 def report() -> dict:
-    tasks = load_dataset(DATASET, mounted=True)
+    tasks = load_dataset(DATASET)
     return {
         "version": "v1",
         "batch_id": "f" * 32,
@@ -163,6 +164,17 @@ def report() -> dict:
             "reason": "Нет подтверждения допуска",
         },
     }
+
+
+def test_inventory_preserves_canonical_and_execution_prompts() -> None:
+    canonical, dataset_only, *_ = load_dataset(DATASET)
+    execution = replace(canonical, messages=("Формулировка запуска",))
+
+    canonical_row, extra_row = inventory((canonical,), (execution, dataset_only))
+
+    assert canonical_row["prompt"] == "\n".join(canonical.messages)
+    assert canonical_row["execution_prompt"] == execution.messages[0]
+    assert extra_row["prompt"] == extra_row["execution_prompt"]
 
 
 @pytest.mark.parametrize("with_continuation", [False, True])
@@ -221,7 +233,13 @@ def test_v1_analyzer_preserves_result_and_counters_in_eda(
         rows[2]["session_id"] == ""
         and rows[2]["skip_reason"] == "Запуск остановлен: cleanup_failed"
     )
+    with (output / "task_inventory.csv").open(encoding="utf-8") as source:
+        inventory_rows = {row["task_id"]: row for row in csv.DictReader(source)}
+    assert "B1.2" not in {row["task_id"] for row in rows}
+    assert inventory_rows["B1.2"]["ready"] == "True"
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert summary["ready"]["tasks"] == summary["specification"]["tasks"]
+    assert summary["ready"]["description_only_ids"] == []
     assert {
         field: summary["results"][field]
         for field in ("evaluated", "wrong_answers", "technical_skips", "success")
@@ -232,7 +250,7 @@ def test_v1_source_hashes_include_checker_inputs_and_grader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: dict
 ) -> None:
     dataset = Path("baf/catalog.yaml")
-    tasks = load_dataset(dataset, mounted=True)
+    tasks = load_dataset(dataset)
     report.update(
         tasks=[pending(task.id) for task in tasks],
         evaluated=0,
@@ -314,7 +332,7 @@ def test_v1_analyzer_rejects_inconsistent_report(report: dict, fault: str) -> No
 
 
 def test_v1_requires_evidence_to_accept_b5_checker_verdict(report: dict) -> None:
-    task = load_dataset(DATASET, mounted=True)[-1]
+    task = load_dataset(DATASET)[-1]
     report.update(
         tasks=[attempt("B5.1", 5, cleanup_failed=True)],
         evaluated=1,
@@ -326,7 +344,7 @@ def test_v1_requires_evidence_to_accept_b5_checker_verdict(report: dict) -> None
 
 
 def test_v1_rejects_attempt_after_cleanup_failure(report: dict) -> None:
-    tasks = load_dataset(DATASET, mounted=True)
+    tasks = load_dataset(DATASET)
     report["tasks"][2] = attempt(tasks[2].id, 3, cleanup_failed=False)
     report.update(evaluated=3, wrong_answers=2, technical_skips=2)
     with pytest.raises(ContractError, match="после ошибки очистки"):
@@ -337,7 +355,7 @@ def test_v1_rejects_attempt_after_cleanup_failure(report: dict) -> None:
 def test_v1_requires_successful_command_for_passing_b5_verdict(
     report: dict, successful_command: bool
 ) -> None:
-    task = load_dataset(DATASET, mounted=True)[-1]
+    task = load_dataset(DATASET)[-1]
     row = attempt(task.id, 5, cleanup_failed=True)
     result = row["result"]
     item = {
@@ -374,19 +392,43 @@ def test_v1_requires_successful_command_for_passing_b5_verdict(
         assert runs_from_report(report, (task,))[0]["checker_status"] == "failed"
 
 
-def test_historical_v0_report_keeps_original_columns() -> None:
+def test_current_analyzer_rejects_historical_v0_report() -> None:
     path = Path("results/d72a5329d7aa4117bb41aa7995be74c9/report.json")
     report = json.loads(path.read_text(encoding="utf-8"))
-    rows = runs_from_report(report, load_dataset(DATASET))
-    assert [row["task_id"] for row in rows] == [
-        row["task_id"] for row in report["tasks"]
-    ]
-    assert rows[0]["tokens_total"] == report["tasks"][0]["result"]["tokens"]["actual"]
-    assert "session_id" not in rows[0]
+    with pytest.raises(ContractError, match="схемы отчёта v1"):
+        runs_from_report(report, load_dataset(DATASET))
+
+
+def test_current_analyzer_rejects_historical_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: dict
+) -> None:
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("bafs: {}\ncomposite: []\n", encoding="utf-8")
+    output = tmp_path / "eda"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze_baf",
+            "--catalog",
+            str(catalog),
+            "--dataset",
+            str(DATASET),
+            "--report",
+            str(report_path),
+            "--output",
+            str(output),
+        ],
+    )
+    with pytest.raises(CatalogError, match="Неподдерживаемая версия манифеста"):
+        main()
+    assert not output.exists()
 
 
 def test_smoke_analysis_has_smoke_verdicts_only(report: dict) -> None:
-    tasks = load_dataset(DATASET, mounted=True)
+    tasks = load_dataset(DATASET)
     report.update(mode="smoke", evaluated=0, wrong_answers=0, technical_skips=4)
     for row, status in zip(
         report["tasks"], ("passed", "technical_skip", *["not_run"] * 3), strict=True
@@ -416,7 +458,7 @@ def test_smoke_analysis_has_smoke_verdicts_only(report: dict) -> None:
 def test_course_eligibility_uses_observed_version_and_comparable_rating(
     report: dict, comparison: str, index: int, observed_model: str, expected: str
 ) -> None:
-    task = load_dataset(DATASET, mounted=True)[0]
+    task = load_dataset(DATASET)[0]
     attempt_row = report["tasks"][0]
     result = attempt_row["result"]
     result.update(model="requested-model-alias", observed_model=observed_model)

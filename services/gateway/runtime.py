@@ -6,6 +6,7 @@ from aiohttp import ClientError
 
 from services.common.storage import StorageBudgetExceeded
 from services.gateway.clients import Client, RemoteError
+from services.gateway.session_trace import SessionTrace
 from services.gateway.store import RunStore
 
 IO_ERRORS = (
@@ -38,6 +39,7 @@ class Runtime:
         )
         self.project_id = project_id
         self.provenance = provenance
+        self.trace = SessionTrace(store.disk)
 
     @staticmethod
     def error(result: dict, stage: str, code: str) -> None:

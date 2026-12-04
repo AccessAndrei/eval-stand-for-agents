@@ -1,5 +1,5 @@
 """Общие типы и контракты сохранённых результатов."""
 
-from .validation import ContractError, schema, validate
+from .validation import ContractError
 
-__all__ = ["ContractError", "schema", "validate"]
+__all__ = ["ContractError"]

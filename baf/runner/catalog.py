@@ -7,9 +7,10 @@ from typing import Any
 
 import yaml
 
-from contracts import ContractError, validate
+from contracts import ContractError
 from contracts.mounted import validate_mounted
 from contracts.tool_evidence import B5_COMMAND, B5_CWD, B5_SOURCES
+from contracts.validation import validate_task_id
 
 from .mounted_files import (
     MAX_WORKTREE_FILES,
@@ -214,7 +215,23 @@ def _load_task(root: Path, task_id: str, relative_directory: object) -> Task:
     )
 
 
-def load_dataset(path: Path, *, mounted: bool = False) -> tuple[Task, ...]:
+def validate_mounted_task(task: Task, *, check_answer_path: bool) -> None:
+    if check_answer_path:
+        try:
+            export_path(task.answer_file)
+        except WorkspaceTreeError as error:
+            raise CatalogError(
+                f"Задача {task.id} задаёт недоступный путь ответа"
+            ) from error
+    try:
+        validate_mounted("run_start", task.mounted_request("0" * 32))
+    except ContractError as error:
+        raise CatalogError(
+            f"Задача {task.id} не соответствует схеме запуска v1"
+        ) from error
+
+
+def load_dataset(path: Path) -> tuple[Task, ...]:
     """Проверить весь манифест и загрузить исходные файлы до запуска."""
     path = path.resolve()
     data = _load_yaml(path)
@@ -229,7 +246,7 @@ def load_dataset(path: Path, *, mounted: bool = False) -> tuple[Task, ...]:
             raise CatalogError("Запись датасета должна содержать id и directory")
         task_id = entry["id"]
         try:
-            validate("task_id", task_id)
+            validate_task_id(task_id)
         except ContractError as error:
             raise CatalogError("Недопустимый идентификатор задачи") from error
         if task_id in directories:
@@ -239,18 +256,6 @@ def load_dataset(path: Path, *, mounted: bool = False) -> tuple[Task, ...]:
         _load_task(path.parent, task_id, directory)
         for task_id, directory in directories.items()
     )
-    if mounted:
-        for task in tasks:
-            try:
-                export_path(task.answer_file)
-            except WorkspaceTreeError as error:
-                raise CatalogError(
-                    f"Задача {task.id} задаёт недоступный путь ответа"
-                ) from error
-            try:
-                validate_mounted("run_start", task.mounted_request("0" * 32))
-            except ContractError as error:
-                raise CatalogError(
-                    f"Задача {task.id} не соответствует схеме запуска v1"
-                ) from error
+    for task in tasks:
+        validate_mounted_task(task, check_answer_path=True)
     return tasks

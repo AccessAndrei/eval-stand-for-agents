@@ -69,7 +69,7 @@
       "oneOf": [
         {
           "allOf": [
-            {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/course_model_status"},
+            {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/course_model_status"},
             {"properties": {"status": {"const": "unconfirmed"}}}
           ]
         },
@@ -124,7 +124,7 @@
     "task": {
       "type": "object",
       "properties": {
-        "task_id": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/task_id"},
+        "task_id": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/task_id"},
         "session_id": {"$ref": "#/$defs/nullable_id"},
         "run_id": {"$ref": "#/$defs/nullable_id"},
         "result": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/result"}]},
@@ -196,20 +196,20 @@
           "type": "object",
           "properties": {
             "trace_id": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/id"},
-            "task_id": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/task_id"},
+            "task_id": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/task_id"},
             "provider_profile": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/profile"},
             "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
             "observed_model": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/observed_model"},
             "provider_snapshot": {
               "anyOf": [
                 {"type": "null"},
-                {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/provider_snapshot"}
+                {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/provider_snapshot"}
               ]
             },
-            "execution_status": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/execution_status"},
+            "execution_status": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/execution_status"},
             "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}},
-            "tokens": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/tokens"},
-            "provenance": {"$ref": "urn:eval-stand-for-agents:contracts:v0#/$defs/provenance"},
+            "tokens": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/tokens"},
+            "provenance": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/provenance"},
             "evidence": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/evidence"}]},
             "started_at": {"$ref": "#/$defs/timestamp"},
             "finished_at": {"$ref": "#/$defs/timestamp"},

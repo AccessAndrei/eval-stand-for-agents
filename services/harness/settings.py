@@ -7,6 +7,7 @@ from pathlib import Path
 
 VERSION = "0.159.3"
 COMMIT = "01fc69f4026735edfdf6789820549727a4867b11"
+OWNER_ENV = "EVAL_STAND_ATTEMPT_OWNER"
 ROUTING_FILES = ("config.toml", "environments.toml", "models.json")
 
 
@@ -123,14 +124,8 @@ def sandbox_model(model: str) -> dict:
     }
 
 
-def bind_recovery_owner(home: Path, owner: dict[str, str]) -> None:
+def bind_recovery_owner(home: Path, nonce: str) -> None:
     """Явные markers relay, независимо от наследования окружения upstream."""
-    if set(owner) != {"EVAL_STAND_ATTEMPT_OWNER"}:
-        raise ValueError("invalid_recovery_owner")
     with (home / "environments.toml").open("a") as stream:
         stream.write("CODEX_HOME = " + json.dumps(str(home.absolute())) + "\n")
-        stream.write(
-            "EVAL_STAND_ATTEMPT_OWNER = "
-            + json.dumps(owner["EVAL_STAND_ATTEMPT_OWNER"])
-            + "\n"
-        )
+        stream.write(f"{OWNER_ENV} = {json.dumps(nonce)}\n")

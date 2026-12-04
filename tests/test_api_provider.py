@@ -11,9 +11,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from services.llm_proxy.app import create_app
 from services.llm_proxy.mock import encode_event
 from services.llm_proxy.profiles import Profile, ProfileError, load_profiles
-from services.llm_proxy.providers import ADAPTERS
-from services.llm_proxy.providers.base import UpstreamRequest
-from services.llm_proxy.providers.responses import ResponsesAdapter
 
 TOKEN = "management-test-token-not-secret-00000"
 KEY = "test-provider-key-not-a-real-secret"
@@ -206,35 +203,17 @@ def test_auth_failure_and_redirect_never_replay_or_leak(
     asyncio.run(scenario())
 
 
-def test_protocol_adapter_can_be_added_without_proxy_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class OtherAdapter(ResponsesAdapter):
-        def prepare(
-            self, profile: Profile, body: dict, run_id: str, key: str | None
-        ) -> UpstreamRequest:
-            standard = super().prepare(profile, body, run_id, key)
-            return UpstreamRequest(
-                profile.endpoint + "/generate", standard.headers, {"request": body}
-            )
-
-    monkeypatch.setitem(ADAPTERS, "course-protocol", OtherAdapter())
-
+def test_unknown_protocol_rejected_before_run_open(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async def upstream(request: web.Request) -> web.Response:
-            assert (await request.json())["request"]["model"] == "course-model-id"
-            return web.Response(body=completed(), content_type="text/event-stream")
-
-        source = web.Application()
-        source.router.add_post("/generate", upstream)
-        async with TestServer(source) as server:
-            path = profile_file(tmp_path, str(server.make_url("")), "course-protocol")
-            app = create_app(
-                path, tmp_path / "state", TOKEN, environ={"COURSE_KEY": KEY}
-            )
-            async with TestClient(TestServer(app)) as client:
-                response = await run_request(client)
-                assert response.status == 200
-                assert "response.completed" in await response.text()
+        path = profile_file(tmp_path, "https://example.test", "unsupported")
+        state = tmp_path / "state"
+        app = create_app(path, state, TOKEN, environ={"COURSE_KEY": KEY})
+        async with TestClient(TestServer(app)) as client:
+            preflight = await client.get("/v1/profiles/course-provider", headers=AUTH)
+            opened = await client.post("/v1/runs/attempt", headers=AUTH, json=RUN)
+            for response in (preflight, opened):
+                assert response.status == 422
+                assert await response.json() == {"error": "unsupported_protocol"}
+            assert not list(state.iterdir())
 
     asyncio.run(scenario())

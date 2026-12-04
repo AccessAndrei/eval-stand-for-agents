@@ -22,7 +22,7 @@ from typing import Any
 
 from client.session import ClientError, MountedClient
 from scripts import runtime_bench_worker as worker
-from scripts.configure_local import assignments
+from scripts.env_file import assignments
 from services.common.storage import atomic_json
 from services.sandbox_manager.config import AGENT_UID, OWNER, PREFIX, PYTHON
 
@@ -60,14 +60,15 @@ def filtered(*labels: str) -> list[str]:
     return [part for label in labels for part in ("--filter", f"label={label}")]
 
 
-def resources(project: str, session: str | None = None) -> tuple[list[str], list[str]]:
-    labels = [f"{PREFIX}.owner={OWNER}", f"{PREFIX}.project={project}"]
+def sandboxes(project: str, session: str | None = None) -> list[str]:
+    labels = [
+        f"{PREFIX}.owner={OWNER}",
+        f"{PREFIX}.project={project}",
+        f"{PREFIX}.role=sandbox",
+    ]
     if session is not None:
         labels.append(f"{PREFIX}.run={session}")
-    filters = filtered(*labels)
-    containers = docker("ps", "-aq", "--no-trunc", *filters).splitlines()
-    volumes = docker("volume", "ls", "-q", *filters).splitlines()
-    return containers, volumes
+    return docker("ps", "-aq", "--no-trunc", *filtered(*labels)).splitlines()
 
 
 def service_id(project: str, service: str) -> str:
@@ -125,16 +126,15 @@ async def mounted(
         elapsed = perf_counter_ns() - started
         if snapshot["state"] != "ready" or snapshot["mode"] != "rw":
             raise BenchmarkError("rw_mount_not_ready")
-        containers, volumes = await asyncio.to_thread(
-            resources, project, session.session_id
-        )
-        if len(containers) != 1 or len(volumes) != 1:
-            raise BenchmarkError("mounted_sandbox_or_workspace_not_found")
+        containers = await asyncio.to_thread(sandboxes, project, session.session_id)
+        if len(containers) != 1:
+            raise BenchmarkError("mounted_sandbox_not_found")
         yield session.session_id, containers[0], elapsed
     finally:
         close = await session.close()
-        remaining = await asyncio.to_thread(resources, project, session.session_id)
-        if not close.ok or any(remaining):
+        if not close.ok or await asyncio.to_thread(
+            sandboxes, project, session.session_id
+        ):
             raise BenchmarkError("mount_cleanup_unconfirmed")
 
 
@@ -215,7 +215,7 @@ async def run(args: argparse.Namespace, report: dict[str, Any]) -> None:
     client = MountedClient(
         f"http://127.0.0.1:{port}", settings.get("CLIENT_TOKEN", ""), timeout=95
     )
-    if any(resources(project)):
+    if sandboxes(project):
         raise BenchmarkError("project_has_active_or_unreleased_sandboxes")
     engine = json.loads(docker("info", "--format", "{{json .}}"))
     report["environment"] = {

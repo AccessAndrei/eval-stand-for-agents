@@ -25,9 +25,13 @@ def create_app(
     async def health(request: web.Request) -> web.Response:
         return web.json_response({"ready": True, "busy": bool(runs.active)})
 
+    async def prune_trace_reserves(_: web.Application) -> None:
+        runtime.trace.prune_orphans(mounted.root, runs.root)
+
     app.router.add_get("/health", health)
     app.add_routes(mounted.routes(runs))
     app.add_routes(runs.routes())
+    app.on_startup.append(prune_trace_reserves)
     app.on_startup.append(runs.recover)
     app.on_shutdown.append(runs.shutdown)
     return app
@@ -49,11 +53,8 @@ def main() -> None:
         provenance,
     )
     mounted = MountedSessions(
-        store,
-        runtime.manager,
+        runtime,
         Client(os.environ["BROKER_URL"], os.environ["BROKER_TOKEN"], project),
-        runtime.proxy,
-        project,
         int(os.environ.get("WORKSPACE_SSH_PORT", "2222")),
     )
     web.run_app(

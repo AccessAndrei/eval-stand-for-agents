@@ -39,7 +39,11 @@ CMD ["python", "-m", "services.llm_proxy.mock", "--host", "0.0.0.0", "--port", "
 
 FROM runtime AS workspace-broker
 USER 0:0
-RUN chown 0:0 /state
+RUN /usr/sbin/groupadd --gid 10002 workspace-broker \
+    && /usr/sbin/useradd --uid 10002 --gid 10002 --no-create-home --shell /usr/sbin/nologin workspace-broker \
+    && chown 10002:10002 /state \
+    && install -d -m 0700 -o 10002 -g 10002 /ipc
+USER 10002:10002
 CMD ["python", "-m", "services.workspace_broker.server"]
 
 FROM runtime AS harness
@@ -53,8 +57,6 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         fuse3=3.14.0-4 \
-        openssh-client=1:9.2p1-2+deb12u10 \
-        socat=1.7.4.4-2 \
         sshfs=3.7.3-1.2~deb12u1 \
         tini=0.19.0-1+b3 \
     && rm -rf /var/lib/apt/lists/* \

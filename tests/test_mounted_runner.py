@@ -58,7 +58,7 @@ def test_mounted_dataset_preserves_manifest_order(
     tmp_path: Path, ids: tuple[str, ...]
 ) -> None:
     entries = [task_files(tmp_path, task_id, {"data.txt": b"text"}) for task_id in ids]
-    tasks = load_dataset(manifest(tmp_path, entries), mounted=True)
+    tasks = load_dataset(manifest(tmp_path, entries))
     assert tuple(task.id for task in tasks) == ids
 
 
@@ -67,7 +67,7 @@ def test_mounted_dataset_checks_every_task_before_use(tmp_path: Path) -> None:
     broken = task_files(tmp_path, "own-search.1", {"text.txt": b"text"})
     (tmp_path / broken["directory"] / "check.py").unlink()
     with pytest.raises(CatalogError, match="check.py"):
-        load_dataset(manifest(tmp_path, [good, broken]), mounted=True)
+        load_dataset(manifest(tmp_path, [good, broken]))
 
 
 def test_repeated_task_alias_is_rejected_before_loading_fixtures(
@@ -76,7 +76,7 @@ def test_repeated_task_alias_is_rejected_before_loading_fixtures(
     entry = task_files(tmp_path, "B2.1", {"text.txt": b"text"})
     (tmp_path / entry["directory"] / "fixture" / "text.txt").unlink()
     with pytest.raises(CatalogError, match="повторяются"):
-        load_dataset(manifest(tmp_path, [entry] * 100), mounted=True)
+        load_dataset(manifest(tmp_path, [entry] * 100))
 
 
 def test_dataset_rejects_unrepresentable_empty_fixture_directory(
@@ -85,7 +85,7 @@ def test_dataset_rejects_unrepresentable_empty_fixture_directory(
     entry = task_files(tmp_path, "B2.1", {"text.txt": b"text"})
     (tmp_path / entry["directory"] / "fixture" / "windows\\backup").mkdir()
     with pytest.raises(CatalogError, match="Недопустимый путь фикстуры"):
-        load_dataset(manifest(tmp_path, [entry]), mounted=True)
+        load_dataset(manifest(tmp_path, [entry]))
 
 
 def test_mounted_dataset_rejects_answer_outside_export(tmp_path: Path) -> None:
@@ -95,7 +95,21 @@ def test_mounted_dataset_rejects_answer_outside_export(tmp_path: Path) -> None:
     description["answer_file"] = ".git/answer.txt"
     path.write_text(yaml.safe_dump(description), encoding="utf-8")
     with pytest.raises(CatalogError, match="недоступный путь ответа"):
-        load_dataset(manifest(tmp_path, [entry]), mounted=True)
+        load_dataset(manifest(tmp_path, [entry]))
+
+
+def test_mounted_dataset_rejects_task_outside_run_start_contract(
+    tmp_path: Path,
+) -> None:
+    entry = task_files(tmp_path, "B2.1", {"text.txt": b"text"})
+    path = tmp_path / entry["directory"] / "task.yaml"
+    description = yaml.safe_load(path.read_text(encoding="utf-8"))
+    description["timeout_s"] = 601
+    path.write_text(yaml.safe_dump(description), encoding="utf-8")
+    dataset = manifest(tmp_path, [entry])
+
+    with pytest.raises(CatalogError, match="B2.1 не соответствует схеме запуска v1"):
+        load_dataset(dataset)
 
 
 def test_fresh_local_fixture_preserves_binary_bytes_and_nested_tree(
@@ -108,7 +122,7 @@ def test_fresh_local_fixture_preserves_binary_bytes_and_nested_tree(
     empty = tmp_path / entry["directory"] / "fixture" / "empty"
     empty.mkdir()
     (tmp_path / entry["directory"] / "expected.txt").write_bytes(b"outside export")
-    (task,) = load_dataset(manifest(tmp_path, [entry]), mounted=True)
+    (task,) = load_dataset(manifest(tmp_path, [entry]))
     (empty.parent / "nested/input.csv").write_bytes(b"source changed after preflight")
 
     storage = Storage(tmp_path / "results", 8192)
@@ -141,12 +155,12 @@ def test_fixture_file_limit_applies_to_real_tree(tmp_path: Path) -> None:
     files = {f"src/{i}.txt": b"x" for i in range(257)}
     entry = task_files(tmp_path, "own-search.1", files)
     with pytest.raises(CatalogError, match="ограничение объёма"):
-        load_dataset(manifest(tmp_path, [entry]), mounted=True)
+        load_dataset(manifest(tmp_path, [entry]))
 
 
 def test_fixture_cannot_consume_more_than_attempt_reserve(tmp_path: Path) -> None:
     entry = task_files(tmp_path, "B2.1", {"nested/file": b"1234"})
-    (task,) = load_dataset(manifest(tmp_path, [entry]), mounted=True)
+    (task,) = load_dataset(manifest(tmp_path, [entry]))
     storage = Storage(tmp_path / "results", 32)
     reserve = storage.reserve("run-1", 3)
     destination = storage.root / "work"
@@ -160,7 +174,7 @@ def test_interrupted_fixture_copy_removes_partial_tree_and_restores_reserve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entry = task_files(tmp_path, "B2.1", {"nested/file": b"1234"})
-    (task,) = load_dataset(manifest(tmp_path, [entry]), mounted=True)
+    (task,) = load_dataset(manifest(tmp_path, [entry]))
     storage = Storage(tmp_path / "results", 32)
     reserve = storage.reserve("run-1", 12)
     destination = storage.root / "work"

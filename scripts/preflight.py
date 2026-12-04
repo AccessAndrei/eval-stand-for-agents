@@ -12,14 +12,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from scripts.build_codex import COMMIT, IMAGE, VERSION
-from scripts.configure_local import assignments
+from scripts.env_file import assignments
 from services.common.storage import atomic_json
 from services.sandbox_manager.capacity import DOCKER_MIN_FREE_BYTES
 
 PROJECT_BUILDER = "eval-stand-compose"
-DOCKER_DESKTOP_DISK = Path(
-    "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
-)
 PROBE_BASE = (
     "python:3.13.2-slim-bookworm@"
     "sha256:6b3223eb4d93718828223966ad316909c39813dee3ee9395204940500792b740"
@@ -139,11 +136,9 @@ def host_usage(checkout: Path, results: Path) -> int:
 
 
 def storage_report(
-    info: dict,
     *,
     before_build: bool,
     builder: str = PROJECT_BUILDER,
-    desktop_disk_image: Path | None = None,
 ) -> dict:
     checkout = Path.cwd()
     dotenv = checkout / ".env"
@@ -209,23 +204,6 @@ def storage_report(
         "engine_default_build_cache_bytes": usage["BuildCacheUsage"]["TotalSize"],
     }
     docker_free = [filesystem["free_bytes"] for filesystem in filesystems.values()]
-    if info["OperatingSystem"] == "Docker Desktop":
-        image_path = (
-            desktop_disk_image
-            or Path(
-                os.environ.get(
-                    "DOCKER_DISK_IMAGE", str(Path.home() / DOCKER_DESKTOP_DISK)
-                )
-            )
-        ).expanduser()
-        image = image_path.stat()
-        backing_free = shutil.disk_usage(image_path).free
-        report.update(
-            desktop_image_capacity_bytes=image.st_size,
-            desktop_image_allocated_bytes=image.st_blocks * 512,
-            desktop_backing_free_bytes=backing_free,
-        )
-        docker_free.append(backing_free)
     least_free = min(host_checkout, host_results, *docker_free)
     ready = least_free > 0 and least_free >= minimum
     report.update(
@@ -241,7 +219,6 @@ def inspect(
     *,
     before_build: bool = False,
     builder: str = PROJECT_BUILDER,
-    desktop_disk_image: Path | None = None,
 ) -> dict:
     reply = subprocess.run(
         ["docker", "info", "--format", "{{json .}}"],
@@ -269,12 +246,7 @@ def inspect(
             and labels.get("org.eval-stand.codex-version") == VERSION
         )
     storage = (
-        storage_report(
-            info,
-            before_build=before_build,
-            builder=builder,
-            desktop_disk_image=desktop_disk_image,
-        )
+        storage_report(before_build=before_build, builder=builder)
         if before_build or source_ready
         else None
     )
@@ -291,7 +263,6 @@ def inspect(
         "ceilings": {
             "cpu": 1,
             "memory_bytes": 8_000_000_000,
-            "docker_disk_setting_gb": 32,
         },
         "source_commit": COMMIT,
         "rust_toolchain": "1.95.0",
@@ -314,26 +285,15 @@ def main() -> int:
         help=f"Имя выделенного BuildKit, по умолчанию {PROJECT_BUILDER}",
     )
     parser.add_argument(
-        "--desktop-disk-image",
-        type=Path,
-        help="Путь к Docker.raw, если файл перенесён из стандартной папки Docker Desktop",
-    )
-    parser.add_argument(
         "--before-build",
         action="store_true",
         help="Проверить ресурсы перед сборкой образа Codex через Compose",
-    )
-    parser.add_argument(
-        "--shared-cpu",
-        action="store_true",
-        help="Флаг для совместимости. Проверка всегда требует ровно один CPU Docker",
     )
     args = parser.parse_args()
     try:
         report = inspect(
             before_build=args.before_build,
             builder=args.builder,
-            desktop_disk_image=args.desktop_disk_image,
         )
     except (
         OSError,

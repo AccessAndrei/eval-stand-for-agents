@@ -6,17 +6,21 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from contracts import validate
+from contracts import ContractError
 from contracts.mounted import validate_mounted
+from contracts.validation import validate_provider_snapshot
 from services.common.storage import StorageBudgetExceeded, encode, sync_directory
 
 from .clients import RemoteError
@@ -37,6 +41,9 @@ COMMAND_FIELDS = (
     "source",
 )
 MIN_FINAL_RESERVE = 256 * 1024
+RUN_RESERVE_NAME = re.compile(
+    r"mount-v1-([0-9a-f]{32})-([0-9a-f]{32})(-status)?\.reserve"
+)
 MAX_EVENTS = 128
 MAX_RECENT_RUNS = 16
 RUN_STOP_TIMEOUT = 50
@@ -58,6 +65,7 @@ class EventLog:
     seen: set[tuple] = field(default_factory=set)
     seq: int = 0
     save_cursor: Callable[[int], None] | None = None
+    trace_tools: Callable[[list[dict]], None] | None = None
 
     def publish(self, kind: str, **data: Any) -> None:
         if kind != "result" and self.save_cursor is not None:
@@ -72,6 +80,7 @@ class EventLog:
             if key not in self.seen and isinstance(text, str):
                 self.seen.add(key)
                 self.publish("message", text=text[:4096])
+        new_tools = []
         for event in command_events(snapshot):
             key = ("tool", event.get("item_id"), event.get("type"), event.get("phase"))
             if key not in self.seen and event.get("type") in {
@@ -80,6 +89,9 @@ class EventLog:
             }:
                 self.seen.add(key)
                 self.publish("tool", tool=event)
+                new_tools.append(event)
+        if new_tools and self.trace_tools is not None:
+            self.trace_tools(new_tools)
 
 
 class MountedRuns:
@@ -88,17 +100,20 @@ class MountedRuns:
         self.sessions = sessions
         self.root = runtime.store.path / ".mounted-runs"
         self.root.mkdir(exist_ok=True, mode=0o700)
+        if self.root.is_symlink():
+            raise OSError("Каталог запусков должен находиться в томе Gateway")
         sync_directory(self.root.parent)
         self.logs: OrderedDict[tuple[str, str], EventLog] = OrderedDict()
         self.active: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self.cancelled: set[tuple[str, str]] = set()
-        self.mount_losses: set[tuple[str, str]] = set()
+        # Значение показывает, инициировала ли потеря монтирования отмену.
+        self.mount_losses: dict[tuple[str, str], bool] = {}
         self.unsafe_sessions: dict[str, str | None] = {}
 
     def workspace_lost(self, session_id: str) -> None:
         if active := self.active.get(session_id):
             key = (session_id, active[0])
-            self.mount_losses.add(key)
+            self.mount_losses.setdefault(key, key not in self.cancelled)
             self.cancelled.add(key)
 
     async def stop_session(self, session_id: str) -> bool:
@@ -139,7 +154,7 @@ class MountedRuns:
         ):
             raise web.HTTPConflict(text="previous_run_unconfirmed")
 
-    async def dispose_context(self, session_id: str) -> None:
+    async def dispose_context(self, session_id: str) -> bool:
         context_present = False
         closed = True
         for previous in self._session_runs(session_id):
@@ -149,15 +164,16 @@ class MountedRuns:
                 await self._close_proxy(previous, closure)
                 closed = closed and closure["proxy_closed"]
         if not context_present:
-            return
+            return True
         reply = await self.runtime.harness.request(
             "DELETE", f"/v1/sessions/{session_id}", timeout=10
         )
         if not closed or reply.get("cleanup_status") != "success":
-            raise RemoteError(502, "run_resources_unconfirmed")
+            return False
         for key in tuple(self.logs):
             if key[0] == session_id:
                 del self.logs[key]
+        return True
 
     def _receipt(self, session_id: str, run_id: str) -> dict | None:
         directory = self.root / run_id
@@ -189,6 +205,81 @@ class MountedRuns:
             {"last_seq": seq},
         )
 
+    def _trace(
+        self,
+        record: dict,
+        operation: str,
+        *,
+        outcome: str,
+        started: float | None = None,
+        tokens: dict | None = None,
+    ) -> None:
+        self.runtime.trace.record(
+            record["session_id"],
+            operation,
+            run_id=record["run_id"],
+            task_id=record.get("task_id"),
+            started=started,
+            outcome=outcome,
+            tokens=tokens,
+        )
+
+    @contextmanager
+    def _trace_start(self, record: dict, operation: str) -> Iterator[None]:
+        started = time.monotonic()
+        outcome = "failed"
+        try:
+            yield
+        except TimeoutError:
+            outcome = "timeout"
+            raise
+        except RemoteError as error:
+            if error.status == 507:
+                outcome = "storage_budget_exceeded"
+            raise
+        else:
+            outcome = "success"
+        finally:
+            self._trace(record, operation, started=started, outcome=outcome)
+
+    def _trace_tools(
+        self,
+        record: dict,
+        events: list[dict],
+        tool_starts: dict[tuple[str, str], float],
+    ) -> None:
+        outcomes = []
+        observed_at = time.monotonic()
+        for event in events:
+            tool_id = event.get("item_id")
+            if not isinstance(tool_id, str) or not tool_id:
+                continue
+            command = event["type"] == "commandExecution"
+            operation = "tool_command" if command else "tool_file_change"
+            key = (operation, tool_id)
+            phase = event.get("phase")
+            if phase == "started":
+                tool_starts[key] = observed_at
+                outcomes.append((operation, "started", tool_id, None))
+                continue
+            if phase != "completed":
+                continue
+            started = tool_starts.pop(key, None)
+            if not command:
+                outcome = "completed"
+            elif type(exit_code := event.get("exit_code")) is not int:
+                outcome = "unknown"
+            else:
+                outcome = "success" if exit_code == 0 else "command_error"
+            duration_start = started if started != observed_at else None
+            outcomes.append((operation, outcome, tool_id, duration_start))
+        self.runtime.trace.record_tools(
+            record["session_id"],
+            run_id=record["run_id"],
+            task_id=record["task_id"],
+            outcomes=outcomes,
+        )
+
     def _open(self, session: MountedSession, body: dict, fingerprint: str) -> dict:
         session_id, run_id = session.session_id, body["run_id"]
         disk = self.runtime.store.disk
@@ -201,6 +292,8 @@ class MountedRuns:
         path = directory / "receipt.json"
         try:
             final = disk.reserve(key, MIN_FINAL_RESERVE)
+            self.runtime.trace.reserve(session_id, run_id)
+            sync_directory(disk.root)
             directory.mkdir(mode=0o700)
             sync_directory(self.root)
             receipt = {
@@ -210,6 +303,7 @@ class MountedRuns:
                 "task_id": body.get("task_id"),
                 "started_at": now(),
                 "profile": session.profile,
+                "profile_snapshot": dict(session.profile_snapshot),
                 "handle": session.manager_handle,
                 "proxy_ref": secrets.token_hex(24),
                 "fingerprint": fingerprint,
@@ -217,22 +311,24 @@ class MountedRuns:
             }
             disk.write_reserved(reserve, path, receipt)
         except (OSError, StorageBudgetExceeded):
-            if final is not None and not path.exists():
-                final.unlink(missing_ok=True)
-            if directory.exists() and not path.exists():
-                (directory / "receipt.json.pending").unlink(missing_ok=True)
-                directory.rmdir()
-            raise
-        finally:
+            if not path.exists():
+                if directory.exists():
+                    (directory / "receipt.json.pending").unlink(missing_ok=True)
+                    directory.rmdir()
+                    sync_directory(self.root)
+                self.runtime.trace.release(session_id, run_id)
+                if final is not None:
+                    final.unlink(missing_ok=True)
             reserve.unlink(missing_ok=True)
+            raise
+        reserve.unlink(missing_ok=True)
         return {**receipt, "result": None}
 
     async def start(self, request: web.Request) -> web.Response:
+        started = time.monotonic()
         async with self.sessions.locked(request) as session:
             body = await request.json()
             validate_mounted("run_start", body)
-            if body.get("task_id") is not None:
-                validate("task_id", body["task_id"])
             if not body["prompt"].strip():
                 raise web.HTTPBadRequest(text="empty_prompt")
             fingerprint = hashlib.sha256(encode(body)).hexdigest()
@@ -247,21 +343,30 @@ class MountedRuns:
             self.ensure_no_active_run(session.session_id)
             self._require_prior_clearance(session.session_id)
             try:
+                validate_provider_snapshot(session.profile_snapshot, session.profile)
+            except ContractError:
+                return web.json_response(
+                    {"version": "v1", "error": "profile_incompatible"}, status=409
+                )
+            try:
                 record = self._open(session, body, fingerprint)
             except StorageBudgetExceeded:
                 return web.json_response(
                     {"error": "storage_budget_exceeded"}, status=507
                 )
-            queue = EventLog(save_cursor=lambda seq: self._save_cursor(record, seq))
+            self._trace(record, "run_start", started=started, outcome="started")
+            tool_starts: dict[tuple[str, str], float] = {}
+            queue = EventLog(
+                save_cursor=lambda seq: self._save_cursor(record, seq),
+                trace_tools=lambda tools: self._trace_tools(record, tools, tool_starts),
+            )
             self.logs[(session.session_id, run_id)] = queue
             if len(self.logs) > MAX_RECENT_RUNS:
                 for key in tuple(self.logs):
                     if key[0] not in self.active and key[1] != run_id:
                         del self.logs[key]
                         break
-            task = asyncio.create_task(
-                self._execute(record, body, session.profile_snapshot, queue)
-            )
+            task = asyncio.create_task(self._execute(record, body, queue))
             self.active[session.session_id] = (run_id, task)
             task.add_done_callback(
                 lambda completed: self._finish_task(session.session_id, completed)
@@ -290,9 +395,11 @@ class MountedRuns:
         return web.json_response(self._public(record))
 
     async def cancel(self, request: web.Request) -> web.Response:
+        started = time.monotonic()
         key, record = self._known(request)
-        if record["result"] is None:
+        if record["result"] is None and key not in self.cancelled:
             self.cancelled.add(key)
+            self._trace(record, "run_cancel", started=started, outcome="started")
         return web.json_response(self._public(record))
 
     def _events_after(
@@ -349,9 +456,7 @@ class MountedRuns:
             pass
         return stream
 
-    async def _execute(
-        self, record: dict, request: dict, pinned_profile: dict, queue: EventLog
-    ) -> None:
+    async def _execute(self, record: dict, request: dict, queue: EventLog) -> None:
         key = (record["session_id"], record["run_id"])
         runtime = self.runtime
         proxy_path = f"/v1/runs/{record['proxy_ref']}"
@@ -369,28 +474,21 @@ class MountedRuns:
         manager_requested = False
         proxy_requested = False
         native: dict = {}
+        no_harness = {"harness_released": True, "native_continuation_safe": True}
+        no_writers = {"collection_status": "complete", "writers_stopped": True}
         try:
             if key in self.cancelled:
-                result.update(
-                    execution_status="cancelled",
-                    collection_status="complete",
-                    writers_stopped=True,
-                    harness_released=True,
-                    native_continuation_safe=True,
-                )
+                result.update(execution_status="cancelled", **no_harness, **no_writers)
                 return
             manager_requested = True
-            await runtime.manager.request(
-                "POST",
-                manager_path + "/runs",
-                {**control, "timeout_s": request["timeout_s"]},
-            )
-            if key in self.cancelled:
-                result.update(
-                    execution_status="cancelled",
-                    harness_released=True,
-                    native_continuation_safe=True,
+            with self._trace_start(record, "sandbox_reserve"):
+                await runtime.manager.request(
+                    "POST",
+                    manager_path + "/runs",
+                    {**control, "timeout_s": request["timeout_s"]},
                 )
+            if key in self.cancelled:
+                result.update(execution_status="cancelled", **no_harness)
                 return
             stage = "provider"
             proxy_requested = True
@@ -398,18 +496,16 @@ class MountedRuns:
                 "POST", proxy_path, {**identity, "provider_profile": record["profile"]}
             )
             self._check_binding(identity, grant)
-            snapshot = grant["provider_snapshot"]
-            if not isinstance(snapshot, dict) or any(
-                snapshot.get(name) != value for name, value in pinned_profile.items()
+            if (
+                grant.get("provider_snapshot") != record["profile_snapshot"]
+                or grant.get("model") != result["model"]
             ):
                 raise RemoteError(409, "profile_changed")
-            result.update(model=grant["model"], provider_snapshot=snapshot)
             if key in self.cancelled:
-                result["execution_status"] = "cancelled"
-                result["harness_released"] = True
-                result["native_continuation_safe"] = True
-            else:
-                stage = "execution"
+                result.update(execution_status="cancelled", **no_harness)
+                return
+            stage = "execution"
+            with self._trace_start(record, "harness_start"):
                 await runtime.harness.request(
                     "POST",
                     "/v1/runs",
@@ -423,19 +519,17 @@ class MountedRuns:
                         "handle": record["handle"],
                         "proxy_url": runtime.proxy.url + proxy_path,
                         "inference_token": grant["inference_token"],
-                        "model": grant["model"],
+                        "model": result["model"],
                     },
                 )
-                native = await self._wait(
-                    harness_path, key, request["timeout_s"] + 90, queue
-                )
-                result["execution_status"] = native["execution_status"]
-                result["harness_released"] = native.get("released") is True
-                result["native_continuation_safe"] = (
-                    native.get("continuation_safe") is True
-                )
-                if not result["harness_released"]:
-                    runtime.error(result, "execution", "relay_shutdown_unconfirmed")
+            native = await self._wait(
+                harness_path, key, request["timeout_s"] + 90, queue
+            )
+            result["execution_status"] = native["execution_status"]
+            result["harness_released"] = native.get("released") is True
+            result["native_continuation_safe"] = native.get("continuation_safe") is True
+            if not result["harness_released"]:
+                runtime.error(result, "execution", "relay_shutdown_unconfirmed")
         except IO_ERRORS as error:
             if (
                 stage == "sandbox"
@@ -445,21 +539,18 @@ class MountedRuns:
                 manager_requested = False
                 result.update(
                     execution_status="storage_budget_exceeded",
-                    collection_status="complete",
-                    writers_stopped=True,
-                    harness_released=True,
-                    native_continuation_safe=True,
+                    **no_harness,
+                    **no_writers,
                 )
                 return
-            code = (
-                "timeout"
-                if isinstance(error, TimeoutError)
-                else {
-                    "provider": "provider_error",
-                    "sandbox": "sandbox_error",
-                    "execution": "transport_error",
-                }[stage]
-            )
+            if isinstance(error, TimeoutError):
+                code = "timeout"
+            elif stage == "provider":
+                code = "provider_error"
+            elif stage == "sandbox" and isinstance(error, RemoteError):
+                code = "sandbox_error"
+            else:
+                code = "transport_error"
             result["execution_status"] = code
             runtime.error(result, stage, code)
             if isinstance(error, RemoteError) and error.code != code:
@@ -478,16 +569,15 @@ class MountedRuns:
                 await self._close_proxy(record, result)
             else:
                 result["proxy_closed"] = True
-            mount_lost = key in self.mount_losses or any(
+            collection_reported_loss = any(
                 error["code"] == "workspace_mount_lost" for error in result["errors"]
             )
-            if mount_lost:
-                result["execution_status"] = "transport_error"
+            mount_cancelled = self.mount_losses.get(key)
+            if mount_cancelled is not None or collection_reported_loss:
                 result["collection_status"] = "incomplete"
-                if not any(
-                    error["code"] == "workspace_mount_lost"
-                    for error in result["errors"]
-                ):
+                if mount_cancelled and result["execution_status"] == "cancelled":
+                    result["execution_status"] = "transport_error"
+                if not collection_reported_loss:
                     runtime.error(result, "collection", "workspace_mount_lost")
             if native:
                 result["evidence"] = {
@@ -524,7 +614,7 @@ class MountedRuns:
             self._finish(record, result, time.monotonic() - started, queue)
             self._track_unsafe_result(result)
             self.cancelled.discard(key)
-            self.mount_losses.discard(key)
+            self.mount_losses.pop(key, None)
 
     def _track_unsafe_result(self, result: dict) -> None:
         if result.get("continuation_ready") is not True:
@@ -541,13 +631,14 @@ class MountedRuns:
         return {key: record[key] for key in ("version", "session_id", "run_id")}
 
     def _result(self, record: dict) -> dict:
+        snapshot = record.get("profile_snapshot")
         return {
             **self._identity(record),
             "trace_id": record["run_id"],
             "task_id": record["task_id"],
             "provider_profile": record["profile"],
-            "model": None,
-            "provider_snapshot": None,
+            "model": snapshot["model"] if snapshot is not None else None,
+            "provider_snapshot": snapshot,
             "execution_status": "interrupted",
             "collection_status": "not_started",
             "writers_stopped": False,
@@ -560,16 +651,20 @@ class MountedRuns:
             else "not_required",
             "evidence": None,
             "errors": [],
-            "tokens": self.runtime.unknown_tokens({}, "not_started"),
+            "tokens": self.runtime.unknown_tokens(
+                {"provider_snapshot": snapshot}, "not_started"
+            ),
             "provenance": self.runtime.provenance,
             "started_at": record.get("started_at", now()),
         }
 
     async def _collect(self, record: dict, result: dict) -> None:
+        started = time.monotonic()
         identity = self._identity(record)
         handle = record["handle"]
         control = {**identity, "project_id": self.runtime.project_id, "handle": handle}
         result["collection_status"] = "incomplete"
+        outcome = "incomplete"
         try:
             collection = await self.runtime.manager.request(
                 "POST", f"/v1/environments/{handle}/collect", control, 55
@@ -581,6 +676,7 @@ class MountedRuns:
                 writers_stopped=collection["writers_stopped"],
                 collection_status=collection["collection_status"],
             )
+            outcome = collection["collection_status"]
             for error in collection["errors"]:
                 code = error.get("code")
                 if code in {"transport_error", "timeout"}:
@@ -589,10 +685,15 @@ class MountedRuns:
                     self.runtime.error(result, "execution", code)
                 elif code in {"workspace_mount_lost", "writers_unconfirmed"}:
                     self.runtime.error(result, "collection", code)
-        except IO_ERRORS:
+        except IO_ERRORS as error:
+            if isinstance(error, TimeoutError):
+                outcome = "timeout"
             self.runtime.error(result, "collection", "collection_unconfirmed")
+        finally:
+            self._trace(record, "sandbox_collect", started=started, outcome=outcome)
 
     async def _close_proxy(self, record: dict, result: dict) -> None:
+        started = time.monotonic()
         try:
             tokens = await self.runtime.proxy.request(
                 "POST", f"/v1/runs/{record['proxy_ref']}/close", timeout=15
@@ -601,6 +702,9 @@ class MountedRuns:
             if tokens["closed"] is not True:
                 raise ValueError("proxy_close_unconfirmed")
             result["proxy_closed"] = True
+            snapshot = record.get("profile_snapshot")
+            if snapshot is not None and tokens.get("provider_snapshot") != snapshot:
+                raise ValueError("proxy_profile_mismatch")
             result["tokens"] = tokens["tokens"]
             observed_model = tokens.get("observed_model")
             if observed_model is not None:
@@ -620,7 +724,20 @@ class MountedRuns:
             if isinstance(error, RemoteError) and error.code == "proxy_ref_fenced":
                 result["proxy_closed"] = True
             else:
+                result["tokens"] = self.runtime.unknown_tokens(
+                    result, "token_accounting_unavailable"
+                )
                 self.runtime.error(result, "provider", "token_accounting_unavailable")
+        finally:
+            usage = result.get("tokens")
+            known = isinstance(usage, dict) and type(usage.get("actual")) is int
+            self._trace(
+                record,
+                "llm_usage",
+                started=started,
+                outcome="complete" if known else "unknown",
+                tokens=usage if isinstance(usage, dict) else None,
+            )
 
     @staticmethod
     def _check_binding(identity: dict, status: dict) -> None:
@@ -637,15 +754,62 @@ class MountedRuns:
             self.root / record["run_id"] / "result.json",
             result,
         )
+        queue.trace_tools = None
         queue.publish("result", result=result)
+        self._trace_result(result)
+
+    def _trace_result(self, result: dict) -> None:
+        if self.runtime.trace.record_result(result):
+            self.runtime.trace.release(result["session_id"], result["run_id"])
+
+    def _prune_unaccepted_runs(self) -> None:
+        """Перед приёмом запросов удаляет только временное состояние без квитанции."""
+        disk = self.runtime.store.disk
+        with disk.locked():
+            candidates: dict[str, list[Path]] = {}
+            for reserve in disk.root.glob("mount-v1-*.reserve"):
+                match = RUN_RESERVE_NAME.fullmatch(reserve.name)
+                if match is not None and not reserve.is_symlink() and reserve.is_file():
+                    candidates.setdefault(match[2], []).append(reserve)
+
+            changed = False
+            for run_id, reserves in candidates.items():
+                directory = self.root / run_id
+                if directory.is_symlink():
+                    continue
+                if directory.exists():
+                    if not directory.is_dir():
+                        continue
+                    pending = directory / "receipt.json.pending"
+                    entries = list(directory.iterdir())
+                    if entries and (
+                        entries != [pending]
+                        or pending.is_symlink()
+                        or not pending.is_file()
+                    ):
+                        continue
+                    if entries:
+                        pending.unlink()
+                    directory.rmdir()
+                # Отсутствие каталога тоже нужно закрепить перед удалением резервов.
+                sync_directory(self.root)
+                for reserve in reserves:
+                    reserve.unlink()
+                changed = True
+            if changed:
+                sync_directory(disk.root)
 
     async def recover(self, _: web.Application) -> None:
+        self._prune_unaccepted_runs()
         pending = []
         for path in sorted(self.root.glob("*/receipt.json")):
             record = json.loads(path.read_text())
+            self._release_status_reserve(path, record)
             terminal = path.parent / "result.json"
             if terminal.exists():
-                self._track_unsafe_result(json.loads(terminal.read_text()))
+                result = json.loads(terminal.read_text())
+                self._track_unsafe_result(result)
+                self._trace_result(result)
             else:
                 pending.append(record)
         async with asyncio.timeout(90):
@@ -655,6 +819,29 @@ class MountedRuns:
         for result in results:
             self._track_unsafe_result(result)
         self.sessions.start_watch(self)
+
+    def _release_status_reserve(self, path: Path, record: dict) -> None:
+        # После записи квитанции этот временный резерв больше не используется.
+        if path.is_symlink() or path.parent.is_symlink():
+            return
+        final_name = record.get("reserve")
+        match = (
+            RUN_RESERVE_NAME.fullmatch(final_name)
+            if isinstance(final_name, str)
+            else None
+        )
+        if (
+            match is None
+            or match.groups() != (record.get("session_id"), path.parent.name, None)
+            or record.get("run_id") != path.parent.name
+        ):
+            return
+        disk = self.runtime.store.disk
+        reserve = disk.root / f"{final_name.removesuffix('.reserve')}-status.reserve"
+        with disk.locked():
+            if not reserve.is_symlink() and reserve.is_file():
+                reserve.unlink()
+                sync_directory(disk.root)
 
     async def _interrupt(self, record: dict) -> dict:
         started = time.monotonic()

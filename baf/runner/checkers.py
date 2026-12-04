@@ -65,13 +65,10 @@ def run_checker(
     workdir: Path,
     *,
     run_id: str,
-    collection_status: str,
     evidence: dict | None = None,
     timeout_s: float = 90,
 ) -> dict:
-    """Проверять лишь полную копию; не путать технический пропуск с неверным ответом."""
-    if collection_status != "complete":
-        return _outcome("not_run_collection_failed", "Сбор файлов неполон")
+    """Запустить доверенный чекер после подтверждения файлов в раннере."""
     if task.evidence_required:
         proof = validate_evidence(
             evidence, run_id=run_id, input_manifest=task.input_manifest

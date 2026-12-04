@@ -4,8 +4,6 @@ from pathlib import Path
 from baf.runner.python_grader import check_function, run_unittest
 from baf.runner.task_checks import check_artifacts, emit
 
-EMPTY_BUCKETS = "def bucketize(values, width):\n    return {}\n"
-
 if __name__ == "__main__":
     workdir = Path(sys.argv[1])
     result = check_artifacts(workdir, Path(__file__).parent)
@@ -22,6 +20,6 @@ if __name__ == "__main__":
             "buckets",
             "test_buckets",
             min_tests=3,
-            failing_module_source=EMPTY_BUCKETS,
+            check_bucket_inputs=True,
         )
     emit(result)

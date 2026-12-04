@@ -98,6 +98,7 @@ class _Tree:
         self.spend_write = spend_write
         self.live = True
         self.uncertain = False
+        self.partial_write = False
 
     def require_live(self) -> None:
         if not self.live:
@@ -346,9 +347,11 @@ class _ExportSFTP(asyncssh.SFTPServer):
                 if file.append
                 else os.pwrite(file.fd, data, offset)
             )
-        if count != len(data):
-            self._tree.uncertain = True
-            raise asyncssh.SFTPFailure("Неполная запись в файл")
+            if count != len(data):
+                self._tree.uncertain = True
+                if 0 < count < len(data):
+                    self._tree.partial_write = True
+                raise asyncssh.SFTPFailure("Неполная запись в файл")
         return count
 
     def close(self, file_obj: object) -> None:
@@ -567,7 +570,7 @@ class _Auth(asyncssh.SSHServer):
     def validate_public_key(self, username: str, key: asyncssh.SSHKey) -> bool:
         return (
             not self._export._revoked
-            and username == "export"
+            and username == "workspace"
             and key.public_data == self._key.public_data
         )
 
@@ -601,8 +604,6 @@ class WorkspaceExport:
         if () in self._protected:
             raise ValueError("Для защиты всей папки используйте режим ro")
         self._host_key = asyncssh.generate_private_key("ssh-ed25519")
-        self._listener: asyncssh.SSHAcceptor | None = None
-        self._startup: asyncio.Future[asyncssh.SSHAcceptor] | None = None
         self._connections: set[asyncssh.SSHServerConnection] = set()
         self._sessions: set[_ExportSFTP] = set()
         self._tree: _Tree | None = None
@@ -615,8 +616,8 @@ class WorkspaceExport:
         return self._host_key.export_public_key().decode("ascii").strip()
 
     @property
-    def port(self) -> int | None:
-        return self._listener.get_port() if self._listener is not None else None
+    def partial_write(self) -> bool:
+        return self._tree is not None and self._tree.partial_write
 
     def _sftp(self, channel: asyncssh.SSHServerChannel) -> _ExportSFTP:
         if self._revoked:
@@ -625,24 +626,24 @@ class WorkspaceExport:
         self._sessions.add(session)
         return session
 
-    @staticmethod
-    def _close_canceled_listener(task: asyncio.Future[asyncssh.SSHAcceptor]) -> None:
-        if not task.cancelled() and task.exception() is None:
-            task.result().close()
-
-    async def start(self, export_client_key: str) -> int:
+    async def connect(
+        self, host: str, port: int, key: asyncssh.SSHKey, *, timeout: float
+    ) -> asyncssh.SSHServerConnection:
         async with self._lock:
-            if self._revoked or self._listener is not None:
+            if self._revoked or self._tree is not None:
                 raise RuntimeError("Экспорт уже запущен или закрыт")
-            key = asyncssh.import_public_key(export_client_key)
             if key.get_algorithm() != "ssh-ed25519":
                 raise ValueError("Ожидается ключ ssh-ed25519")
-            root = self._root.resolve(strict=True)
-            if any(
-                _hidden(os.fsencode(part)) for part in (*self._root.parts, *root.parts)
-            ):
-                raise ValueError("Каталоги .git исключены из экспорта")
-            descriptor = os.open(root, _DIR_FLAGS)
+            try:
+                root = self._root.resolve(strict=True)
+                if any(
+                    _hidden(os.fsencode(part))
+                    for part in (*self._root.parts, *root.parts)
+                ):
+                    raise ValueError("Каталоги .git исключены из экспорта")
+                descriptor = os.open(root, _DIR_FLAGS)
+            except OSError as error:
+                raise ValueError("Рабочая папка недоступна") from error
             try:
                 self._tree = _Tree(
                     descriptor,
@@ -652,36 +653,47 @@ class WorkspaceExport:
                     self._protected,
                     self._spend_write,
                 )
-
-                startup = asyncio.ensure_future(
-                    asyncssh.create_server(
-                        lambda: _Auth(self, key),
-                        "127.0.0.1",
-                        0,
-                        config=None,
-                        server_host_keys=[self._host_key],
-                        sftp_factory=self._sftp,
-                        sftp_version=3,
-                        login_timeout=8,
-                    )
+            except BaseException:
+                os.close(descriptor)
+                raise
+            auth = _Auth(self, key)
+            try:
+                return await asyncssh.connect_reverse(
+                    host,
+                    port,
+                    config=None,
+                    server_factory=lambda: auth,
+                    server_host_keys=[self._host_key],
+                    authorized_client_keys=None,
+                    x509_trusted_certs=None,
+                    sftp_factory=self._sftp,
+                    sftp_version=3,
+                    host_based_auth=False,
+                    public_key_auth=True,
+                    kbdint_auth=False,
+                    password_auth=False,
+                    gss_kex=False,
+                    gss_auth=False,
+                    allow_pty=False,
+                    agent_forwarding=False,
+                    connect_timeout=timeout,
+                    login_timeout=timeout,
+                    keepalive_interval=5,
+                    keepalive_count_max=3,
                 )
-                try:
-                    self._listener = await asyncio.shield(startup)
-                except asyncio.CancelledError:
-                    # bind может уже состояться к моменту отмены ожидания.
+            except BaseException as error:
+                self._tree.live = False
+                if (
+                    isinstance(error, ConnectionRefusedError)
+                    and auth._connection is None
+                ):
+                    os.close(descriptor)
+                    self._tree = None
+                else:
                     self._revoked = True
-                    self._startup = startup
-                    startup.add_done_callback(self._close_canceled_listener)
                     for connection in tuple(self._connections):
                         connection.abort()
-                    raise
-            except BaseException:
-                if self._tree is not None:
-                    self._tree.live = False
-                os.close(descriptor)
-                self._tree = None
                 raise
-            return self._listener.get_port()
 
     async def close(self, timeout: float = 5.0) -> bool:
         """Отзывает доступ и подтверждает завершение операций экспорта."""
@@ -692,10 +704,6 @@ class WorkspaceExport:
             tree = self._tree
             if tree is not None:
                 tree.live = False
-            listener = self._listener
-            self._listener = None
-            if listener is not None:
-                listener.close()
             for session in tuple(self._sessions):
                 session.revoke_files()
             connections = tuple(self._connections)
@@ -704,16 +712,6 @@ class WorkspaceExport:
             drained = False
             try:
                 async with asyncio.timeout(timeout):
-                    if listener is not None:
-                        await listener.wait_closed()
-                    if self._startup is not None:
-                        startup = self._startup
-                        await asyncio.wait((startup,))
-                        if not startup.cancelled() and startup.exception() is None:
-                            acceptor = startup.result()
-                            acceptor.close()
-                            await acceptor.wait_closed()
-                        self._startup = None
                     await asyncio.gather(*(conn.wait_closed() for conn in connections))
                     for session in tuple(self._sessions):
                         await session.exit()

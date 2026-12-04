@@ -11,10 +11,12 @@ import pytest
 from aiohttp import ServerDisconnectedError, web
 from aiohttp.test_utils import TestClient, TestServer
 
+from contracts.mounted import validate_mounted
 from services.gateway import sessions as gateway_sessions
 from services.gateway.clients import RemoteError
 from services.gateway.runtime import Runtime
 from services.gateway.server import create_app
+from services.gateway.session_trace import RESERVE_PREFIX, SessionTrace
 from services.gateway.sessions import MountedSessions
 from services.gateway.store import RunStore
 
@@ -39,8 +41,8 @@ def key(value: int) -> str:
 
 OPEN_A = {"session_id": SESSION_A, "profile": "mock", "mode": "rw"}
 OPEN_B = {"session_id": SESSION_B, "profile": "mock", "mode": "ro"}
-SSH_KEYS = {"tunnel_public_key": key(1), "export_host_public_key": key(2)}
-BROKER_KEYS = {"ssh_host_key": key(3), "export_client_key": key(4)}
+SSH_KEYS = {"export_host_public_key": key(2)}
+BROKER_KEYS = {"export_client_key": key(4)}
 
 
 class Dependencies:
@@ -56,11 +58,25 @@ class Dependencies:
         self.delay_manager_admission = False
         self.block_release = False
         self.admissions: set[str] = set()
+        self.admission_refusal: int | None = None
         self.lose_admit_response = False
         self.block_return_admission = False
         self.channel_lost = False
         self.cancelled = False
         self.native_started = asyncio.Event()
+        self.profile_snapshot: dict[str, Any] = {
+            "name": "mock",
+            "model": "codex-mock",
+            "endpoint": "http://mock-provider:8080",
+            "protocol": "responses",
+            "auth": "none",
+            "timeout_s": 30,
+            "output_limit": 1000,
+            "budget_mode": "strict",
+            "budget_mechanism": "mock",
+            "enabled": True,
+            "api_key_env": None,
+        }
 
     def saved(self, session_id: str) -> dict[str, Any]:
         return json.loads(
@@ -79,14 +95,7 @@ class Dependencies:
             return {
                 "compatible": True,
                 "provider_profile": "mock",
-                "model": "codex-mock",
-                "endpoint": "http://mock-provider:8080",
-                "protocol": "responses",
-                "auth": "none",
-                "timeout_s": 30,
-                "output_limit": 1000,
-                "budget_mode": "strict",
-                "budget_mechanism": "mock",
+                "provider_snapshot": self.profile_snapshot,
             }
         if path == "/v1/environments/admit":
             assert body is not None
@@ -94,6 +103,8 @@ class Dependencies:
             saved = self.saved(session_id)
             assert saved["admission_requested"]
             if method == "POST":
+                if self.admission_refusal is not None:
+                    raise RemoteError(self.admission_refusal, "busy")
                 if self.mounts.get(session_id, {}).get("state") == "released":
                     raise RemoteError(409, "workspace_already_closed")
                 self.admissions.add(session_id)
@@ -116,7 +127,7 @@ class Dependencies:
                     record for record in records if record["workspace_ref"] == ref
                 ]
                 assert len(matching) == 1 and matching[0]["tunnel_fingerprint"]
-                assert body is not None
+                assert body is not None and body["mode"] == matching[0]["mode"]
                 assert self.slots.setdefault(ref, body) == body
                 return BROKER_KEYS
             if method == "GET":
@@ -188,14 +199,18 @@ class Dependencies:
                 self.proxy_run = {
                     key: body[key] for key in ("version", "session_id", "run_id")
                 }
-                profile = await self.request("GET", "/v1/profiles/mock")
                 return {
                     **self.proxy_run,
-                    "model": profile["model"],
+                    "model": self.profile_snapshot["model"],
                     "inference_token": "test-token",
-                    "provider_snapshot": {"name": "mock", **profile},
+                    "provider_snapshot": self.profile_snapshot,
                 }
-            return {**self.proxy_run, "closed": True, "tokens": {}}
+            return {
+                **self.proxy_run,
+                "provider_snapshot": self.profile_snapshot,
+                "closed": True,
+                "tokens": {},
+            }
         if path.endswith("/runs"):
             if path == "/v1/runs":
                 self.native_started.set()
@@ -231,10 +246,62 @@ class Dependencies:
 def app(dependencies: Dependencies, limit: int = 8_000_000) -> web.Application:
     store = RunStore(dependencies.root, limit)
     runtime = Runtime(store, dependencies, dependencies, dependencies, PROJECT, {})
-    mounted = MountedSessions(
-        store, dependencies, dependencies, dependencies, PROJECT, 2222
-    )
+    mounted = MountedSessions(runtime, dependencies, 2222)
     return create_app(runtime, TOKEN, mounted=mounted)
+
+
+@pytest.mark.parametrize("eventually_ready", [True, False])
+def test_mount_waits_for_broker_sftp_to_be_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eventually_ready: bool
+) -> None:
+    from services.gateway import sessions
+
+    monkeypatch.setattr(sessions, "WORKSPACE_READY_TIMEOUT", 0.1)
+    monkeypatch.setattr(sessions, "WORKSPACE_READY_INTERVAL", 0.001)
+
+    class DelayedBroker(Dependencies):
+        checks = 0
+
+        async def request(
+            self,
+            method: str,
+            path: str,
+            body: dict[str, Any] | None = None,
+            timeout: float = 0,
+        ) -> dict[str, Any]:
+            if method == "GET" and path.startswith("/v1/slots/"):
+                assert ("POST", "/v1/environments") not in self.calls
+                self.checks += 1
+                self.channel_lost = not eventually_ready or self.checks == 1
+            return await super().request(method, path, body, timeout)
+
+    async def scenario() -> None:
+        dependencies = DelayedBroker(tmp_path)
+        headers = auth(PROOF_A)
+        path = f"/v1/sessions/{SESSION_A}"
+        async with TestClient(TestServer(app(dependencies))) as client:
+            opened = await client.post(
+                "/v1/sessions",
+                json={"session_id": SESSION_A, "profile": "mock", "mode": "rw"},
+                headers=headers,
+            )
+            assert opened.status == 201
+            assert (
+                await client.post(path + "/tunnel", json=SSH_KEYS, headers=headers)
+            ).ok
+            mounted = await client.post(path + "/mount", json={}, headers=headers)
+            assert dependencies.checks >= 2
+            if eventually_ready:
+                assert (
+                    mounted.status == 200 and (await mounted.json())["state"] == "ready"
+                )
+                assert ("POST", "/v1/environments") in dependencies.calls
+            else:
+                assert mounted.status == 409
+                assert (await mounted.json())["error"] == "tunnel_not_ready"
+                assert ("POST", "/v1/environments") not in dependencies.calls
+
+    asyncio.run(scenario())
 
 
 def test_legacy_run_endpoints_are_absent(tmp_path: Path) -> None:
@@ -281,13 +348,16 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             saved = dependencies.saved(SESSION_A)
             assert saved["owner_digest"] == hashlib.sha256(PROOF_A.encode()).hexdigest()
             assert saved["fingerprint"] and saved["state"] == "pending_mount"
+            assert saved["profile_snapshot"] == dependencies.profile_snapshot
             assert not dependencies.slots and not dependencies.mounts
 
             other = await client.post(
                 "/v1/sessions", json=OPEN_B, headers=auth(PROOF_B)
             )
             assert other.status == 201
-            assert (await other.json())["session_id"] == SESSION_B
+            other_status = await other.json()
+            validate_mounted("session_status", other_status)
+            assert other_status["session_id"] == SESSION_B
             calls = list(dependencies.calls)
             for method, path, data in [
                 ("POST", "/v1/sessions", {**OPEN_A, "mode": "ro"}),
@@ -329,26 +399,45 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             )
             assert dependencies.calls == calls
 
+            keys_b = {"export_host_public_key": key(5)}
             ready_b = await client.post(
                 path_b + "/tunnel",
-                json={**SSH_KEYS, "tunnel_public_key": key(5)},
+                json=keys_b,
                 headers=auth(PROOF_B),
             )
             assert ready_b.status == 200
-            assert (await ready_b.json())["ssh_username"] != saved["workspace_ref"]
+            ref_b = next(iter(dependencies.slots))
+            assert ref_b != saved["workspace_ref"]
+            assert dependencies.slots[ref_b] == {**keys_b, "mode": "ro"}
             opened_a = await client.post(
                 path_a + "/tunnel", json=SSH_KEYS, headers=auth(PROOF_A)
             )
             assert opened_a.status == 200
-            assert await opened_a.json() == {
+            tunnel_status = await opened_a.json()
+            validate_mounted("session_tunnel_status", tunnel_status)
+            assert tunnel_status == {
                 **BROKER_KEYS,
-                "ssh_username": saved["workspace_ref"],
                 "ssh_port": 2222,
             }
+            assert dependencies.slots[saved["workspace_ref"]] == {
+                **SSH_KEYS,
+                "mode": "rw",
+            }
+            calls = dependencies.calls.copy()
+            rejected_key = await client.post(
+                path_a + "/tunnel", json=keys_b, headers=auth(PROOF_A)
+            )
+            assert rejected_key.status == 409
+            assert (await rejected_key.json())["error"] == "tunnel_conflict"
+            assert dependencies.calls == calls
             dependencies.lost_manager_response = True
             lost = await client.post(path_a + "/mount", json={}, headers=auth(PROOF_A))
             assert lost.status == 502
 
+        dependencies.profile_snapshot = {
+            **dependencies.profile_snapshot,
+            "timeout_s": 31,
+        }
         async with TestClient(TestServer(app(dependencies))) as client:
             repeated = await client.post(
                 "/v1/sessions", json=OPEN_A, headers=auth(PROOF_A)
@@ -364,6 +453,10 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
                 and (await still_ready.json())["state"] == "ready"
             )
             assert dependencies.calls.count(("POST", "/v1/environments")) == 1
+            assert (
+                dependencies.saved(SESSION_A)["profile_snapshot"]
+                == saved["profile_snapshot"]
+            )
             assert (
                 dependencies.saved(SESSION_A)["manager_handle"]
                 == dependencies.mounts[SESSION_A]["handle"]
@@ -381,6 +474,35 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
                 PROOF_A not in file.read_text() and PROOF_B not in file.read_text()
                 for file in (tmp_path / ".mounted-sessions").glob("*.json")
             )
+
+    asyncio.run(scenario())
+    trace = (tmp_path / ".session-traces" / f"{SESSION_A}.jsonl").read_text()
+    mounts = [
+        row
+        for line in trace.splitlines()
+        if (row := json.loads(line))["operation"] == "session_mount"
+    ]
+    assert [row["outcome"] for row in mounts] == ["started", "failed", "success"]
+    assert mounts[-1]["duration_s"] is None
+
+
+def test_session_open_rejects_profile_snapshot_with_credential_field(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        dependencies = Dependencies(tmp_path)
+        dependencies.profile_snapshot["api_key"] = "mock-secret-value"
+        async with TestClient(TestServer(app(dependencies))) as client:
+            response = await client.post(
+                "/v1/sessions", json=OPEN_A, headers=auth(PROOF_A)
+            )
+            assert response.status == 502
+            assert await response.json() == {
+                "version": "v1",
+                "error": "profile_invalid_reply",
+            }
+        assert dependencies.calls == [("GET", "/v1/profiles/mock")]
+        assert not list((tmp_path / ".mounted-sessions").glob("*"))
 
     asyncio.run(scenario())
 
@@ -412,11 +534,14 @@ def test_unconfirmed_release_does_not_revoke_broker_slot(tmp_path: Path) -> None
                 mount_error,
                 {"stage": "cleanup", "code": "cleanup_unconfirmed"},
             ]
-            [reserve] = tmp_path.glob("*.reserve")
+            [reserve] = tmp_path.glob("mounted-session-state-*.reserve")
+            [trace_reserve] = tmp_path.glob(f"{RESERVE_PREFIX}*.reserve")
             remaining = reserve.stat().st_size
+            trace_remaining = trace_reserve.stat().st_size
             failed_again = await client.delete(path, headers=headers)
             assert failed_again.status == 502
             assert reserve.stat().st_size == remaining
+            assert trace_reserve.stat().st_size < trace_remaining
             assert len(dependencies.slots) == 1
             assert (
                 await client.post(path + "/mount", json={}, headers=headers)
@@ -451,6 +576,75 @@ def test_shared_disk_limit_rejects_open_before_any_resource(tmp_path: Path) -> N
         assert dependencies.calls == [("GET", "/v1/profiles/mock")]
         assert not list((tmp_path / ".mounted-sessions").glob("*"))
         assert not list(tmp_path.glob("*.reserve"))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [409, 507])
+def test_rejected_first_admission_leaves_no_local_state(
+    tmp_path: Path, status: int
+) -> None:
+    async def scenario() -> None:
+        dependencies = Dependencies(tmp_path)
+        dependencies.admission_refusal = status
+        async with TestClient(TestServer(app(dependencies))) as client:
+            response = await client.post(
+                "/v1/sessions", json=OPEN_A, headers=auth(PROOF_A)
+            )
+            assert response.status == status
+        assert not dependencies.admissions
+        assert not list((tmp_path / ".mounted-sessions").iterdir())
+        assert not list(tmp_path.glob("*.reserve"))
+        assert not (tmp_path / ".session-traces").exists()
+
+    asyncio.run(scenario())
+
+
+def test_restart_recovers_missing_close_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        dependencies = Dependencies(tmp_path)
+        headers = auth(PROOF_A)
+        path = f"/v1/sessions/{SESSION_A}"
+        trace_path = tmp_path / ".session-traces" / f"{SESSION_A}.jsonl"
+        reserve = tmp_path / f"{RESERVE_PREFIX}{SESSION_A}.reserve"
+        append = SessionTrace._append
+
+        def append_without_close_success(
+            trace: SessionTrace, entries: list[dict[str, Any]]
+        ) -> bool:
+            if (
+                entries[0]["operation"] == "session_close"
+                and entries[0]["outcome"] == "success"
+            ):
+                return False
+            return append(trace, entries)
+
+        async with TestClient(TestServer(app(dependencies))) as client:
+            response = await client.post("/v1/sessions", json=OPEN_A, headers=headers)
+            assert response.status == 201
+            with monkeypatch.context() as patch:
+                patch.setattr(SessionTrace, "_append", append_without_close_success)
+                response = await client.delete(path, headers=headers)
+                assert (
+                    response.status == 200
+                    and (await response.json())["state"] == "closed"
+                )
+            assert reserve.exists()
+
+        async with TestClient(TestServer(app(dependencies))) as client:
+            async with asyncio.timeout(3):
+                while reserve.exists():
+                    await asyncio.sleep(0.01)
+            assert (await client.delete(path, headers=headers)).status == 200
+        finishes = [
+            row
+            for line in trace_path.read_text().splitlines()
+            if (row := json.loads(line))["operation"] == "session_close"
+            and row["outcome"] == "success"
+        ]
+        assert len(finishes) == 1 and finishes[0]["duration_s"] is None
 
     asyncio.run(scenario())
 
@@ -490,6 +684,23 @@ def test_close_fences_delayed_provision_before_revoking_tunnel(tmp_path: Path) -
             assert delayed["state"] == "released"
 
     asyncio.run(scenario())
+    trace = (tmp_path / ".session-traces" / f"{SESSION_A}.jsonl").read_text()
+    assert PROOF_A not in trace and SSH_KEYS["export_host_public_key"] not in trace
+    records = [json.loads(line) for line in trace.splitlines()]
+    assert [(row["operation"], row["outcome"]) for row in records] == [
+        ("session_open", "started"),
+        ("session_open", "success"),
+        ("session_tunnel", "started"),
+        ("session_tunnel", "success"),
+        ("session_mount", "started"),
+        ("session_mount", "failed"),
+        ("session_close", "started"),
+        ("session_close", "success"),
+    ]
+    assert all(
+        row["session_id"] == SESSION_A and row["run_id"] is None for row in records
+    )
+    assert not list(tmp_path.glob("*.reserve"))
 
 
 @pytest.mark.parametrize("lose_tunnel", [False, True])
@@ -613,6 +824,15 @@ def test_abandoned_opening_fences_and_returns_capacity(
             again = await client.post("/v1/sessions", json=OPEN_A, headers=headers)
             assert (await again.json())["state"] == "closed"
             assert dependencies.calls.count(("POST", "/v1/environments/admit")) == 1
+            trace = (tmp_path / ".session-traces" / f"{SESSION_A}.jsonl").read_text()
+            opening = [json.loads(line) for line in trace.splitlines()][:2]
+            assert [row["operation"] for row in opening] == ["session_open"] * 2
+            assert [row["outcome"] for row in opening] == [
+                "started",
+                "failed" if lost_admission_reply else "success",
+            ]
+            assert opening[0]["duration_s"] is None
+            assert opening[1]["duration_s"] >= 0
 
     asyncio.run(scenario())
 

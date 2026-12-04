@@ -42,6 +42,28 @@ def test_running_builder_blocks_offline_suite(
     assert calls[-1] == ["docker", "buildx", "inspect", "eval-stand-compose"]
 
 
+def test_slow_preflight_can_finish_before_stack_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "suite"
+
+    def run(
+        command: list[str], *, timeout: int, **_kwargs: object
+    ) -> subprocess.CompletedProcess:
+        if "scripts.preflight" in command:
+            elapsed = 270
+            if timeout < elapsed:
+                raise subprocess.TimeoutExpired(command, timeout)
+            (output / "preflight.json").write_text('{"cgroup_version": "2"}')
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    report = offline_suite.Suite(output, "infra").run()
+
+    assert report["passed"] is True
+    assert report["groups"] == {"mounted-infra": True}
+
+
 @pytest.mark.parametrize("fault", ["mounted-infra", "cleanup", None])
 def test_suite_switches_recording_after_infra_and_always_attempts_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None
@@ -81,27 +103,47 @@ def test_suite_switches_recording_after_infra_and_always_attempts_cleanup(
             else [("mock-provider", offline_suite.SMOKE_RECORDING)]
         )
     )
-    assert sum("scripts.shutdown" in command for command, _ in calls) == 1
+    up = [command for command, _ in calls if "up" in command]
+    shutdown = [command for command, _ in calls if "scripts.shutdown" in command]
+    for command in up:
+        assert command[:7] == [
+            "docker",
+            "compose",
+            "-f",
+            "docker-compose.yml",
+            "-f",
+            "docker/compose.mock.yml",
+            "up",
+        ]
+        assert command[7:10] == ["--no-build", "--pull", "never"]
+    assert len(shutdown) == 1
+    assert shutdown[0][-4:] == [
+        "--compose-file",
+        "docker-compose.yml",
+        "--compose-file",
+        "docker/compose.mock.yml",
+    ]
 
 
-def test_unremoved_workspace_plugin_fails_teardown(
+def test_unremoved_workspace_driver_fails_teardown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
-        return subprocess.CompletedProcess(command, 0, "", "")
+    project = "offline-probe"
+    monkeypatch.setenv("PROJECT_ID", project)
+    prefix = offline_suite.workspace_driver_prefix(project)
+    driver = f"{prefix}{'a' * 32}:local\n"
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        output = driver if command[1:3] == ["plugin", "ls"] else ""
+        return subprocess.CompletedProcess(command, 0, output, "")
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(offline_suite.Suite, "prerequisites", lambda self: None)
-    monkeypatch.setattr(
-        offline_suite.Suite, "resources", lambda self, stage: {"workspace_drivers": 1}
-    )
     report = offline_suite.Suite(tmp_path / "suite", "smoke").run()
     assert report["groups"] == {"smoke-baf": True}
     assert report["passed"] is False
-    assert report["cleanup"] == {
-        "status": "failed",
-        "resources": {"workspace_drivers": 1},
-    }
+    assert report["cleanup"]["status"] == "failed"
+    assert report["cleanup"]["resources"]["workspace_drivers"] == 1
 
 
 def test_suite_is_local_and_never_passes_live_values(
@@ -110,13 +152,25 @@ def test_suite_is_local_and_never_passes_live_values(
     monkeypatch.setattr(
         offline_suite,
         "local_settings",
-        lambda: {"GATEWAY_PORT": "8087", "GATEWAY_URL": "https://unrelated.example"},
+        lambda: {
+            "COMPOSE_PROJECT_NAME": "real-stack",
+            "PROJECT_ID": "real-stack",
+            "GATEWAY_PORT": "8087",
+            "GATEWAY_URL": "https://unrelated.example",
+        },
     )
+    monkeypatch.delenv("COMPOSE_PROJECT_NAME", raising=False)
+    monkeypatch.delenv("PROJECT_ID", raising=False)
+    monkeypatch.setenv("COMPOSE_FILE", "docker/compose.live.yml")
     monkeypatch.setenv("MODEL_API_KEY", "fixture-live-model-key")
     monkeypatch.setenv("CLIENT_TOKEN", "fixture-live-client-token")
     suite = offline_suite.Suite(tmp_path / "suite")
     assert suite.env["GATEWAY_URL"] == "http://127.0.0.1:8087"
     assert suite.env["CLIENT_TOKEN"].startswith("ci-canary-")
+    assert (
+        suite.env["COMPOSE_PROJECT_NAME"] == suite.env["PROJECT_ID"] == "eval-stand-ci"
+    )
+    assert "COMPOSE_FILE" not in suite.env
     assert "MODEL_API_KEY" not in suite.env
     assert suite.env["COMPOSE_ENV_FILES"] == "/dev/null"
 

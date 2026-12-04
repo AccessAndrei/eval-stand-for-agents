@@ -26,14 +26,13 @@ from contracts.mounted_report import (
 )
 from services.common.storage import Storage, StorageBudgetExceeded, encode
 
-from .catalog import CatalogError, Task
+from .catalog import CatalogError, Task, validate_mounted_task
 from .checkers import run_checker
 from .evidence import TOOL_FIELDS, mounted_b5_evidence, mounted_evidence_metadata
 from .mounted_files import (
     MAX_WORKTREE_BYTES,
     MAX_WORKTREE_FILES,
     WorkspaceTreeError,
-    export_path,
     inspect_worktree,
     prepare_fixture,
     read_fixture_tree,
@@ -146,13 +145,12 @@ async def _receive(
 ) -> dict:
     result = None
     async for event in session.events(run_id, timeout=task.timeout_s + 120):
-        if result is not None:
-            raise ContractError("Поток содержит события после итога")
         _record_event(trace, event)
         if event["type"] == "result":
-            result = _validated_result(event["result"], session, task, run_id, profile)
-    if result is None:
-        raise ContractError("Итог попытки отсутствует")
+            # MountedSession.events проверяет схему вложенного run_result.
+            result = _result_for_report(event["result"], session, task, run_id, profile)
+    # MountedSession.events завершается без ошибки только после result.
+    assert result is not None
     return result
 
 
@@ -163,10 +161,9 @@ def _record_event(trace: dict, event: dict) -> None:
         trace["truncated"] = True
 
 
-def _validated_result(
+def _result_for_report(
     result: dict, session: MountedSession, task: Task, run_id: str, profile: str
 ) -> dict:
-    validate_mounted("run_result", result)
     if (
         result["session_id"] != session.session_id
         or result["run_id"] != run_id
@@ -195,7 +192,8 @@ async def _record_terminal_status(
         persisted = (await session.run_status(run_id)).get("result")
         if persisted is None:
             return
-        result = _validated_result(persisted, session, task, run_id, profile)
+        validate_mounted("run_result", persisted)
+        result = _result_for_report(persisted, session, task, run_id, profile)
         row.update(result=result, evidence_status=result["evidence_status"])
         last = trace["events"][-1]["seq"] if trace["events"] else 0
         seq = result.get("last_seq")
@@ -320,7 +318,6 @@ def _evaluate(
         task,
         workdir,
         run_id=row["run_id"],
-        collection_status="complete",
         evidence=evidence,
     )
     row["checker_status"] = check["checker_status"]
@@ -488,12 +485,10 @@ async def run_mounted_batch(
         validate_course_model_evidence(model_evidence)
     try:
         validate_mounted("profile", profile)
-        for task in tasks:
-            if smoke:
-                export_path(task.answer_file)
-            validate_mounted("run_start", task.mounted_request("0" * 32))
-    except (ContractError, WorkspaceTreeError) as error:
-        raise CatalogError("Недопустимый профиль или описание попытки v1") from error
+    except ContractError as error:
+        raise CatalogError("Недопустимый профиль v1") from error
+    for task in tasks:
+        validate_mounted_task(task, check_answer_path=smoke)
     batch_id = uuid4().hex
     storage = Storage(results, storage_limit)
     reserve = storage.reserve(

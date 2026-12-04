@@ -46,15 +46,13 @@ CODE_TASKS = ("B4.2", "B6.1", "B6.2", "B6.3", "B6.4", "C1", "C3")
 @pytest.fixture(scope="module")
 def quality_tasks() -> dict[str, Task]:
     return {
-        task.id: task
-        for manifest in (COURSE, OWN)
-        for task in load_dataset(manifest, mounted=True)
+        task.id: task for manifest in (COURSE, OWN) for task in load_dataset(manifest)
     }
 
 
 def test_full_manifest_covers_course_and_own_baf() -> None:
-    course = load_dataset(COURSE, mounted=True)
-    own = load_dataset(OWN, mounted=True)
+    course = load_dataset(COURSE)
+    own = load_dataset(OWN)
     assert [task.id for task in course] == [
         f"B{group}.{level}" for group in range(1, 9) for level in range(1, 4)
     ] + ["C1", "C2", "C3"]
@@ -335,7 +333,7 @@ class BucketTests(unittest.TestCase):
         self.assertEqual(bucketize([], 10), {})
 
     def test_negative(self):
-        self.assertEqual(bucketize([-1, -2, -11], 10), {"-10": 2, "-20": 1})
+        self.assertIn("-10", bucketize(values=[-1], width=10))
 """
 
 
@@ -361,18 +359,135 @@ def test_isolated_checker_accepts_reference_and_rejects_wrong_code(
 
 
 @pytest.mark.docker
-def test_c3_rejects_vacuous_agent_tests(
-    quality_tasks: dict[str, Task], tmp_path: Path
+@pytest.mark.parametrize("scope", ["module", "setUp"])
+@pytest.mark.parametrize(
+    ("test_case", "call", "assertion"),
+    [
+        ("empty", "bucketize([], 10)", "self.assertEqual(bucketize([], 10), {})"),
+        (
+            "negative",
+            "bucketize(values=[-1], width=10)",
+            'self.assertIn("-10", bucketize(values=[-1], width=10))',
+        ),
+    ],
+)
+def test_c3_rejects_agent_tests_omitting_required_case(
+    quality_tasks: dict[str, Task],
+    tmp_path: Path,
+    test_case: str,
+    call: str,
+    assertion: str,
+    scope: str,
 ) -> None:
     task = quality_tasks["C3"]
     workdir = prepare(task, tmp_path)
     (workdir / task.answer_file).write_text(REFERENCE_PYTHON["C3"], encoding="utf-8")
+    if scope == "module":
+        tests = BUCKET_TESTS.replace(
+            "class BucketTests", f"{call}\n\n\nclass BucketTests"
+        )
+    else:
+        tests = BUCKET_TESTS.replace(
+            "    def test_grouping(self):",
+            f"    def setUp(self):\n        {call}\n\n    def test_grouping(self):",
+        )
+    tests = tests.replace(
+        f"    def test_{test_case}(self):\n        {assertion}\n",
+        "    def test_exact_boundary(self):\n"
+        '        self.assertEqual(bucketize([20, 20], 10), {"20": 2})\n',
+    )
+    (workdir / "test_buckets.py").write_text(tests, encoding="utf-8")
+    with (workdir / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\npython -B -m unittest test_buckets.py\n")
+    assert check(task, workdir)["checker_status"] == "failed"
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize(
+    ("decorator", "outcome"),
+    [
+        pytest.param("", 'self.skipTest("example")', id="skip"),
+        pytest.param("    @unittest.expectedFailure\n", "self.fail()", id="xfail"),
+    ],
+)
+def test_c3_rejects_edge_inputs_in_unsuccessful_tests(
+    quality_tasks: dict[str, Task], tmp_path: Path, decorator: str, outcome: str
+) -> None:
+    task = quality_tasks["C3"]
+    workdir = prepare(task, tmp_path)
+    (workdir / task.answer_file).write_text(REFERENCE_PYTHON["C3"], encoding="utf-8")
+    tests = BUCKET_TESTS.replace(
+        "    def test_negative(self):\n"
+        '        self.assertIn("-10", bucketize(values=[-1], width=10))\n',
+        "    def test_exact_boundary(self):\n"
+        '        self.assertEqual(bucketize([20, 20], 10), {"20": 2})\n\n'
+        f"{decorator}    def test_negative(self):\n"
+        "        bucketize([-1], 10)\n"
+        f"        {outcome}\n",
+    )
+    (workdir / "test_buckets.py").write_text(tests, encoding="utf-8")
+    with (workdir / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\npython -B -m unittest test_buckets.py\n")
+    assert check(task, workdir)["checker_status"] == "failed"
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("scope", ["setUp", "setUpClass"])
+def test_c3_accepts_agent_tests_with_indexed_assertions(
+    quality_tasks: dict[str, Task], tmp_path: Path, scope: str
+) -> None:
+    task = quality_tasks["C3"]
+    workdir = prepare(task, tmp_path)
+    (workdir / task.answer_file).write_text(REFERENCE_PYTHON["C3"], encoding="utf-8")
+    receiver = "cls" if scope == "setUpClass" else "self"
+    decorator = "    @classmethod\n" if scope == "setUpClass" else ""
+    tests = (
+        BUCKET_TESTS.replace(
+            "    def test_grouping(self):",
+            f"{decorator}    def {scope}({receiver}):\n"
+            f"        {receiver}.empty = bucketize([], 10)\n"
+            f'        {receiver}.negative_count = bucketize([-1], 10)["-10"]\n\n'
+            "    def test_grouping(self):",
+        )
+        .replace(
+            'self.assertEqual(bucketize([3, 7, 10], 10), {"0": 2, "10": 1})',
+            'self.assertEqual(bucketize([3, 7, 10], 10)["0"], 2)',
+        )
+        .replace(
+            "self.assertEqual(bucketize([], 10), {})",
+            "self.assertEqual(self.empty, {})",
+        )
+        .replace(
+            '        self.assertIn("-10", bucketize(values=[-1], width=10))',
+            "        self.assertEqual(self.negative_count, 1)",
+        )
+    )
+    (workdir / "test_buckets.py").write_text(tests, encoding="utf-8")
+    with (workdir / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\npython -B -m unittest test_buckets.py\n")
+    assert check(task, workdir)["checker_status"] == "passed"
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("assert_constant", [False, True])
+def test_c3_rejects_vacuous_agent_tests(
+    quality_tasks: dict[str, Task], tmp_path: Path, assert_constant: bool
+) -> None:
+    task = quality_tasks["C3"]
+    workdir = prepare(task, tmp_path)
+    (workdir / task.answer_file).write_text(
+        "DEFAULT_WIDTH = 10\n" + REFERENCE_PYTHON["C3"], encoding="utf-8"
+    )
+    constant_check = "        self.assertEqual(buckets.DEFAULT_WIDTH, 10)\n"
     (workdir / "test_buckets.py").write_text(
-        "import unittest\n\n"
+        "import unittest\n"
+        "import buckets\n"
+        "from buckets import bucketize\n\n"
         "class VacuousTests(unittest.TestCase):\n"
-        "    def test_empty(self):\n        pass\n"
-        "    def test_negative(self):\n        pass\n"
-        "    def test_grouping(self):\n        pass\n",
+        "    def test_empty(self):\n        bucketize([], 10)\n"
+        "    def test_negative(self):\n        bucketize([-1], 10)\n"
+        "    def test_grouping(self):\n        bucketize([1], 10)\n"
+        + (constant_check if assert_constant else ""),
         encoding="utf-8",
     )
     with (workdir / "README.md").open("a", encoding="utf-8") as readme:

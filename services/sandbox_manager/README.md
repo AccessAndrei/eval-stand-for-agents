@@ -1,39 +1,34 @@
 # sandbox-manager
 
-Менеджер через Docker socket создаёт контейнер и том `/work` на сессию,
-регистрирует SSHFS-драйвер, запускает исполнитель на turn и подтверждает
-остановку писателей. После закрытия сессии освобождает контейнер и том.
+Sandbox Manager через Docker socket создаёт контейнер сандбокса и именованный
+том на сессию. Docker передаёт `workspace_ref` и `mode` управляемому VolumeDriver.
+Плагин монтирует папку через SSHFS в режиме `passive` по Unix-сокету Workspace
+Broker. Docker подключает том в `/work` с `volume-nocopy`. Менеджер подтверждает
+готовность по статусу тома и монтированию в контейнере.
 [ADR монтирования и изоляции](../../docs/adr/0006-mounted-client-runtime.md)
 
-Внутренний HTTP на 8081 с Bearer-токеном `MANAGER_TOKEN`. Через
-`/v1/environments/admit` Gateway занимает слот до выделения SSH и возвращает
-его после подтверждения очистки. Через `/v1/environments` Gateway готовит
-среду, резервирует turn, собирает метаданные и освобождает mount.
-`POST /v1/shutdown` закрывает приём сессий и подтверждает очистку сред.
-CONNECT на 8082 проверяет проект, сессию, handle и активный run перед запуском
-`codex exec-server --listen stdio`. [Контракты](../../contracts/README.md)
+На внутреннем HTTP-порту `8081` Gateway предъявляет Bearer-токен
+`MANAGER_TOKEN`. `GET /health` проверяет готовность Docker, образа и плагина.
+`POST /v1/environments/admit` занимает один из двух слотов до открытия SSH,
+`POST /v1/environments` создаёт среду. `GET /v1/environments/by-session/{session_id}`
+возвращает состояние, `DELETE` на том же пути освобождает среду и блокирует
+запоздавшее создание. Три операции используют `POST` под `/v1/environments/{handle}`.
 
-Точка входа `python -m services.sandbox_manager.server`. [Менеджер](manager.py) ·
-[Драйвер](workspace_driver.py) · [Dockerfile](../../docker/Dockerfile.services)
+- `/runs` резервирует turn.
+- `/collect` останавливает писателей и собирает метаданные.
+- `/release` удаляет контейнер и том.
 
-Менеджер принимает до двух сессий, включая ожидающие SSH или mount.
-На сандбокс и его сборщик вместе выделяется 0,15 vCPU и 384 МБ.
-Общий потолок CPU задаёт Docker Engine с одной vCPU. SSH работает в пределах
-квоты брокера, а процессы драйвера и его хелперы наследуют предел адресного
-пространства в 256 МБ на процесс.
+`DELETE /v1/environments/admit` возвращает слот после закрытия SSH-экспорта.
+На `8082` запрос `CONNECT /v1/environments/{handle}` проверяет Bearer-токен,
+проект, сессию, handle и активный `run_id` перед запуском
+`codex exec-server --listen stdio`.
+[Контракты](../../contracts/README.md) · [ADR транспорта](../../docs/adr/0003-stdio-transport.md)
 
-`DOCKER_MIN_FREE_BYTES` задаёт свободный остаток на томе состояния Docker
-(32 МБ по умолчанию). Перед приёмом сессии и turn менеджер выделяет отдельные
-резервы по 256 КиБ для журналов и завершения. Отказ при нехватке места
-возвращает `storage_budget_exceeded`, существующие журналы сохраняются.
-Gateway резервирует место для итогового отчёта отдельно.
+`POST /v1/shutdown` закрывает приём сессий и очищает среды менеджера.
+Менеджер регистрирует плагин при запуске и удаляет его после освобождения
+томов при остановке. `make down` останавливает Compose-проект, проверяет
+очистку и при успехе удаляет контейнеры и тома Compose.
+[Реализация остановки](../../scripts/shutdown.py)
 
-[Preflight](../../scripts/preflight.py) измеряет свободное место файловых
-систем образов, локальных томов Docker, рабочей копии и каталога результатов.
-Для macOS также проверяется диск, на котором размещён `Docker.raw`. Если файл
-перенесён, передайте путь через `DOCKER_DISK_IMAGE` или `--desktop-disk-image`.
-Учёт показывает объём слоёв всего Engine без повторов, образы проекта с
-общими слоями и размер тома `eval-stand-compose`. Для другого выделенного
-BuildKit укажите `--builder`. Размеры отдельных образов пересекаются. Сводка
-использует Docker Engine API 1.52. `--before-build` проверяет текущий остаток
-и сохраняет `build_peak_bytes: null`, поскольку пик сборки не измерен.
+Точка входа `python -m services.sandbox_manager.server`.
+[Исходники](../sandbox_manager/manager.py) · [Dockerfile](../../docker/Dockerfile.services)

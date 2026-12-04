@@ -38,6 +38,7 @@ import contextlib
 import json
 import sys
 from base64 import b64decode
+from functools import wraps
 from importlib import import_module
 from pathlib import Path
 import unittest
@@ -54,12 +55,49 @@ with contextlib.redirect_stdout(sys.stderr):
         function = getattr(import_module(request["module"]), request["function"])
         result = [function(*args) for args in request["inputs"]]
     else:
-        suite = unittest.defaultTestLoader.loadTestsFromName(request["test_module"])
+        bucket_module = request.get("bucket_module")
+        bucket_mutated = False
+        if bucket_module:
+            module = import_module(bucket_module)
+            bucketize = module.bucketize
+            bucket_case = request["bucket_case"]
+
+            @wraps(bucketize)
+            def mutate_bucketize(*args, **kwargs):
+                global bucket_mutated
+                values = args[0] if args else kwargs.get("values")
+                empty = bucket_case == "empty" and isinstance(values, list) and not values
+                negative = bucket_case == "negative" and isinstance(values, list) and any(
+                    isinstance(value, int) and value < 0 for value in values
+                )
+                result = bucketize(*args, **kwargs)
+                if empty:
+                    bucket_mutated = True
+                    return {"0": 1}
+                if negative:
+                    bucket_mutated = True
+                    return {start: count for start, count in result.items()
+                            if not start.startswith("-")}
+                return result
+
+            module.bucketize = mutate_bucketize
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromName(request["test_module"])
         outcome = unittest.TextTestRunner(stream=sys.stderr).run(suite)
+        test_errors = 0
+        if request.get("mutant") and not loader.errors:
+            test_errors = sum(
+                (isinstance(test, unittest.TestCase)
+                 and not isinstance(test, unittest.loader._FailedTest))
+                or (bucket_mutated and isinstance(test, unittest.suite._ErrorHolder)
+                    and test.id().startswith(("setUpClass (", "setUpModule (")))
+                for test, _ in outcome.errors
+            )
         result = [
             outcome.testsRun - len(outcome.skipped) - len(outcome.expectedFailures),
-            len(outcome.failures),
-            len(outcome.errors) + len(outcome.unexpectedSuccesses),
+            len(outcome.failures) + test_errors,
+            len(outcome.errors) - test_errors + len(outcome.unexpectedSuccesses)
+            + len(loader.errors),
         ]
 json.dump(result, sys.stdout, allow_nan=False)
 """
@@ -286,6 +324,7 @@ def run_unittest(
     *,
     files: Sequence[str] = (),
     min_tests: int = 1,
+    check_bucket_inputs: bool = False,
     failing_module_source: str | None = None,
 ) -> dict[str, bool | str]:
     """Выполнить тесты из ответа при добавлении утилиты с тестами."""
@@ -295,7 +334,9 @@ def run_unittest(
     sources = (module_path, _module_path(test_module), *files)
     request = {"kind": "unittest", "test_module": test_module}
 
-    def tests_match(result: object, *, expect_failure: bool) -> bool:
+    def tests_match(
+        result: object, *, expect_failure: bool, minimum: int = min_tests
+    ) -> bool:
         if (
             not isinstance(result, list)
             or len(result) != 3
@@ -303,7 +344,7 @@ def run_unittest(
         ):
             return False
         active, failures, errors = result
-        return active >= min_tests and errors == 0 and (failures > 0) == expect_failure
+        return active >= minimum and errors == 0 and (failures > 0) == expect_failure
 
     passing = _check(
         workdir,
@@ -311,12 +352,31 @@ def run_unittest(
         request,
         lambda actual: tests_match(actual, expect_failure=False),
     )
-    if not passing["pass"] or failing_module_source is None:
+    if not passing["pass"]:
+        return passing
+
+    if check_bucket_inputs:
+        for case, description in (
+            ("empty", "пустого списка"),
+            ("negative", "отрицательных чисел"),
+        ):
+            mutated = _check(
+                workdir,
+                sources,
+                request
+                | {"bucket_module": module, "bucket_case": case, "mutant": True},
+                lambda actual: tests_match(actual, expect_failure=True, minimum=0),
+                mismatch_reason=f"Тесты не обнаружили ошибку обработки {description}",
+            )
+            if not mutated["pass"]:
+                return mutated
+
+    if failing_module_source is None:
         return passing
     return _check(
         workdir,
         sources,
-        request,
+        request | {"mutant": True},
         lambda actual: tests_match(actual, expect_failure=True),
         substitute=(module_path, failing_module_source.encode("utf-8")),
         mismatch_reason="Тесты не обнаружили ошибку в контрольной реализации",

@@ -15,7 +15,7 @@ from services.common.processes import (
     stop_session,
 )
 from services.harness.rpc import Rpc, RpcError
-from services.harness.settings import VERSION
+from services.harness.settings import OWNER_ENV, VERSION
 
 EARLY_EVENT_LIMIT = 256
 EARLY_EVENT_BYTES = 524_288
@@ -261,7 +261,7 @@ class Adapter:
                 "stdio://",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
                 cwd=home,
                 env=env,
@@ -271,10 +271,9 @@ class Adapter:
             self.released = True
             self.evidence_complete = False
             return self.snapshot()
-        assert self.process.stdout and self.process.stdin and self.process.stderr
+        assert self.process.stdout and self.process.stdin
         self.rpc = Rpc(self.process.stdout, self.process.stdin, self.on_event)
         reader = asyncio.create_task(self.rpc.read())
-        stderr = asyncio.create_task(read_bounded(self.process.stderr, 65536))
         tasks = [reader]
         cancelled_before_turn = False
         try:
@@ -324,7 +323,6 @@ class Adapter:
                         )
                     )
             finally:
-                tasks.append(stderr)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -361,7 +359,7 @@ class Adapter:
 
     async def check_version(self, attempt_env: dict[str, str] | None = None) -> None:
         environment = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
-        for key in ("CODEX_HOME", "EVAL_STAND_ATTEMPT_OWNER"):
+        for key in ("CODEX_HOME", OWNER_ENV):
             if attempt_env and key in attempt_env:
                 environment[key] = attempt_env[key]
         process = await asyncio.create_subprocess_exec(

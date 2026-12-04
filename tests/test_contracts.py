@@ -1,64 +1,151 @@
 """Контракты отвергают опасные входы и ложные успешные итоги."""
 
 import json
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from contracts import ContractError, schema, validate
-from contracts.validation import MESSAGE_KINDS
-from services.llm_proxy.profiles import load_profiles
+from contracts import ContractError
+from contracts.mounted import validate_mounted
+from contracts.validation import _validate_tokens, validate_task_id
 
 
-@pytest.fixture
-def result() -> dict:
-    return {
-        "version": "v0",
-        "run_id": "run-1",
-        "trace_id": "trace-1",
-        "task_id": "B1.1",
-        "provider_profile": "mock",
-        "model": "mock-model",
-        "execution_status": "success",
-        "collection_status": "complete",
-        "cleanup_status": "success",
-        "evidence_status": "not_required",
-        "errors": [],
-        "artifacts": [],
-        "tokens": {
-            "limit": 30000,
-            "actual": 20,
-            "unknown_reason": None,
-            "reserved": 0,
-            "input": 12,
-            "output": 8,
-            "cached": 0,
-        },
-        "started_at": "2026-11-06T12:00:00Z",
-        "finished_at": "2026-11-06T12:00:01Z",
-        "duration_s": 1,
-        "provenance": {
-            "codex_version": "0.159.3",
-            "commit": "a" * 40,
-            "origin": "source_build",
-            "image_digest": "sha256:" + "b" * 64,
-            "architecture": "aarch64",
-        },
+def test_v1_gateway_status_and_reconnect_payloads() -> None:
+    session_id, run_id = "1" * 32, "2" * 32
+    status = {
+        "version": "v1",
+        "session_id": session_id,
+        "run_id": run_id,
+        "task_id": None,
+        "state": "running",
+        "result": None,
     }
+    validate_mounted(
+        "session_status",
+        {"version": "v1", "session_id": session_id, "state": "pending_mount"},
+    )
+    validate_mounted("session_mount", {})
+    validate_mounted("event_cursor", 0)
+    validate_mounted("run_status", status)
+    history = {
+        "error": "history_unavailable",
+        "earliest_seq": 8,
+        "run_status": status,
+    }
+    validate_mounted("history_unavailable", history)
+    with pytest.raises(ContractError):
+        validate_mounted("history_unavailable", {**history, "earliest_seq": 0})
+
+    with pytest.raises(ContractError):
+        validate_mounted("run_status", {**status, "state": "terminal"})
+    terminal = {
+        "version": "v1",
+        "session_id": session_id,
+        "run_id": run_id,
+        "execution_status": "timeout",
+        "collection_status": "incomplete",
+        "writers_stopped": True,
+        "evidence_status": "not_required",
+        "errors": [{"stage": "execution", "code": "timeout"}],
+        "tokens": {},
+        "provenance": {},
+    }
+    validate_mounted("run_status", {**status, "state": "terminal", "result": terminal})
+    validate_mounted("event", {"seq": 8, "type": "result", "result": terminal})
 
 
-def test_all_schemas_are_valid_and_self_contained() -> None:
-    for kind in MESSAGE_KINDS:
-        Draft202012Validator.check_schema(schema(kind))
+def test_v1_gateway_tunnel_and_error_have_route_version() -> None:
+    key = "ssh-ed25519 " + "A" * 68
+    registration = {
+        "ssh_port": 2222,
+        "export_client_key": key,
+    }
+    validate_mounted("session_tunnel_status", registration)
+    validate_mounted("session_tunnel", {"export_host_public_key": key})
+    with pytest.raises(ContractError):
+        validate_mounted("session_tunnel_status", {**registration, "ssh_port": 0})
+
+    error = {"error": "invalid_request"}
+    validate_mounted("gateway_error", error)
+    validate_mounted("gateway_error", {**error, "version": "v1"})
+    with pytest.raises(ContractError):
+        validate_mounted("gateway_error", {**error, "version": "v0"})
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "invalid"),
+    [
+        (
+            "process/start",
+            {
+                "processId": "p1",
+                "argv": ["/bin/true"],
+                "cwd": "file:///work",
+                "env": {},
+                "tty": False,
+            },
+            {"argv": [False]},
+        ),
+        ("fs/readFile", {"path": "file:///work/input.txt"}, {"path": 0}),
+        (
+            "fs/writeFile",
+            {"path": "file:///work/output.txt", "dataBase64": "b2s="},
+            {"dataBase64": None},
+        ),
+    ],
+)
+def test_pinned_executor_request_payloads(
+    method: str, params: dict, invalid: dict
+) -> None:
+    request = {"id": 1, "method": method, "params": params}
+    validate_mounted("executor_tool_request", request)
+    with pytest.raises(ContractError):
+        validate_mounted(
+            "executor_tool_request", {**request, "params": {**params, **invalid}}
+        )
+
+
+def test_pinned_executor_reply_and_process_notifications() -> None:
+    validate_mounted("executor_reply", {"id": 1, "result": {"processId": "p1"}})
+    error = {"code": -32602, "message": "Invalid params"}
+    validate_mounted("executor_reply", {"id": 1, "error": error})
+    with pytest.raises(ContractError):
+        validate_mounted("executor_reply", {"id": 1, "result": {}, "error": error})
+    event = {"processId": "p1", "seq": 1}
+    output = {**event, "stream": "stdout", "chunk": "b2s="}
+    validate_mounted(
+        "executor_process_event", {"method": "process/output", "params": output}
+    )
+    validate_mounted(
+        "executor_process_event",
+        {"method": "process/exited", "params": {**event, "exitCode": 7}},
+    )
+    validate_mounted(
+        "executor_process_event", {"method": "process/closed", "params": event}
+    )
+    with pytest.raises(ContractError):
+        validate_mounted(
+            "executor_process_event", {"method": "process/exited", "params": event}
+        )
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["common.schema.json", "mounted.schema.json", "mounted_report.schema.json"],
+)
+def test_current_json_schemas_are_valid(filename: str) -> None:
+    path = Path(__file__).resolve().parents[1] / "contracts" / filename
+    Draft202012Validator.check_schema(json.loads(path.read_text(encoding="utf-8")))
 
 
 @pytest.mark.parametrize("task_id", ["B1.1", "C1", "own_search.v2-ru", "A" * 64])
-def test_task_id_is_preserved_in_history(result: dict, task_id: str) -> None:
-    validate("task_id", task_id)
-    result["task_id"] = task_id
-    validate("result", result)
+def test_task_id_matches_catalog_and_run_start(task_id: str) -> None:
+    validate_task_id(task_id)
+    validate_mounted(
+        "run_start",
+        {"run_id": "a" * 32, "prompt": "Run task", "timeout_s": 1, "task_id": task_id},
+    )
 
 
 @pytest.mark.parametrize(
@@ -66,272 +153,55 @@ def test_task_id_is_preserved_in_history(result: dict, task_id: str) -> None:
 )
 def test_task_id_rejects_unsafe_or_malformed_values(task_id: object) -> None:
     with pytest.raises(ContractError):
-        validate("task_id", task_id)
-
-
-def test_timeout_collection_failure_keep_independent_outcomes(result: dict) -> None:
-    result.update(execution_status="timeout", collection_status="incomplete")
-    result["errors"] = [
-        {"stage": "execution", "code": "timeout", "message": "Срок истёк"},
-        {"stage": "collection", "code": "copy_failed", "message": "Нет копии"},
-    ]
-    validate("result", result)
-    assert result["cleanup_status"] == "success"
-
-
-def test_actual_unknown_requires_reason_and_keeps_reservation(result: dict) -> None:
-    result["tokens"].update(actual=None, input=None, output=None, reserved=2000)
-    with pytest.raises(ContractError, match="причины"):
-        validate("result", result)
-    result["tokens"]["unknown_reason"] = "Поток оборван до usage"
-    validate("result", result)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        {"reserved": 29981},
-        {"actual": 19},
-        {"cached": 13},
-        {"limit": 30001},
-    ],
-)
-def test_invalid_token_accounting(result: dict, mutation: dict) -> None:
-    result["tokens"].update(mutation)
+        validate_task_id(task_id)
+    request = {"run_id": "a" * 32, "prompt": "Run task", "timeout_s": 1}
     with pytest.raises(ContractError):
-        validate("result", result)
+        validate_mounted("run_start", {**request, "task_id": task_id})
 
 
-def test_failed_cleanup_requires_error_but_does_not_erase_answer(result: dict) -> None:
-    result["cleanup_status"] = "failed"
-    with pytest.raises(ContractError, match="очистки"):
-        validate("result", result)
-    result["errors"] = [{"stage": "cleanup", "code": "timeout", "message": "Не удалён"}]
-    validate("result", result)
+def test_v1_run_start_allows_no_task_id() -> None:
+    request = {"run_id": "a" * 32, "prompt": "Run task", "timeout_s": 1}
+    validate_mounted("run_start", request)
+    validate_mounted("run_start", {**request, "task_id": None})
 
 
-def make_report(
-    result: dict,
-    task_ids: tuple[str, ...] = ("B1.1", "B2.1", "B3.1", "B4.1", "B5.1"),
-) -> dict:
-    rows = []
-    for index, task_id in enumerate(task_ids, 1):
-        item = deepcopy(result)
-        item.update(task_id=task_id, run_id=f"run-{index}")
-        if task_id == "B5.1":
-            item["evidence_status"] = "complete"
-        rows.append(
-            {
-                "task_id": item["task_id"],
-                "run_id": item["run_id"],
-                "result": item,
-                "checker_status": "passed",
-                "checker_reason": None,
-                "skip_reason": None,
-                "trace_path": f"{index}/events.jsonl",
-                "artifact_path": f"{index}/artifacts",
-            }
-        )
-    return {
-        "version": "v0",
-        "batch_id": "batch-1",
-        "provider_profile": "mock",
-        "started_at": result["started_at"],
-        "finished_at": result["finished_at"],
-        "tasks": rows,
-        "evaluated": len(rows),
-        "wrong_answers": 0,
-        "technical_skips": 0,
-        "success": True,
-        "course_model_status": {
-            "status": "unconfirmed",
-            "model_version": None,
-            "intelligence_index": None,
-            "checked_at": None,
-            "reason": "Фиктивная модель",
-        },
+def test_observed_tokens_keep_unknown_usage_distinct_from_zero() -> None:
+    tokens = {
+        "limit": 30_000,
+        "mode": "observed_usage",
+        "output_limit": 2048,
+        "actual": None,
+        "unknown_reason": "upstream_usage_unconfirmed",
+        "reserved": 2048,
+        "input": None,
+        "output": None,
+        "cached": None,
+        "over_target": None,
     }
-
-
-def test_full_report_success_is_derived_from_every_outcome(result: dict) -> None:
-    report = make_report(result)
-    validate("report", report)
-    report["tasks"][0]["checker_status"] = "failed"
-    report["wrong_answers"] = 1
-    with pytest.raises(ContractError, match="итог"):
-        validate("report", report)
-    report["success"] = False
-    validate("report", report)
-
-
-def test_report_rejects_duplicate_tasks_and_false_model_admission(result: dict) -> None:
-    report = make_report(result)
-    report["tasks"][1]["task_id"] = report["tasks"][0]["task_id"]
-    report["tasks"][1]["result"]["task_id"] = report["tasks"][0]["task_id"]
-    with pytest.raises(ContractError, match="Повторяющиеся идентификаторы задач"):
-        validate("report", report)
-    report = make_report(result)
-    report["course_model_status"]["status"] = "confirmed"
-    with pytest.raises(ContractError, match="Допуск"):
-        validate("report", report)
-
-
-def test_report_rejects_empty_dataset_even_with_zero_counters(result: dict) -> None:
-    with pytest.raises(ContractError, match="minItems"):
-        validate("report", make_report(result, ()))
-
-
-@pytest.mark.parametrize(
-    "task_ids",
-    [
-        ("C1",),
-        ("B6.1", "C1", "own_search.v2-ru", "B5.1", "B1.1", "B2.1"),
-    ],
-)
-def test_report_accepts_dataset_order_and_checks_actual_counts(
-    result: dict, task_ids: tuple[str, ...]
-) -> None:
-    report = make_report(result, task_ids)
-    validate("report", report)
-    report["tasks"][-1].update(
-        run_id=None,
-        result=None,
-        checker_status="not_run",
-        skip_reason="Прогон остановлен после сбоя",
-        trace_path=None,
-        artifact_path=None,
-    )
-    report.update(evaluated=len(task_ids) - 1, technical_skips=1, success=False)
-    validate("report", report)
-    report["technical_skips"] = 0
-    with pytest.raises(ContractError, match="число пропусков"):
-        validate("report", report)
-
-
-def test_aggregate_report_accepts_multiple_results_above_wire_message_limit(
-    result: dict,
-) -> None:
-    result["artifacts"] = [
-        {
-            "path": f"output/{index:03d}/" + "x" * 500,
-            "size_bytes": 1,
-            "sha256": "a" * 64,
-        }
-        for index in range(256)
-    ]
-    validate("result", result)
-    report = make_report(result, tuple(f"own-{index}" for index in range(18)))
-    assert len(json.dumps(report, ensure_ascii=False)) > 2_500_000
-    validate("report", report)
-
-
-def test_no_checker_on_incomplete_evidence_or_collection(result: dict) -> None:
-    report = make_report(result)
-    report["tasks"][4]["result"]["evidence_status"] = "incomplete"
-    with pytest.raises(ContractError, match="доказательства"):
-        validate("report", report)
-    report["tasks"][4]["checker_status"] = "not_run_evidence_incomplete"
-    report.update(evaluated=4, technical_skips=1, success=False)
-    validate("report", report)
-    report["tasks"][0]["result"].update(collection_status="not_started")
-    with pytest.raises(ContractError, match="неполной"):
-        validate("report", report)
-
-
-def test_evidence_binds_native_events_and_keeps_stdout_independent() -> None:
-    event = {
-        "type": "commandExecution",
-        "run_id": "run-1",
-        "thread_id": "thread-1",
-        "turn_id": "turn-1",
-        "item_id": "item-1",
-        "command": "echo stats.py",
-        "cwd": "/tmp",
-        "source": "agent",
-    }
-    evidence = {
-        "version": "v0",
-        "codex_version": "0.159.3",
-        "run_id": "run-1",
-        "thread_id": "thread-1",
-        "turn_id": "turn-1",
-        "complete": True,
-        "protected_inputs": True,
-        "stdout_truncated": True,
-        "input_manifest": {"input/stats.py": "a" * 64, "input/data.csv": "b" * 64},
-        "events": [
-            {**event, "phase": "started"},
-            {**event, "phase": "completed", "exit_code": 0},
-        ],
-    }
-    # Контракт сохраняет полное отрицательное доказательство; оценка — у чекера.
-    validate("evidence", evidence)
-    evidence["events"][1]["run_id"] = "other"
-    with pytest.raises(ContractError, match="другому"):
-        validate("evidence", evidence)
-    evidence["events"].pop()
-    with pytest.raises(ContractError, match="завершение"):
-        validate("evidence", evidence)
-    evidence["complete"] = False
-    validate("evidence", evidence)
-
-
-def observed_result(result: dict) -> dict:
-    profile = load_profiles(
-        Path("config/profiles.json"),
-        {"MODEL_ID": "custom-model", "MODEL_ENDPOINT": "https://provider.example/v1"},
-    )["api"]
-    result.update(
-        provider_profile="api",
-        model="custom-model",
-        provider_snapshot=profile.snapshot(),
-    )
-    result["tokens"].update(
-        mode="observed_usage",
-        output_limit=2048,
-        over_target=True,
-        input=31_000,
-        output=100,
-        actual=31_100,
-    )
-    return result
-
-
-def test_observed_overshoot_is_reported_without_forcing_failed_execution(
-    result: dict,
-) -> None:
-    result = observed_result(result)
-    validate("result", result)
-    assert result["execution_status"] == "success"
-    report = make_report(result)
-    report["provider_profile"] = "api"
-    validate("report", report)
-    assert report["success"] is True
-
-
-@pytest.mark.parametrize(
-    "change", [{"over_target": False}, {"mode": "strict"}, {"output_limit": 4096}]
-)
-def test_observed_budget_metadata_cannot_hide_or_relabel_overshoot(
-    result: dict, change: dict
-) -> None:
-    result = observed_result(result)
-    result["tokens"].update(change)
-    with pytest.raises(ContractError):
-        validate("result", result)
-
-
-def test_observed_unknown_usage_is_not_claimed_as_zero_or_upper_bound(
-    result: dict,
-) -> None:
-    result = observed_result(result)
-    result["tokens"].update(
-        actual=None,
-        over_target=None,
-        unknown_reason="upstream_usage_unconfirmed",
-        reserved=2048,
-    )
-    validate("result", result)
-    result["tokens"]["over_target"] = False
+    _validate_tokens(tokens)
     with pytest.raises(ContractError, match="превышения"):
-        validate("result", result)
+        _validate_tokens({**tokens, "over_target": False})
+    with pytest.raises(ContractError, match="требует причины"):
+        _validate_tokens({**tokens, "unknown_reason": None})
+    with pytest.raises(ContractError, match="резервирует"):
+        _validate_tokens({**tokens, "reserved": 2049})
+
+
+def test_observed_tokens_report_overshoot() -> None:
+    tokens = {
+        "limit": 30_000,
+        "mode": "observed_usage",
+        "output_limit": 2048,
+        "actual": 31_100,
+        "unknown_reason": None,
+        "reserved": 0,
+        "input": 30_000,
+        "output": 1100,
+        "cached": 0,
+        "over_target": True,
+    }
+    _validate_tokens(tokens)
+    with pytest.raises(ContractError, match="превышения"):
+        _validate_tokens({**tokens, "over_target": False})
+    with pytest.raises(ContractError, match="токенный предел"):
+        _validate_tokens({**tokens, "mode": "strict"})

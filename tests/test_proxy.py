@@ -69,6 +69,8 @@ def test_profile_rejects_usage_without_bound_and_incomplete_configuration() -> N
 
 def test_ledger_cumulative_cap_and_unknown_usage_survive_reload(tmp_path: Path) -> None:
     ledger = Ledger(tmp_path / "ledger.json", "mock")
+    assert ledger.inference_token is None
+    assert "token" not in json.loads(ledger.path.read_text(encoding="utf-8"))
     request_id = ledger.reserve(8000, 2000)
     ledger.settle(request_id, {"input_tokens": 7000, "output_tokens": 1000})
     ledger.reserve(9000, 2000)
@@ -197,7 +199,11 @@ def test_auth_preflight_conflict_idempotency_and_budget_before_upstream(
                 assert (await client.get("/health")).status == 401
                 accepted = await client.get("/v1/profiles/mock", headers=AUTH)
                 assert accepted.status == 200
-                assert (await accepted.json())["compatible"] is True
+                assert await accepted.json() == {
+                    "compatible": True,
+                    "provider_profile": "mock",
+                    "provider_snapshot": load_profiles(path)["mock"].snapshot(),
+                }
                 assert (
                     await client.get("/v0/profiles/mock", headers=AUTH)
                 ).status == 404
@@ -373,13 +379,64 @@ def test_profile_snapshot_survives_changed_configuration_after_restart(
     asyncio.run(scenario())
 
 
-def test_legacy_ledger_does_not_invent_profile_snapshot(tmp_path: Path) -> None:
-    Ledger(tmp_path / "legacy.json", "mock")
-    proxy = Proxy({}, tmp_path, TOKEN)
-    status = proxy.status("legacy", proxy.ledgers["legacy"])
-    assert status["model"] is None
-    assert status["provider_snapshot"] is None
-    assert status["profile_unknown_reason"] == "legacy_run_without_profile_snapshot"
+def test_unbound_ledger_is_inaccessible_but_keeps_reference_occupied(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy.json"
+    old_token = "legacy-plaintext-token"
+    path.write_text(
+        json.dumps(
+            {
+                "profile": "mock",
+                "token": old_token,
+                "input": 7,
+                "output": 5,
+                "cached": 0,
+                "reservations": {},
+                "closed": False,
+                "error": None,
+                "requests": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    profiles_path = Path("config/profiles.json")
+    snapshot = load_profiles(profiles_path)["mock"].snapshot()
+    identity = binding("bound")
+    Ledger(tmp_path / "bound.json", "mock", profile_snapshot=snapshot, binding=identity)
+
+    async def scenario() -> None:
+        app = create_app(profiles_path, tmp_path, TOKEN)
+        async with TestClient(TestServer(app)) as client:
+            url = "/v1/runs/legacy"
+            assert (await client.get(url, headers=AUTH)).status == 404
+            assert (await client.post(url + "/close", headers=AUTH)).status == 404
+            inference = await client.post(
+                url + "/responses", headers={"Authorization": "Bearer " + old_token}
+            )
+            assert inference.status == 401
+            reopened = await client.post(
+                url,
+                headers=AUTH,
+                json={**binding("legacy").public(), "provider_profile": "mock"},
+            )
+            assert reopened.status == 409
+            assert await reopened.text() == "run_conflict"
+            assert (await client.get("/health", headers=AUTH)).status == 200
+
+            bound = await client.get("/v1/runs/bound", headers=AUTH)
+            assert bound.status == 200
+            status = await bound.json()
+            assert all(status[key] == value for key, value in identity.public().items())
+            assert status["provider_snapshot"] == snapshot
+            assert status["closed"] is True
+            assert status["error"] == "interrupted"
+
+    asyncio.run(scenario())
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert "token" not in persisted
+    assert "profile_snapshot" not in persisted
+    assert (persisted["input"], persisted["output"]) == (7, 5)
 
 
 def test_close_cancels_stream_holds_reserve_and_allows_next_run(tmp_path: Path) -> None:

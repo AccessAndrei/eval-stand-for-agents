@@ -1,10 +1,11 @@
 """Границы файлового доступа по настоящему SFTP v3 на loopback."""
 
 import asyncio
+import errno
 import os
-from contextlib import aclosing
+from collections.abc import AsyncIterator, Iterator
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any
 
 import asyncssh
 import pytest
@@ -15,26 +16,47 @@ from client.export import WorkspaceExport
 from services.common.storage import Storage, StorageBudgetExceeded
 
 
-def public_key(private_key: asyncssh.SSHKey) -> str:
-    return private_key.export_public_key().decode("ascii").strip()
-
-
+@asynccontextmanager
 async def connect(
-    export: WorkspaceExport, key: asyncssh.SSHKey, *, host_key: str | None = None
-) -> asyncssh.SSHClientConnection:
-    known = asyncssh.import_known_hosts(
-        f"[127.0.0.1]:{export.port} {host_key or export.host_public_key}"
+    export: WorkspaceExport,
+    key: asyncssh.SSHKey,
+    *,
+    host_key: asyncssh.SSHKey | None = None,
+    offered_key: asyncssh.SSHKey | None = None,
+    username: str = "workspace",
+) -> AsyncIterator[asyncssh.SSHClientConnection]:
+    outcome: asyncio.Future[asyncssh.SSHClientConnection] = (
+        asyncio.get_running_loop().create_future()
     )
-    return await asyncssh.connect(
+    expected_host = host_key or asyncssh.import_public_key(export.host_public_key)
+
+    def failed(conn: asyncssh.SSHClientConnection, error: Exception) -> None:
+        outcome.set_exception(error)
+
+    async with asyncssh.listen_reverse(
         "127.0.0.1",
-        port=export.port,
-        username="export",
-        client_keys=[key],
-        known_hosts=known,
+        0,
+        username=username,
+        client_keys=[offered_key or key],
+        known_hosts=([expected_host], [], [], [], [], [], []),
         config=None,
         agent_path=None,
         login_timeout=5,
-    )
+        acceptor=outcome.set_result,
+        error_handler=failed,
+    ) as listener:
+        starting = asyncio.create_task(
+            export.connect("127.0.0.1", listener.get_port(), key, timeout=5)
+        )
+        try:
+            async with asyncio.timeout(5):
+                ssh = await outcome
+                await starting
+            async with ssh:
+                yield ssh
+        finally:
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
 
 
 def test_rw_keeps_protected_input_hidden_entries_and_outside_files_safe(
@@ -58,9 +80,8 @@ def test_rw_keeps_protected_input_hidden_entries_and_outside_files_safe(
             root, mode="rw", write_limit=128, protected_paths=["data/input"]
         )
         async with export:
-            assert await export.start(public_key(key)) == export.port
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client(sftp_version=3) as sftp,
             ):
                 assert set(await sftp.listdir("/")) == {"data", "vcs", "binary"}
@@ -109,14 +130,18 @@ def test_ro_requires_pinned_host_key_and_exact_client_key(tmp_path: Path) -> Non
     async def run() -> None:
         key = asyncssh.generate_private_key("ssh-ed25519")
         wrong = asyncssh.generate_private_key("ssh-ed25519")
+        for options, error in (
+            ({"offered_key": wrong}, asyncssh.PermissionDenied),
+            ({"host_key": wrong}, asyncssh.HostKeyNotVerifiable),
+            ({"username": "other"}, asyncssh.PermissionDenied),
+        ):
+            async with WorkspaceExport(tmp_path, mode="ro", write_limit=0) as export:
+                with pytest.raises(error):
+                    async with connect(export, key, **options):
+                        pytest.fail("Недоверенное SSH-подключение")
         async with WorkspaceExport(tmp_path, mode="ro", write_limit=0) as export:
-            await export.start(public_key(key))
-            with pytest.raises(asyncssh.PermissionDenied):
-                await connect(export, wrong)
-            with pytest.raises(asyncssh.HostKeyNotVerifiable):
-                await connect(export, key, host_key=public_key(wrong))
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
             ):
                 async with sftp.open("original", "rb") as file:
@@ -129,6 +154,8 @@ def test_ro_requires_pinned_host_key_and_exact_client_key(tmp_path: Path) -> Non
                     await sftp.remove("original")
                 with pytest.raises(asyncssh.SFTPError):
                     await sftp.mkdir("created")
+                with pytest.raises(asyncssh.ChannelOpenError):
+                    await ssh.create_process(command="true")
                 assert await export.close() is True
                 await asyncio.wait_for(ssh.wait_closed(), timeout=1)
 
@@ -148,9 +175,8 @@ def test_write_limit_covers_sparse_extensions_rewrites_and_new_objects(
         async with WorkspaceExport(
             tmp_path, mode="rw", write_limit=8, entry_limit=1
         ) as export:
-            await export.start(public_key(key))
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
             ):
                 async with sftp.open("file", "r+b") as file:
@@ -186,9 +212,8 @@ def test_sftp_transfers_exact_fit_reserve_on_write_and_growth(tmp_path: Path) ->
             write_limit=8,
             spend_write=lambda size: _spend_work_capacity(storage, reserve, size),
         ) as export:
-            await export.start(public_key(key))
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
                 sftp.open("answer", "w+b") as answer,
             ):
@@ -216,9 +241,8 @@ def test_stale_handle_after_local_replace_cannot_write_to_old_inode(
     async def run() -> None:
         key = asyncssh.generate_private_key("ssh-ed25519")
         async with WorkspaceExport(tmp_path, mode="rw", write_limit=32) as export:
-            await export.start(public_key(key))
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
             ):
                 async with sftp.open("file", "r+b") as file:
@@ -231,8 +255,9 @@ def test_stale_handle_after_local_replace_cannot_write_to_old_inode(
     assert (tmp_path / "file").read_bytes() == b"local edit"
 
 
+@pytest.mark.parametrize("release_fails", [False, True])
 def test_partial_local_write_yields_unconfirmed_drain(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_fails: bool
 ) -> None:
     write = os.pwrite
 
@@ -241,19 +266,35 @@ def test_partial_local_write_yields_unconfirmed_drain(
 
     monkeypatch.setattr(os, "pwrite", partial)
 
+    @contextmanager
+    def reserve(size: int) -> Iterator[None]:
+        try:
+            yield
+        finally:
+            if release_fails and size:
+                raise OSError(errno.EIO, "Ошибка освобождения резерва")
+
     async def run() -> None:
         key = asyncssh.generate_private_key("ssh-ed25519")
-        async with WorkspaceExport(tmp_path, mode="rw", write_limit=32) as export:
-            await export.start(public_key(key))
+        async with WorkspaceExport(
+            tmp_path, mode="rw", write_limit=32, spend_write=reserve
+        ) as export:
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
             ):
                 async with sftp.open("file", "wb") as file:
-                    with pytest.raises(asyncssh.SFTPError, match="Неполная запись"):
+                    assert not export.partial_write
+                    message = (
+                        "Ошибка освобождения резерва"
+                        if release_fails
+                        else "Неполная запись"
+                    )
+                    with pytest.raises(asyncssh.SFTPFailure, match=message):
                         await file.write(b"foo")
                 assert await export.close() is False
                 assert await export.close() is False
+                assert export.partial_write
 
     asyncio.run(run())
     assert (tmp_path / "file").read_bytes() == b"f"
@@ -267,9 +308,8 @@ def test_overlapping_root_listings_each_see_all_200_entries(tmp_path: Path) -> N
     async def run() -> None:
         key = asyncssh.generate_private_key("ssh-ed25519")
         async with WorkspaceExport(tmp_path, mode="ro", write_limit=0) as export:
-            await export.start(public_key(key))
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
             ):
                 listings = await asyncio.gather(sftp.listdir("/"), sftp.listdir("/"))
@@ -291,7 +331,7 @@ def test_git_cannot_be_selected_by_path_or_alias(tmp_path: Path) -> None:
         for excluded in (internal, alias):
             async with WorkspaceExport(excluded, mode="ro", write_limit=0) as export:
                 with pytest.raises(ValueError, match=r"\.git"):
-                    await export.start(public_key(key))
+                    await export.connect("127.0.0.1", 1, key, timeout=5)
 
     asyncio.run(run())
 
@@ -311,9 +351,8 @@ def test_directory_handle_counts_against_limit_and_rejects_local_move(
     async def run() -> None:
         key = asyncssh.generate_private_key("ssh-ed25519")
         async with WorkspaceExport(root, mode="ro", write_limit=0) as export:
-            await export.start(public_key(key))
             async with (
-                await connect(export, key) as ssh,
+                connect(export, key) as ssh,
                 ssh.start_sftp_client() as sftp,
             ):
                 async with aclosing(sftp.scandir("directory")) as entries:
@@ -332,37 +371,39 @@ def test_directory_handle_counts_against_limit_and_rejects_local_move(
     asyncio.run(run())
 
 
-def test_cancel_during_start_revokes_listener_and_prevents_reuse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original_create = asyncssh.create_server
-
+def test_cancel_during_handshake_closes_outbound_connection(tmp_path: Path) -> None:
     async def run() -> None:
-        bound = asyncio.Event()
-        resume = asyncio.Event()
-        port = 0
+        connected = asyncio.Event()
+        disconnected = asyncio.Event()
 
-        async def create_server(*args: Any, **kwargs: Any) -> asyncssh.SSHAcceptor:
-            nonlocal port
-            acceptor = await original_create(*args, **kwargs)
-            port = acceptor.get_port()
-            bound.set()
-            await resume.wait()
-            return acceptor
+        async def wait_on_connection(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            connected.set()
+            try:
+                await reader.read()
+                disconnected.set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
 
-        monkeypatch.setattr(asyncssh, "create_server", create_server)
+        listener = await asyncio.start_server(wait_on_connection, "127.0.0.1", 0)
+        port = listener.sockets[0].getsockname()[1]
         key = asyncssh.generate_private_key("ssh-ed25519")
-        async with WorkspaceExport(tmp_path, mode="rw", write_limit=32) as export:
-            starting = asyncio.create_task(export.start(public_key(key)))
-            await asyncio.wait_for(bound.wait(), timeout=1)
+        async with (
+            listener,
+            WorkspaceExport(tmp_path, mode="rw", write_limit=32) as export,
+        ):
+            starting = asyncio.create_task(
+                export.connect("127.0.0.1", port, key, timeout=5)
+            )
+            await asyncio.wait_for(connected.wait(), timeout=1)
             starting.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await starting
             with pytest.raises(RuntimeError, match="закрыт"):
-                await export.start(public_key(key))
-            resume.set()
+                await export.connect("127.0.0.1", port, key, timeout=5)
+            await asyncio.wait_for(disconnected.wait(), timeout=1)
             assert await export.close() is True
-            with pytest.raises(ConnectionRefusedError):
-                await asyncio.open_connection("127.0.0.1", port)
 
     asyncio.run(run())

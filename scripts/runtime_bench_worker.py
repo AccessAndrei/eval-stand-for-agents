@@ -93,12 +93,10 @@ def measure_filesystem(root: Path, repeats: int) -> list[dict[str, int]]:
         output, data = write_file(root, trial), write_data(trial)
         start = perf_counter_ns()
         with output.open("xb") as file:
-            written = file.write(data)
+            file.write(data)
             file.flush()
             os.fsync(file.fileno())
         samples["write_ns"] = perf_counter_ns() - start
-        if written != len(data):
-            raise RuntimeError("write_incomplete")
         trials.append(samples)
     return trials
 

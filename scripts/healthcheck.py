@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import subprocess
-from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -49,7 +48,7 @@ def check(
             return response.status == 200 and healthy_payload(
                 payload, budget_capabilities
             )
-    except (HTTPError, URLError, OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError):
         return False
 
 

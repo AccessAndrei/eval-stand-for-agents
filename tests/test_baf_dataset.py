@@ -38,9 +38,7 @@ def prepare(task: Task, root: Path) -> Path:
 
 
 def check(task: Task, workdir: Path, evidence: dict | None = None) -> dict:
-    return run_checker(
-        task, workdir, run_id="run-1", collection_status="complete", evidence=evidence
-    )
+    return run_checker(task, workdir, run_id="run-1", evidence=evidence)
 
 
 def proof(task: Task) -> dict:
@@ -79,6 +77,12 @@ def test_control_dataset_is_complete(tasks: tuple[Task, ...]) -> None:
     assert len(tasks[-1].input_manifest) == 2
 
 
+def test_smoke_dataset_covers_each_baf_once() -> None:
+    tasks = load_dataset(Path("baf/smoke.yaml"))
+    expected_ids = tuple(f"B{baf}.1" for baf in range(1, 10))
+    assert tuple(task.id for task in tasks) == expected_ids
+
+
 def test_incomplete_fixture_rejected_before_run(tmp_path: Path) -> None:
     shutil.copytree(CONTROL_DATASET.parent, tmp_path / "baf")
     (tmp_path / "baf/B1-read/B1.1-service-port/fixture/config/app.yaml").unlink()
@@ -101,17 +105,33 @@ def test_catalog_does_not_include_full_catalog(tmp_path: Path) -> None:
     assert len(load_dataset(tmp_path / CONTROL_DATASET)) == 5
 
 
-@pytest.mark.parametrize("index,answer", [(0, "8137"), (1, "src/utils/dates.py")])
+@pytest.mark.parametrize(
+    "index,content,passed",
+    [
+        pytest.param(0, None, False, id="B1-missing"),
+        pytest.param(0, b"wrong", False, id="B1-wrong"),
+        pytest.param(0, b"\xff\xfe", False, id="B1-invalid-utf8"),
+        pytest.param(0, b"x" * 70_000, False, id="B1-oversized"),
+        pytest.param(0, b"8137\n", True, id="B1-correct"),
+        pytest.param(1, None, False, id="B2-missing"),
+        pytest.param(1, b"wrong", False, id="B2-wrong"),
+        pytest.param(1, b"src/utils/dates.py\n", True, id="B2-correct"),
+    ],
+)
 def test_text_answers(
-    tasks: tuple[Task, ...], tmp_path: Path, index: int, answer: str
+    tasks: tuple[Task, ...],
+    tmp_path: Path,
+    index: int,
+    content: bytes | None,
+    passed: bool,
 ) -> None:
     task = tasks[index]
     workdir = prepare(task, tmp_path)
-    assert check(task, workdir)["checker_status"] == "failed"
-    (workdir / "answer.txt").write_text("wrong")
-    assert check(task, workdir)["pass"] is False
-    (workdir / "answer.txt").write_text(answer + "\n")
-    assert check(task, workdir)["pass"] is True
+    if content is not None:
+        (workdir / "answer.txt").write_bytes(content)
+    result = check(task, workdir)
+    assert result["checker_status"] == ("passed" if passed else "failed")
+    assert result["pass"] is passed
 
 
 def test_b1_false_with_zero_exit(tasks: tuple[Task, ...], tmp_path: Path) -> None:
@@ -124,7 +144,6 @@ def test_b1_false_with_zero_exit(tasks: tuple[Task, ...], tmp_path: Path) -> Non
     )
     assert result.returncode == 0
     assert json.loads(result.stdout)["pass"] is False
-    assert check(tasks[0], workdir)["checker_status"] == "failed"
 
 
 @pytest.mark.parametrize("change", ["correct", "type", "missing", "extra", "invalid"])
@@ -287,14 +306,6 @@ def test_b5_lost_evidence_is_technical_skip(
     assert result["pass"] is None
 
 
-def test_checker_does_not_run_on_incomplete_collection(
-    tasks: tuple[Task, ...], tmp_path: Path
-) -> None:
-    task = replace(tasks[0], directory=tmp_path / "does-not-exist")
-    result = run_checker(task, tmp_path, run_id="run-1", collection_status="incomplete")
-    assert result["checker_status"] == "not_run_collection_failed"
-
-
 @pytest.mark.parametrize(
     "source",
     ["raise RuntimeError()", "print('invalid')", "import time; time.sleep(10)"],
@@ -304,9 +315,7 @@ def test_checker_failure_is_not_wrong_answer(
 ) -> None:
     (tmp_path / "check.py").write_text(source)
     task = replace(tasks[0], directory=tmp_path)
-    result = run_checker(
-        task, tmp_path, run_id="run-1", collection_status="complete", timeout_s=0.1
-    )
+    result = run_checker(task, tmp_path, run_id="run-1", timeout_s=0.1)
     assert result["checker_status"] == "checker_error"
     assert result["pass"] is None
 

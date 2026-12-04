@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Coroutine, ParamSpec, TypeVar
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from services.sandbox_manager import manager as manager_module
@@ -21,6 +22,7 @@ from services.sandbox_manager.provenance import (
 )
 from services.sandbox_manager.server import MANAGER, create_app, health
 from services.sandbox_manager.tunnel import _request, connection
+from services.sandbox_manager.workspace_driver import WorkspaceDriver
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -40,10 +42,23 @@ class FakeDocker:
         self.volumes: dict[str, dict] = {}
         self.calls: list[list[str]] = []
         self.failure: str | None = None
+        self.mount_ready = True
 
     async def inspect(self, kind: str, name: str) -> dict | None:
         return deepcopy(
             (self.volumes if kind == "volume" else self.containers).get(name)
+        )
+
+    def container_name(self, identifier: str) -> str:
+        if identifier in self.containers:
+            return identifier
+        return next(
+            (
+                name
+                for name, info in self.containers.items()
+                if info.get("Id") == identifier
+            ),
+            identifier,
         )
 
     def labels(self, args: list[str]) -> dict[str, str]:
@@ -66,6 +81,7 @@ class FakeDocker:
             self.volumes.setdefault(
                 args[-1],
                 {
+                    "Name": args[-1],
                     "Labels": self.labels(args),
                     "Driver": args[args.index("--driver") + 1]
                     if "--driver" in args
@@ -81,6 +97,10 @@ class FakeDocker:
             self.volumes.pop(args[-1], None)
         elif args[0] in {"create", "run"}:
             name = args[args.index("--name") + 1]
+            if "--pid" in args:
+                target = args[args.index("--pid") + 1].removeprefix("container:")
+                if self.container_name(target) not in self.containers:
+                    raise DockerError("sandbox_missing")
             mounts = []
             if "--mount" in args:
                 mount = args[args.index("--mount") + 1]
@@ -88,32 +108,54 @@ class FakeDocker:
                 mounts = [
                     {
                         "Destination": parts["dst"],
+                        "Type": parts["type"],
                         "Name": parts["src"],
+                        "Driver": parts["volume-driver"],
                         "RW": "readonly" not in mount,
                     }
                 ]
             self.containers[name] = {
-                "Id": name,
+                "Id": f"{len(self.calls):064x}",
                 "Name": "/" + name,
                 "Config": {"Labels": self.labels(args)},
                 "Mounts": mounts,
             }
         elif args[0] == "rm":
-            self.containers.pop(args[-1], None)
+            self.containers.pop(self.container_name(args[-1]), None)
         elif args[0] == "start":
-            container = self.containers[args[-1]]
-            container["State"] = {"Running": True, "Paused": False}
-            for mount in container["Mounts"]:
-                if mount["Destination"] == "/work":
-                    self.volumes[mount["Name"]]["Status"] = {"Ready": True}
+            sandbox = self.containers[args[-1]]
+            sandbox["State"] = {"Running": True, "Paused": False}
+            for mount in sandbox["Mounts"]:
+                self.volumes[mount["Name"]]["Status"] = {"Ready": self.mount_ready}
         elif args[0] in {"pause", "unpause"}:
-            self.containers[args[-1]]["State"]["Paused"] = args[0] == "pause"
+            self.containers[self.container_name(args[-1])]["State"]["Paused"] = (
+                args[0] == "pause"
+            )
         return DockerReply(b"", b"", 0)
 
 
+class FakeWorkspaceDriver(WorkspaceDriver):
+    async def start(self) -> str:
+        return self.name
+
+    @property
+    def name(self) -> str:
+        return "workspace:test"
+
+    async def stop(self) -> None:
+        await self.docker.command(["plugin", "rm", self.name])
+
+
 @pytest.fixture
-def manager(tmp_path: Path) -> Manager:
-    return Manager(tmp_path, "test", "sandbox:test", docker=FakeDocker())
+def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Manager:
+    monkeypatch.setattr(manager_module, "WorkspaceDriver", FakeWorkspaceDriver)
+    return Manager(
+        tmp_path,
+        "test",
+        "sandbox:test",
+        docker=FakeDocker(),
+        ipc_volume="test-workspace-ipc",
+    )
 
 
 @run_async
@@ -135,8 +177,7 @@ async def test_shutdown_v1_requires_authentication_and_stops_admission(
 
 
 @pytest.fixture
-def mounted_request(manager: Manager) -> dict:
-    manager.workspace_driver = SimpleNamespace(name="driver:local")
+def mounted_request() -> dict:
     return {
         "version": "v1",
         "project_id": "test",
@@ -147,9 +188,39 @@ def mounted_request(manager: Manager) -> dict:
 
 
 @run_async
-async def test_mounted_provision_and_release_keep_the_workspace_isolated(
-    manager: Manager, mounted_request: dict
+async def test_manager_finalizer_cleans_before_waiting_for_connect_clients(
+    manager: Manager, mounted_request: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    listener_closed = asyncio.Event()
+
+    class Tunnel:
+        def close(self) -> None:
+            listener_closed.set()
+
+        async def wait_closed(self) -> None:
+            assert listener_closed.is_set()
+            assert manager.closing
+            assert not manager.docker.containers
+
+    async def serve_tunnel(*args: object) -> Tunnel:
+        return Tunnel()
+
+    monkeypatch.setattr("services.sandbox_manager.server.serve_tunnel", serve_tunnel)
+    runner = web.AppRunner(create_app(manager, "manager-token-for-finalizer"))
+    await runner.setup()
+    opened = await manager.provision_mounted(mounted_request)
+    manager._path(opened["session_id"]).unlink()
+    await runner.cleanup()
+
+    assert manager._load(opened["session_id"])["cleanup_status"] == "success"
+
+
+@pytest.mark.parametrize("mode", ["ro", "rw"])
+@run_async
+async def test_mounted_provision_and_release_keep_the_workspace_isolated(
+    manager: Manager, mounted_request: dict, mode: str
+) -> None:
+    mounted_request = {**mounted_request, "mode": mode}
     opened = await manager.provision_mounted(mounted_request)
     assert opened["state"] == "ready"
     assert await manager.provision_mounted(mounted_request) == opened
@@ -159,7 +230,17 @@ async def test_mounted_provision_and_release_keep_the_workspace_isolated(
     assert create[create.index("--network") + 1] == "none"
     assert create[create.index("--cap-drop") + 1] == "ALL"
     assert not any(arg.startswith("/work:") for arg in create)
-    assert ",dst=/work,volume-nocopy,readonly" in create[create.index("--mount") + 1]
+    [volume] = manager.docker.volumes.values()
+    assert volume["Options"] == {
+        "workspace_ref": mounted_request["workspace_ref"],
+        "mode": mode,
+    }
+    assert volume["Driver"] == manager.workspace_driver.name
+    readonly = ",readonly" if mode == "ro" else ""
+    assert create[create.index("--mount") + 1] == (
+        f"type=volume,src={volume['Name']},dst=/work,volume-nocopy{readonly},"
+        f"volume-driver={manager.workspace_driver.name}"
+    )
     request = {
         key: opened[key] for key in ("version", "project_id", "session_id", "handle")
     }
@@ -172,6 +253,17 @@ async def test_mounted_provision_and_release_keep_the_workspace_isolated(
     ] == []
     remove = [call for call in manager.docker.calls if "rm" in call[:2]]
     assert [call[0] for call in remove] == ["rm", "volume"]
+
+
+@run_async
+async def test_mounted_journal_with_previous_version_still_reopens(
+    manager: Manager, mounted_request: dict
+) -> None:
+    opened = await manager.provision_mounted(mounted_request)
+    session_id = opened["session_id"]
+    record = manager._load(session_id)
+    manager._save({**record, "version": "v0"})
+    assert await manager.lookup_mounted(session_id, "test") == opened
 
 
 @run_async
@@ -192,7 +284,12 @@ async def test_parallel_mounted_sessions_hold_slot_through_ssh_cleanup(
     )
     assert opened["state"] == another["state"] == "ready"
     assert opened["handle"] != another["handle"]
-    assert len(manager.docker.containers) == len(manager.docker.volumes) == 2
+    assert {
+        sandbox["Mounts"][0]["Name"] for sandbox in manager.docker.containers.values()
+    } == set(manager.docker.volumes)
+    assert {
+        volume["Options"]["workspace_ref"] for volume in manager.docker.volumes.values()
+    } == {mounted_request["workspace_ref"], second["workspace_ref"]}
     with pytest.raises(ManagerError, match="busy"):
         await manager.admit_mounted(third)
     assert not manager._path(third["session_id"]).exists()
@@ -200,6 +297,7 @@ async def test_parallel_mounted_sessions_hold_slot_through_ssh_cleanup(
         key: opened[key] for key in ("version", "project_id", "session_id", "handle")
     }
     await manager.release_mounted(request, opened["handle"])
+    assert len(manager.docker.volumes) == 1
     with pytest.raises(ManagerError, match="busy"):
         await manager.admit_mounted(third)
     assert await manager.return_mounted_admission(mounted_request) == {
@@ -304,7 +402,9 @@ async def test_mounted_turn_is_bound_once_and_collects_only_metadata(
     assert await link_a.process.stdout.readexactly(13) == b"native-output"
     assert calls[0][-3] == manager_module.MOUNTED_EXEC_WRAPPER
     assert calls[0][-1] == "/usr/local/bin/codex"
-    assert "/work" in calls[0]
+    sandbox_id = manager._load(control["session_id"])["mounted_sandbox_id"]
+    workdir = calls[0].index("--workdir")
+    assert calls[0][workdir + 1 : workdir + 3] == ["/work", sandbox_id]
     with pytest.raises(ManagerError, match="execution_cannot_replay"):
         await manager.connect_mounted(*connection)
     if timed_out:
@@ -347,6 +447,10 @@ async def test_mounted_turn_is_bound_once_and_collects_only_metadata(
         "unpause",
         "verify_quiescent",
     ]
+    assert [call[call.index("--pid") + 1] for call in barrier if call[0] == "run"] == [
+        f"container:{sandbox_id}",
+        f"container:{sandbox_id}",
+    ]
     old_status = await manager.reserve_mounted_run(reserve, handle)
     old_sandbox = manager._load(control["session_id"])["mounted_sandbox_id"]
     old_volumes = set(manager.docker.volumes)
@@ -369,7 +473,13 @@ async def test_mounted_turn_is_bound_once_and_collects_only_metadata(
     assert (await manager.collect_mounted_run(request_b, handle))["writers_stopped"]
     assert (await manager.release_mounted(control, handle))["state"] == "released"
     assert await manager.collect_mounted_run(request, handle) == result
-    restarted = Manager(manager.root, "test", manager.image, docker=manager.docker)
+    restarted = Manager(
+        manager.root,
+        "test",
+        manager.image,
+        docker=manager.docker,
+        ipc_volume="test-workspace-ipc",
+    )
     assert await restarted.collect_mounted_run(request, handle) == result
     assert await restarted.reserve_mounted_run(reserve, handle) == old_status
 
@@ -387,7 +497,7 @@ async def test_mounted_lookup_reports_lost_mount_without_changing_resources(
     assert status["state"] == "failed" and status["handle"] == opened["handle"]
     assert status["errors"][-1]["code"] == "workspace_mount_lost"
     assert path.read_bytes() == before
-    assert manager.docker.volumes and manager.docker.containers
+    assert manager.docker.containers
 
 
 @run_async
@@ -593,6 +703,37 @@ async def test_unconfirmed_mounted_stop_closes_session_and_refuses_new_turn(
 
 
 @run_async
+async def test_quiesce_refuses_a_replacement_after_pause_confirmation(
+    manager: Manager, mounted_request: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = await manager.provision_mounted(mounted_request)
+    record = manager._load(opened["session_id"])
+    sandbox_id = record["mounted_sandbox_id"]
+    inspect = manager.docker.inspect
+
+    async def replace_after_pause(kind: str, name: str) -> dict | None:
+        info = await inspect(kind, name)
+        if (
+            kind == "container"
+            and info
+            and info["Id"] == sandbox_id
+            and info["State"]["Paused"]
+        ):
+            replacement = manager.docker.containers[name]
+            replacement["Id"] = "f" * 64
+            replacement["State"]["Paused"] = False
+        return info
+
+    monkeypatch.setattr(manager.docker, "inspect", replace_after_pause)
+    with pytest.raises(DockerError, match="sandbox_missing"):
+        await manager._quiesce_mounted(record)
+
+    [collector] = [call for call in manager.docker.calls if call[0] == "run"]
+    assert collector[collector.index("--pid") + 1] == f"container:{sandbox_id}"
+    assert not any(call[0] == "unpause" for call in manager.docker.calls)
+
+
+@run_async
 async def test_lost_provision_release_fences_delayed_post(
     manager: Manager, mounted_request: dict
 ) -> None:
@@ -618,25 +759,35 @@ async def test_lost_provision_release_fences_delayed_post(
     assert await manager.provision_mounted(later) == released
 
 
+@pytest.mark.parametrize("kind", ["container", "volume"])
 @run_async
 async def test_release_fence_does_not_claim_unrecorded_resource(
-    manager: Manager, mounted_request: dict
+    manager: Manager, mounted_request: dict, kind: str
 ) -> None:
     session_id = mounted_request["session_id"]
     name = manager_module.resource_name(manager.project, session_id)
-    manager.docker.containers[name] = {"Id": "foreign"}
+    if kind == "volume":
+        name = manager_module.docker_name(name, "workspace")
+    resources = (
+        manager.docker.volumes if kind == "volume" else manager.docker.containers
+    )
+    resources[name] = {"Id": "foreign"}
     with pytest.raises(ManagerError, match="workspace_cleanup_unconfirmed"):
         await manager.fence_mounted_release(mounted_request, session_id)
-    assert manager.docker.containers[name]["Id"] == "foreign"
+    assert resources[name]["Id"] == "foreign"
     assert not manager._path(session_id).exists()
     assert manager.docker.calls == []
 
 
+@pytest.mark.parametrize("start_fails", [False, True])
 @run_async
 async def test_mounted_mount_failure_is_recoverable_without_file_copy(
-    manager: Manager, mounted_request: dict
+    manager: Manager,
+    mounted_request: dict,
+    start_fails: bool,
 ) -> None:
-    manager.docker.failure = "start"
+    manager.docker.mount_ready = False
+    manager.docker.failure = "start" if start_fails else None
     with pytest.raises(ManagerError, match="provision_failed"):
         await manager.provision_mounted(mounted_request)
     failed = await manager.provision_mounted(mounted_request)
@@ -682,11 +833,78 @@ async def test_unconfirmed_mounted_cleanup_blocks_readiness(
     with pytest.raises(ManagerError, match="cleanup_failed") as error:
         await health(SimpleNamespace(app={MANAGER: manager}))
     assert error.value.http_status == 503
+    with pytest.raises(ManagerError, match="cleanup_failed") as error:
+        await manager.shutdown()
+    assert error.value.http_status == 503
+    assert manager.docker.containers
     manager.docker.failure = None
     assert (await manager.release_mounted(request, opened["handle"]))[
         "cleanup_status"
     ] == "success"
     assert not manager.unclean_workspaces
+
+
+@run_async
+async def test_shutdown_removes_workspace_volume_before_plugin(
+    manager: Manager, mounted_request: dict
+) -> None:
+    await manager.admit_mounted(mounted_request)
+    await manager.provision_mounted(mounted_request)
+    [volume] = manager.docker.volumes
+    await manager.shutdown()
+    assert not manager.docker.containers and not manager.docker.volumes
+    removals = [call[:2] for call in manager.docker.calls if "rm" in call[:2]]
+    assert removals == [["rm", "-f"], ["volume", "rm"], ["plugin", "rm"]]
+    assert ["volume", "rm", volume] in manager.docker.calls
+    with pytest.raises(ManagerError, match="manager_stopping"):
+        await manager.admit_mounted(mounted_request)
+
+
+@run_async
+async def test_failed_volume_removal_does_not_block_independent_cleanup(
+    manager: Manager,
+    mounted_request: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await manager.admit_mounted(mounted_request)
+    other_request = {
+        **mounted_request,
+        "session_id": "c" * 32,
+        "workspace_ref": "d" * 32,
+    }
+    await manager.admit_mounted(other_request)
+    await manager.provision_mounted(mounted_request)
+    [volume] = manager.docker.volumes
+    other = await manager.provision_mounted(other_request)
+    command = manager.docker.command
+
+    async def volume_in_use(args: list[str], **kwargs: Any) -> DockerReply:
+        if args == ["volume", "rm", volume]:
+            raise DockerError("volume_in_use")
+        return await command(args, **kwargs)
+
+    monkeypatch.setattr(manager.docker, "command", volume_in_use)
+    with pytest.raises(ManagerError, match="cleanup_failed"):
+        await manager.shutdown()
+
+    assert set(manager.docker.volumes) == {volume}
+    assert manager._load(other["session_id"])["cleanup_status"] == "success"
+    assert not any(call[0] == "plugin" for call in manager.docker.calls)
+
+
+@run_async
+async def test_shutdown_refuses_invalid_terminal_workspace_binding(
+    manager: Manager, mounted_request: dict
+) -> None:
+    await manager.admit_mounted(mounted_request)
+    record = manager._load(mounted_request["session_id"])
+    record.update(state="released", cleanup_status="success", workspace={})
+    manager._save(record)
+
+    with pytest.raises(ManagerError, match="workspace_cleanup_unconfirmed"):
+        await manager.shutdown()
+
+    assert not any(call[0] == "plugin" for call in manager.docker.calls)
 
 
 @run_async
@@ -723,34 +941,182 @@ async def test_enospc_in_reserved_journal_never_prevents_active_cleanup(
     operation: str,
 ) -> None:
     opened = await manager.provision_mounted(mounted_request)
-    if operation == "shutdown":
-
-        async def stop_driver() -> None:
-            pass
-
-        manager.workspace_driver.stop = stop_driver
 
     def disk_full(reserve: Path, path: Path, value: object) -> None:
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(manager.capacity.storage, "write_reserved", disk_full)
-    await getattr(manager, operation)()
+    if operation == "shutdown":
+        with pytest.raises(ManagerError, match="cleanup_failed"):
+            await manager.shutdown()
+    else:
+        await manager.recover()
     assert not manager.docker.containers and not manager.docker.volumes
     assert manager.persistence_failed
     assert manager._load(opened["session_id"])["cleanup_status"] == "not_started"
 
 
+@pytest.mark.parametrize("operation", ["shutdown", "recover"])
+@pytest.mark.parametrize("sandbox_exists", [False, True])
 @run_async
-async def test_orphan_cleanup_without_journal_preserves_foreign_container(
+async def test_orphan_cleanup_without_journal_preserves_foreign_resources(
     manager: Manager,
     mounted_request: dict,
+    operation: str,
+    sandbox_exists: bool,
 ) -> None:
     opened = await manager.provision_mounted(mounted_request)
     manager._path(opened["session_id"]).unlink()
+    if not sandbox_exists:
+        manager.docker.containers.clear()
     manager.docker.containers["foreign"] = {"Config": {"Labels": {}}}
-    await manager.recover()
+    manager.docker.volumes["foreign"] = {"Labels": {}}
+    await getattr(manager, operation)()
     assert set(manager.docker.containers) == {"foreign"}
-    assert not manager.docker.volumes
+    assert set(manager.docker.volumes) == {"foreign"}
     result = await manager.lookup_mounted(opened["session_id"], "test")
     assert result["handle"] == opened["handle"]
     assert result["cleanup_status"] == "success"
+
+
+@run_async
+async def test_shutdown_preserves_conflict_and_releases_independent_session(
+    manager: Manager, mounted_request: dict
+) -> None:
+    opened = await manager.provision_mounted(mounted_request)
+    record = manager._load(opened["session_id"])
+    other = await manager.provision_mounted(
+        {**mounted_request, "session_id": "c" * 32, "workspace_ref": "d" * 32}
+    )
+    manager._save({**record, "state": "released", "cleanup_status": "success"})
+    journal = manager._path(opened["session_id"])
+    previous = journal.read_bytes()
+
+    with pytest.raises(ManagerError, match="workspace_cleanup_unconfirmed"):
+        await manager.shutdown()
+
+    assert journal.read_bytes() == previous
+    assert set(manager.docker.containers) == {record["name"]}
+    assert manager._load(other["session_id"])["cleanup_status"] == "success"
+
+
+@run_async
+async def test_shutdown_preserves_unreadable_journal_and_releases_independent_session(
+    manager: Manager, mounted_request: dict
+) -> None:
+    other_request = {
+        **mounted_request,
+        "session_id": "c" * 32,
+        "workspace_ref": "d" * 32,
+    }
+    await manager.admit_mounted(mounted_request)
+    await manager.admit_mounted(other_request)
+    opened = await manager.provision_mounted(mounted_request)
+    other = await manager.provision_mounted(other_request)
+    record = manager._load(opened["session_id"])
+    journal = manager._path(opened["session_id"])
+    journal.write_bytes(b"{")
+
+    with pytest.raises(ManagerError, match="cleanup_failed") as error:
+        await manager.shutdown()
+
+    assert error.value.http_status == 503
+    assert journal.read_bytes() == b"{"
+    assert set(manager.docker.containers) == {record["name"]}
+    assert set(manager.docker.volumes) == {
+        manager_module.docker_name(record["name"], "workspace")
+    }
+    assert manager._load(other["session_id"])["cleanup_status"] == "success"
+
+
+@run_async
+async def test_shutdown_preserves_volume_with_conflicting_binding(
+    manager: Manager, mounted_request: dict
+) -> None:
+    await manager.admit_mounted(mounted_request)
+    opened = await manager.provision_mounted(mounted_request)
+    record = manager._load(opened["session_id"])
+    other_request = {
+        **mounted_request,
+        "session_id": "c" * 32,
+        "workspace_ref": "d" * 32,
+    }
+    await manager.admit_mounted(other_request)
+    other = await manager.provision_mounted(other_request)
+    journal = manager._path(opened["session_id"])
+    record["workspace"]["workspace_ref"] = other_request["workspace_ref"]
+    manager._save(record)
+    previous = journal.read_bytes()
+
+    with pytest.raises(ManagerError, match="orphan_handle_conflict"):
+        await manager.shutdown()
+
+    assert journal.read_bytes() == previous
+    assert set(manager.docker.containers) == {record["name"]}
+    assert set(manager.docker.volumes) == {
+        manager_module.docker_name(record["name"], "workspace")
+    }
+    assert manager._load(other["session_id"])["cleanup_status"] == "success"
+
+
+@run_async
+async def test_recovery_does_not_confirm_snapshot_cleanup(
+    manager: Manager, mounted_request: dict
+) -> None:
+    opened = await manager.provision_mounted(mounted_request)
+    session_id = opened["session_id"]
+    record = manager._load(session_id)
+    record.pop("workspace")
+    manager._save(record)
+    manager.docker.containers[record["name"]]["Config"]["Labels"] = manager._labels(
+        record, "sandbox"
+    )
+    journal = manager._path(session_id)
+    previous = journal.read_bytes()
+
+    with pytest.raises(ManagerError, match="workspace_cleanup_unconfirmed"):
+        await manager.recover()
+
+    assert journal.read_bytes() == previous
+    assert set(manager.docker.containers) == {record["name"]}
+
+
+@run_async
+async def test_recover_orphan_collector_without_sandbox(
+    manager: Manager, mounted_request: dict
+) -> None:
+    opened = await manager.provision_mounted(mounted_request)
+    session_id = opened["session_id"]
+    record = manager._load(session_id)
+    collector = manager_module.docker_name(record["name"], "collector")
+    other_id = "f" * 32
+    other_sandbox = manager_module.resource_name(manager.project, other_id)
+    other_collector = manager_module.docker_name(other_sandbox, "collector")
+    other_labels = manager._labels({**record, "run_id": other_id}, "collector")
+    other_labels[f"{manager_module.PREFIX}.owner"] = "foreign"
+    unbound_id = "e" * 32
+    unbound_record = {**record, "run_id": unbound_id}
+    unbound_record.pop("workspace")
+    unbound_sandbox = manager_module.resource_name(manager.project, unbound_id)
+    manager.docker.containers = {
+        collector: {
+            "Id": "owned-collector-id",
+            "Config": {"Labels": manager._labels(record, "collector")},
+        },
+        other_collector: {
+            "Id": "foreign-collector-id",
+            "Config": {"Labels": other_labels},
+        },
+        unbound_sandbox: {
+            "Id": "unbound-sandbox-id",
+            "Config": {"Labels": manager._labels(unbound_record, "sandbox")},
+        },
+    }
+    manager._path(session_id).unlink()
+
+    await manager.recover()
+
+    assert set(manager.docker.containers) == {other_collector, unbound_sandbox}
+    assert manager._load(session_id)["cleanup_status"] == "success"
+    assert not manager._path(other_id).exists()
+    assert not manager._path(unbound_id).exists()

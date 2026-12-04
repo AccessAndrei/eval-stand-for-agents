@@ -10,8 +10,8 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -21,33 +21,25 @@ from weakref import WeakValueDictionary
 from aiohttp import ClientError, web
 
 from contracts import ContractError
-from contracts.mounted import validate_mounted
+from contracts.mounted import mounted_validator, validate_mounted
+from contracts.validation import validate_provider_snapshot
 from services.common.storage import StorageBudgetExceeded, encode, sync_directory
 from services.gateway.clients import Client, RemoteError
-from services.gateway.store import RunStore
 
 if TYPE_CHECKING:
     from .mounted_runs import MountedRuns
+    from .runtime import Runtime
 
 SESSION_ID = re.compile(r"[a-f0-9]{32}")
-SESSION_PROOF = re.compile(r"[a-f0-9]{64}")
 MANAGER_HANDLE = re.compile(r"[a-f0-9]{48}")
 OWNER_HEADER = "X-Session-Proof"
 SESSION_RESERVE_BYTES = 128 * 1024
 SESSION_CLOSE_TIMEOUT = 80
 SESSION_PREPARE_TIMEOUT = 120
+WORKSPACE_READY_TIMEOUT = 15.0
+WORKSPACE_READY_INTERVAL = 0.1
 LOGGER = logging.getLogger(__name__)
 ACTIVE_ENVIRONMENTS = {"ready", "executing", "quiescing", "collected"}
-PROFILE_FIELDS = (
-    "model",
-    "endpoint",
-    "protocol",
-    "auth",
-    "timeout_s",
-    "output_limit",
-    "budget_mode",
-    "budget_mechanism",
-)
 
 
 class SessionError(RuntimeError):
@@ -68,8 +60,6 @@ async def session_errors(
             {"version": "v1", "error": error.code}, status=error.status
         )
     except StorageBudgetExceeded:
-        if not request.path.startswith("/v1/"):
-            raise
         return web.json_response(
             {"version": "v1", "error": "storage_budget_exceeded"}, status=507
         )
@@ -120,7 +110,7 @@ def _digest(value: object) -> str:
 
 def _proof(request: web.Request) -> str:
     proof = request.headers.get(OWNER_HEADER, "")
-    if not SESSION_PROOF.fullmatch(proof):
+    if not mounted_validator("owner_proof").is_valid(proof):
         raise SessionError(404, "session_not_found")
     return hashlib.sha256(proof.encode("ascii")).hexdigest()
 
@@ -157,26 +147,55 @@ def _ed25519(value: Any) -> str:
 class MountedSessions:
     def __init__(
         self,
-        store: RunStore,
-        manager: Client,
+        runtime: Runtime,
         broker: Client,
-        proxy: Client,
-        project_id: str,
         ssh_port: int,
     ) -> None:
         if not 1 <= ssh_port <= 65535:
             raise ValueError("invalid_workspace_ssh_port")
-        self.disk = store.disk
-        self.root = store.path / ".mounted-sessions"
+        self.disk = runtime.store.disk
+        self.trace = runtime.trace
+        self.root = runtime.store.path / ".mounted-sessions"
         self.root.mkdir(mode=0o700, exist_ok=True)
         # Устойчивая запись в подкаталоге опирается на его имя в общем томе.
-        sync_directory(store.path)
-        self.manager, self.broker, self.proxy = manager, broker, proxy
-        self.project_id, self.ssh_port = project_id, ssh_port
+        sync_directory(runtime.store.path)
+        self.manager, self.broker, self.proxy = runtime.manager, broker, runtime.proxy
+        self.project_id, self.ssh_port = runtime.project_id, ssh_port
         self.locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.watched: set[str] = set()
         self.checks: dict[str, asyncio.Task[None]] = {}
         self.monitor: asyncio.Task[None] | None = None
+
+    @contextmanager
+    def _trace(
+        self, record: MountedSession, operation: str, *, defer_start: bool = False
+    ) -> Iterator[Callable[[str | None], None]]:
+        started = time.monotonic()
+        if not defer_start:
+            self.trace.record(record.session_id, operation, outcome="started")
+        outcome: str | None = "success"
+
+        def finish(value: str | None) -> None:
+            nonlocal outcome
+            outcome = value
+
+        try:
+            yield finish
+        except BaseException as error:
+            if outcome is not None:
+                outcome = "failed" if isinstance(error, Exception) else "interrupted"
+            raise
+        finally:
+            if outcome is not None:
+                if defer_start:
+                    self.trace.record(
+                        record.session_id, operation, started=started, outcome="started"
+                    )
+                written = self.trace.record(
+                    record.session_id, operation, started=started, outcome=outcome
+                )
+                if written and operation == "session_close" and outcome == "success":
+                    self.trace.release(record.session_id)
 
     def _lock(self, session_id: str) -> asyncio.Lock:
         lock = self.locks.get(session_id)
@@ -195,7 +214,7 @@ class MountedSessions:
 
     @staticmethod
     def _reservation(record: MountedSession) -> str:
-        # Имя резерва длиннее любого имени, получаемого из run_id протокола v0.
+        # Имя резерва должно сохраняться между записью и восстановлением сессии.
         return (
             "mounted-session-state-and-recovery-reservation-"
             f"{record.session_id}-{record.owner_digest}"
@@ -223,11 +242,13 @@ class MountedSessions:
         reserve.unlink(missing_ok=True)
         try:
             self.disk.reserve(name, SESSION_RESERVE_BYTES)
+            self.trace.reserve(record.session_id)
             return self._save(record)
         except (OSError, StorageBudgetExceeded):
             if not path.exists():
                 reserve.unlink(missing_ok=True)
                 path.with_suffix(".json.pending").unlink(missing_ok=True)
+                self.trace.release(record.session_id)
             raise
 
     def _change(self, record: MountedSession, **changes: Any) -> MountedSession:
@@ -296,17 +317,12 @@ class MountedSessions:
             or reply.get("provider_profile") != profile
         ):
             raise SessionError(422, "profile_incompatible")
+        snapshot = reply.get("provider_snapshot")
         try:
-            snapshot = {key: reply[key] for key in PROFILE_FIELDS}
-            size = len(encode(snapshot))
-        except (KeyError, ValueError, TypeError) as error:
+            validate_provider_snapshot(snapshot, profile)
+        except ContractError as error:
             raise SessionError(502, "profile_invalid_reply") from error
-        if (
-            not all(type(value) in {str, int, float} for value in snapshot.values())
-            or size > 4096
-        ):
-            raise SessionError(502, "profile_invalid_reply")
-        return {"name": profile, **snapshot}
+        return snapshot
 
     def _validate_environment(
         self, record: MountedSession, reply: dict[str, Any]
@@ -366,7 +382,17 @@ class MountedSessions:
             return record
         reply = await self._lookup(record)
         if reply is not None:
-            return self._observe(record, reply)
+            observed = self._observe(record, reply)
+            if record.state == "pending_mount" and observed.state in {
+                "ready",
+                "failed",
+            }:
+                self.trace.record(
+                    record.session_id,
+                    "session_mount",
+                    outcome="success" if observed.state == "ready" else "failed",
+                )
+            return observed
         if record.manager_handle is not None:
             return self._change(record, state="failed", mount_error="mount_lost")
         return record
@@ -386,8 +412,6 @@ class MountedSessions:
             except ContractError as error:
                 raise SessionError(400, "invalid_request") from error
             profile, mode = data["profile"], data["mode"]
-            if profile != profile.strip():
-                raise SessionError(400, "invalid_request")
             fingerprint = _digest(data)
             if previous is not None:
                 if previous.fingerprint != fingerprint:
@@ -414,27 +438,32 @@ class MountedSessions:
 
     async def _admit(self, record: MountedSession) -> MountedSession:
         previously_requested = record.admission_requested
-        record = self._change(record, admission_requested=True)
-        try:
-            reply = await self._remote(
-                self.manager,
-                "manager",
-                "POST",
-                "/v1/environments/admit",
-                self._provision_body(record),
-            )
-        except SessionError as error:
-            if not previously_requested and error.status in {409, 507}:
-                self._record(record.session_id).unlink()
-                self.watched.discard(record.session_id)
-                sync_directory(self.root)
-                (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
-                    missing_ok=True
+        with self._trace(
+            record, "session_open", defer_start=not previously_requested
+        ) as finish:
+            record = self._change(record, admission_requested=True)
+            try:
+                reply = await self._remote(
+                    self.manager,
+                    "manager",
+                    "POST",
+                    "/v1/environments/admit",
+                    self._provision_body(record),
                 )
-            raise
-        if reply.get("status") != "reserved":
-            raise SessionError(502, "manager_invalid_reply")
-        return self._change(record, admitted=True)
+            except SessionError as error:
+                if not previously_requested and error.status in {409, 507}:
+                    self._record(record.session_id).unlink()
+                    self.watched.discard(record.session_id)
+                    sync_directory(self.root)
+                    (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
+                        missing_ok=True
+                    )
+                    self.trace.release(record.session_id)
+                    finish(None)
+                raise
+            if reply.get("status") != "reserved":
+                raise SessionError(502, "manager_invalid_reply")
+            return self._change(record, admitted=True)
 
     async def status(self, request: web.Request) -> web.Response:
         async with self.locked(request) as record:
@@ -449,37 +478,35 @@ class MountedSessions:
             ):
                 raise SessionError(409, "session_inactive")
             body = await _body(request)
-            if set(body) != {"tunnel_public_key", "export_host_public_key"}:
+            if body.keys() != {"export_host_public_key"}:
                 raise SessionError(400, "invalid_request")
             try:
                 validate_mounted("session_tunnel", body)
-                keys = {name: _ed25519(value) for name, value in body.items()}
+                host_key = _ed25519(body["export_host_public_key"])
             except ValueError as error:
                 raise SessionError(400, "invalid_ssh_key") from error
-            fingerprint = _digest(keys)
+            fingerprint = _digest(host_key)
             if (
                 record.tunnel_fingerprint is not None
                 and record.tunnel_fingerprint != fingerprint
             ):
                 raise SessionError(409, "tunnel_conflict")
-            record = self._change(record, tunnel_fingerprint=fingerprint)
-            reply = await self._remote(
-                self.broker,
-                "broker",
-                "PUT",
-                f"/v1/slots/{record.workspace_ref}",
-                keys,
-            )
-            try:
-                ssh_host_key = _ed25519(reply.get("ssh_host_key"))
-                export_client_key = _ed25519(reply.get("export_client_key"))
-            except ValueError as error:
-                raise SessionError(502, "broker_invalid_reply") from error
+            with self._trace(record, "session_tunnel"):
+                record = self._change(record, tunnel_fingerprint=fingerprint)
+                reply = await self._remote(
+                    self.broker,
+                    "broker",
+                    "PUT",
+                    f"/v1/slots/{record.workspace_ref}",
+                    {"export_host_public_key": host_key, "mode": record.mode},
+                )
+                try:
+                    export_client_key = _ed25519(reply.get("export_client_key"))
+                except ValueError as error:
+                    raise SessionError(502, "broker_invalid_reply") from error
             return web.json_response(
                 {
-                    "ssh_username": record.workspace_ref,
                     "ssh_port": self.ssh_port,
-                    "ssh_host_key": ssh_host_key,
                     "export_client_key": export_client_key,
                 }
             )
@@ -504,29 +531,35 @@ class MountedSessions:
                 return web.json_response(record.public())
             if record.state != "pending_mount":
                 raise SessionError(409, "session_inactive")
-            if record.tunnel_fingerprint is None:
-                raise SessionError(409, "tunnel_not_ready")
-            slot = await self._remote(
-                self.broker, "broker", "GET", f"/v1/slots/{record.workspace_ref}"
-            )
-            if slot.get("ready") is not True:
-                raise SessionError(409, "tunnel_not_ready")
-            record = self._change(record, mount_requested=True)
-            reply = await self._remote(
-                self.manager,
-                "manager",
-                "POST",
-                "/v1/environments",
-                self._provision_body(record),
-                timeout=80,
-            )
-            return web.json_response(self._observe(record, reply).public())
+            with self._trace(record, "session_mount") as finish:
+                if record.tunnel_fingerprint is None:
+                    raise SessionError(409, "tunnel_not_ready")
+                try:
+                    # Драйвер получает SFTP только после готовности туннеля.
+                    async with asyncio.timeout(WORKSPACE_READY_TIMEOUT):
+                        while not await self._tunnel_ready(record):
+                            await asyncio.sleep(WORKSPACE_READY_INTERVAL)
+                except TimeoutError:
+                    raise SessionError(409, "tunnel_not_ready") from None
+                record = self._change(record, mount_requested=True)
+                reply = await self._remote(
+                    self.manager,
+                    "manager",
+                    "POST",
+                    "/v1/environments",
+                    self._provision_body(record),
+                    timeout=80,
+                )
+                record = self._observe(record, reply)
+                if record.state != "ready":
+                    finish("failed" if record.state == "failed" else "unknown")
+            return web.json_response(record.public())
 
-    async def _release_environment(self, record: MountedSession) -> None:
+    async def _release_environment(self, record: MountedSession) -> bool:
         environment = await self._lookup(record)
         if environment is None:
             if record.manager_handle is not None:
-                raise SessionError(502, "manager_cleanup_unconfirmed")
+                return False
             # Manager под своим lock запрещает запоздалый provision.
             released = await self._remote(
                 self.manager,
@@ -542,7 +575,7 @@ class MountedSessions:
                 environment.get("state") in ("released", "failed")
                 and environment.get("cleanup_status") == "success"
             ):
-                return
+                return True
             released = await self._remote(
                 self.manager,
                 "manager",
@@ -557,11 +590,10 @@ class MountedSessions:
                 timeout=80,
             )
         self._validate_environment(record, released)
-        if (
-            released.get("state") not in {"released", "failed"}
-            or released.get("cleanup_status") != "success"
-        ):
-            raise SessionError(502, "manager_cleanup_unconfirmed")
+        return (
+            released.get("state") in {"released", "failed"}
+            and released.get("cleanup_status") == "success"
+        )
 
     async def close(self, request: web.Request, *, runs: MountedRuns) -> web.Response:
         async with self.locked(request) as record:
@@ -573,43 +605,52 @@ class MountedSessions:
 
     async def _close(self, record: MountedSession, runs: MountedRuns) -> MountedSession:
         if record.state == "closed":
-            return record
-        if record.cleanup_status != "failed":
-            record = self._change(record, state="closing")
-        stopped = False
-        released = False
-        disposed = False
-        admission_returned = not record.admission_requested
-        try:
-            async with asyncio.timeout(SESSION_CLOSE_TIMEOUT):
-                stopped = await runs.stop_session(record.session_id)
-                released, disposed = await asyncio.gather(
-                    self._release_resources(record),
-                    self._dispose_context(record.session_id, runs),
-                )
-                if stopped and released and disposed and record.admission_requested:
-                    admission_returned = await self._return_admission(record)
-        except TimeoutError:
-            pass
-        if not (stopped and released and disposed and admission_returned):
-            return self._change(
-                record,
-                state="failed",
-                cleanup_status="failed",
-                cleanup_error="cleanup_unconfirmed",
+            self.trace.recover_closed(
+                record.session_id,
+                closed_at=self._record(record.session_id).stat().st_mtime,
             )
-        record = self._change(
-            record, state="closed", cleanup_status="success", cleanup_error=None
-        )
-        (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
-            missing_ok=True
-        )
+            return record
+        with self._trace(record, "session_close") as finish:
+            if record.cleanup_status != "failed":
+                record = self._change(record, state="closing")
+            stopped = False
+            released = False
+            disposed = False
+            admission_returned = not record.admission_requested
+            outcome = "failed"
+            try:
+                async with asyncio.timeout(SESSION_CLOSE_TIMEOUT):
+                    stopped = await runs.stop_session(record.session_id)
+                    released, disposed = await asyncio.gather(
+                        self._release_resources(record),
+                        self._dispose_context(record.session_id, runs),
+                    )
+                    if stopped and released and disposed and record.admission_requested:
+                        admission_returned = await self._return_admission(record)
+            except TimeoutError:
+                outcome = "timeout"
+            if not (stopped and released and disposed and admission_returned):
+                finish(outcome)
+                return self._change(
+                    record,
+                    state="failed",
+                    cleanup_status="failed",
+                    cleanup_error="cleanup_unconfirmed",
+                )
+            record = self._change(
+                record, state="closed", cleanup_status="success", cleanup_error=None
+            )
+            (self.disk.root / (self._reservation(record) + ".reserve")).unlink(
+                missing_ok=True
+            )
         return record
 
     async def _release_resources(self, record: MountedSession) -> bool:
         try:
-            if record.mount_requested or record.admission_requested:
-                await self._release_environment(record)
+            if (
+                record.mount_requested or record.admission_requested
+            ) and not await self._release_environment(record):
+                return False
             if record.tunnel_fingerprint is not None:
                 await self._remote(
                     self.broker,
@@ -637,10 +678,9 @@ class MountedSessions:
     @staticmethod
     async def _dispose_context(session_id: str, runs: MountedRuns) -> bool:
         try:
-            await runs.dispose_context(session_id)
+            return await runs.dispose_context(session_id)
         except (RemoteError, ClientError, TimeoutError, OSError, ValueError):
             return False
-        return True
 
     def start_watch(self, runs: MountedRuns) -> None:
         self.monitor = asyncio.create_task(self._watch(runs))
@@ -679,6 +719,7 @@ class MountedSessions:
                         (
                             self.disk.root / (self._reservation(record) + ".reserve")
                         ).unlink(missing_ok=True)
+                        await self._close(record, runs)
                     return
                 if record.state == "closing" or session_id in runs.unsafe_sessions:
                     if runs.unsafe_sessions.get(session_id) == "mount_lost":

@@ -11,32 +11,32 @@ from scripts import preflight
 from scripts.build_codex import COMMIT, VERSION, normalize_lock, validate_version
 
 
-@pytest.mark.parametrize("legacy_flags", [(), ("--shared-cpu",)])
 @pytest.mark.parametrize(
-    "cpu_count,image_revision,before_build,ready",
+    "operating_system,cpu_count,image_revision,before_build,ready",
     [
-        (1, None, True, True),
-        (2, None, True, False),
-        (1, None, False, False),
-        (1, "different-commit", False, False),
-        (1, COMMIT, False, True),
+        ("Linux", 1, None, True, True),
+        ("Docker Desktop", 1, None, True, True),
+        ("Docker Desktop", 2, None, True, False),
+        ("Linux", 1, None, False, False),
+        ("Linux", 1, "different-commit", False, False),
+        ("Docker Desktop", 1, COMMIT, False, True),
     ],
 )
 def test_compose_and_offline_readiness(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    operating_system: str,
     cpu_count: int,
     image_revision: str | None,
     before_build: bool,
     ready: bool,
-    legacy_flags: tuple[str, ...],
 ) -> None:
     def docker(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         if args[1] == "info":
             info = {
                 "Architecture": "arm64",
                 "ServerVersion": "29",
-                "OperatingSystem": "Linux",
+                "OperatingSystem": operating_system,
                 "NCPU": cpu_count,
                 "MemTotal": 8_000_000_000,
                 "Driver": "overlay2",
@@ -58,7 +58,7 @@ def test_compose_and_offline_readiness(
     monkeypatch.setattr(
         preflight, "storage_report", lambda *_args, **_kwargs: {"ready": True}
     )
-    argv = ["preflight", *legacy_flags]
+    argv = ["preflight"]
     if before_build:
         argv.append("--before-build")
     monkeypatch.setattr(sys, "argv", argv)
@@ -72,17 +72,13 @@ def test_compose_and_offline_readiness(
     assert "shared_cpu_verified" not in report
 
 
-def test_storage_report_counts_cache_and_checks_docker_and_backing_space(
+def test_storage_report_counts_cache_and_checks_docker_and_host_space(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("COMPOSE_PROJECT_NAME", "runtime")
     monkeypatch.setenv("BUILDX_BUILDER", "builderother")
     monkeypatch.setenv("DOCKER_MIN_FREE_BYTES", "1024")
-    disk = tmp_path / "Docker.raw"
-    disk.touch()
-    with disk.open("r+b") as stream:
-        stream.truncate(32_000_000_000)
     space = {
         "/": {"free_bytes": 2000},
         "/docker-state": {"free_bytes": 3000},
@@ -125,10 +121,7 @@ def test_storage_report_counts_cache_and_checks_docker_and_backing_space(
             "BuildCacheUsage": {"TotalSize": 1200},
         },
     )
-    info = {"DockerRootDir": "/var/lib/docker", "OperatingSystem": "Docker Desktop"}
-    report = preflight.storage_report(
-        info, before_build=False, builder="builder", desktop_disk_image=disk
-    )
+    report = preflight.storage_report(before_build=False, builder="builder")
     assert report["ready"] is True
     assert report["phase"] == "runtime"
     assert report["buildkit_builder"] == "builder"
@@ -137,27 +130,18 @@ def test_storage_report_counts_cache_and_checks_docker_and_backing_space(
         "buildx_buildkit_builder0_state": 4200
     }
     assert report["project_state_volume_bytes"] == {"runtime-gateway-state": 800}
-    assert report["desktop_image_capacity_bytes"] == 32_000_000_000
-    assert report["desktop_image_allocated_bytes"] < disk.stat().st_size
-    build = preflight.storage_report(info, before_build=True, desktop_disk_image=disk)
+    build = preflight.storage_report(before_build=True)
     assert build["ready"] is True
     assert build["phase"] == "build"
     assert build["build_peak_bytes"] is None
     assert build["buildkit_builder"] == "eval-stand-compose"
     assert build["project_buildkit_volume_bytes"] == {}
     space["/docker-state"]["free_bytes"] = 512
-    assert (
-        preflight.storage_report(info, before_build=False, desktop_disk_image=disk)[
-            "ready"
-        ]
-        is False
-    )
+    assert preflight.storage_report(before_build=False)["ready"] is False
     monkeypatch.setenv("DOCKER_MIN_FREE_BYTES", "0")
     space["/docker-state"]["free_bytes"] = 0
     assert (
-        preflight.storage_report(info, before_build=True, desktop_disk_image=disk)[
-            "status"
-        ]
+        preflight.storage_report(before_build=True)["status"]
         == "storage_budget_exceeded"
     )
 
