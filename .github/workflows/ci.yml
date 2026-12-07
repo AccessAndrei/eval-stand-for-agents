@@ -16,6 +16,7 @@ jobs:
       PROJECT_ID: eval-stand-ci
       DOCKER_PLATFORM: linux/amd64
       DOCKER_DEFAULT_PLATFORM: linux/amd64
+      BAF_GRADER_DOCKER_TEST: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

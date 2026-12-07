@@ -176,6 +176,30 @@ def inspect(*, before_build: bool = False) -> dict:
     return report
 
 
+def _failure_context(error: Exception) -> str:
+    stages = {
+        require_local_engine.__code__: "контекст Docker",
+        engine_filesystems.__code__: "файловые системы Docker",
+        storage_report.__code__: "ресурсы хоста",
+        inspect.__code__: "сведения Docker",
+    }
+    stage = "неизвестен"
+    current = error.__traceback__
+    while current is not None:
+        stage = stages.get(current.tb_frame.f_code, stage)
+        current = current.tb_next
+
+    detail = type(error).__name__
+    if (
+        isinstance(error, subprocess.CalledProcessError)
+        and type(error.returncode) is int
+    ):
+        detail += f", код возврата {error.returncode}"
+    elif isinstance(error, OSError) and type(error.errno) is int:
+        detail += f", errno {error.errno}"
+    return f"этап: {stage}; {detail}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
@@ -192,8 +216,10 @@ def main() -> int:
         subprocess.SubprocessError,
         ValueError,
         KeyError,
-    ):
-        print("Не удалось подтвердить ресурсы Docker и хоста")
+    ) as error:
+        print(
+            f"Не удалось подтвердить ресурсы Docker и хоста: {_failure_context(error)}"
+        )
         return 2
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

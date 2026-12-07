@@ -143,6 +143,52 @@ def test_preflight_validates_effective_local_socket_before_engine_commands(
     )
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_preflight_reports_stage_without_leaking_docker_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], timeout: bool
+) -> None:
+    secret = "private-docker-credential"
+
+    def docker(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        if timeout:
+            raise subprocess.TimeoutExpired([*args, secret], 15, stderr=secret)
+        raise subprocess.CalledProcessError(125, [*args, secret], stderr=secret)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    monkeypatch.setattr(
+        preflight,
+        "inspect",
+        lambda *, before_build: preflight.engine_filesystems(before_build=before_build),
+    )
+    monkeypatch.setattr(sys, "argv", ["preflight"])
+
+    assert preflight.main() == 2
+    output = capsys.readouterr().out
+    assert "файловые системы Docker" in output
+    assert ("TimeoutExpired" if timeout else "CalledProcessError") in output
+    if not timeout:
+        assert "125" in output
+    assert secret not in output
+
+
+def test_preflight_invalid_endpoint_reports_stage_without_endpoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = "private-docker-endpoint"
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **_kwargs: subprocess.CompletedProcess(args, 0, secret),
+    )
+    monkeypatch.setattr(sys, "argv", ["preflight"])
+
+    assert preflight.main() == 2
+    output = capsys.readouterr().out
+    assert "контекст Docker" in output
+    assert "ValueError" in output
+    assert secret not in output
+
+
 def test_storage_report_checks_both_engine_and_host_filesystems(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
