@@ -58,7 +58,7 @@ def engine_filesystems(*, before_build: bool) -> dict[str, dict[str, int]]:
             "--log-driver",
             "none",
             "--mount",
-            "type=volume,dst=/docker-state,volume-nocopy,readonly",
+            "type=volume,dst=/docker-state,volume-nocopy",
             "--entrypoint",
             "/usr/bin/stat",
             "--pull=missing" if before_build else "--pull=never",

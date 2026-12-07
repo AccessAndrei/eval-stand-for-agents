@@ -8,28 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  preflight-diagnostic:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      DOCKER_DEFAULT_PLATFORM: linux/amd64
-    steps:
-      - name: Probe Docker filesystem before build
-        timeout-minutes: 3
-        run: |
-          df -Pk "$PWD"
-          docker info --format '{{json .}}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join("{}={}".format(k,d.get(k,"unavailable")) for k in ("DockerRootDir","CgroupVersion","MemoryLimit","SwapLimit","CpuCfsQuota")))'
-          docker system df
-          docker pull debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --cpus 0.05 \
-            --memory 32000000 --memory-swap 32000000 --pids-limit 8 \
-            --log-driver none \
-            --mount type=volume,dst=/docker-state,volume-nocopy,readonly \
-            --entrypoint /usr/bin/stat --pull=never \
-            debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc \
-            --file-system --format '%S %b %f %a' / /docker-state
-
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -55,20 +33,6 @@ jobs:
           fi
       - name: Build images from the selected revision
         run: make test-images
-      - name: Probe Docker filesystem after build
-        timeout-minutes: 3
-        run: |
-          df -Pk "$PWD"
-          docker info --format '{{json .}}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join("{}={}".format(k,d.get(k,"unavailable")) for k in ("DockerRootDir","CgroupVersion","MemoryLimit","SwapLimit","CpuCfsQuota")))'
-          docker system df
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --cpus 0.05 \
-            --memory 32000000 --memory-swap 32000000 --pids-limit 8 \
-            --log-driver none \
-            --mount type=volume,dst=/docker-state,volume-nocopy,readonly \
-            --entrypoint /usr/bin/stat --pull=never \
-            eval-stand-codex:0.159.3 \
-            --file-system --format '%S %b %f %a' / /docker-state
       - name: Run offline suites
         run: make test-ci
       - name: Save reports

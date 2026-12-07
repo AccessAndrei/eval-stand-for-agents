@@ -189,6 +189,26 @@ def test_preflight_invalid_endpoint_reports_stage_without_endpoint(
     assert secret not in output
 
 
+@pytest.mark.parametrize("before_build", [False, True])
+def test_engine_filesystems_probes_anonymous_volume_on_docker_engine(
+    monkeypatch: pytest.MonkeyPatch, before_build: bool
+) -> None:
+    def docker(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        assert "--rm" in args
+        assert "--read-only" in args
+        mount = args[args.index("--mount") + 1]
+        assert mount == "type=volume,dst=/docker-state,volume-nocopy"
+        assert args[args.index("--entrypoint") + 1] == "/usr/bin/stat"
+        assert args[-2:] == ["/", "/docker-state"]
+        return subprocess.CompletedProcess(args, 0, "4096 100 50 40\n4096 200 70 60\n")
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    filesystems = preflight.engine_filesystems(before_build=before_build)
+
+    assert filesystems["/"]["free_bytes"] == 4096 * 40
+    assert filesystems["/docker-state"]["free_bytes"] == 4096 * 60
+
+
 def test_storage_report_checks_both_engine_and_host_filesystems(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
