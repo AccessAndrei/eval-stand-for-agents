@@ -2,13 +2,11 @@
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 from pathlib import Path
 
 from baf.runner.catalog import CatalogError, load_dataset
-from contracts import ContractError
 
 LOCAL_ENV = Path(__file__).resolve().parents[2] / ".env"
 HOST_SETTINGS = (
@@ -60,25 +58,12 @@ def main() -> int:
     parser.add_argument(
         "--smoke", action="store_true", help="Проверить создание файлов"
     )
-    parser.add_argument(
-        "--course-model-evidence", type=Path, help="JSON с данными Artificial Analysis"
-    )
     args = parser.parse_args()
-    if args.smoke and args.course_model_evidence is not None:
-        parser.error("--course-model-evidence применяется к оценке качества")
     try:
         tasks = load_dataset(args.dataset)
         from baf.runner.mounted_batch import run_mounted_batch
         from client.session import MountedClient
 
-        options = {"smoke": True} if args.smoke else {}
-        if args.course_model_evidence is not None:
-            evidence = json.loads(
-                args.course_model_evidence.read_text(encoding="utf-8")
-            )
-            if not isinstance(evidence, dict):
-                raise ContractError("Ожидался JSON-объект с данными рейтинга")
-            options["model_evidence"] = evidence
         settings = _host_settings()
         if "GATEWAY_URL" in settings:
             gateway = _host_value(settings, "GATEWAY_URL")
@@ -95,7 +80,7 @@ def main() -> int:
                 storage_limit=int(
                     _host_value(settings, "RUNNER_STORAGE_BYTES") or "1000000000"
                 ),
-                **options,
+                smoke=args.smoke,
             )
         )
     except CatalogError as error:
@@ -103,9 +88,6 @@ def main() -> int:
         return 2
     except HostSettingsError as error:
         print(f"Ошибка настроек: {error}", file=sys.stderr)
-        return 2
-    except ContractError as error:
-        print(f"Ошибка данных рейтинга: {error}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130

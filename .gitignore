@@ -30,39 +30,22 @@ Thumbs.db
 # Private ChatGPT credentials and all native-login/rotation intermediates
 /.auth/
 
-# Generated runs; selected summaries and evidence archives are tracked explicitly.
+# Generated runs stay local. Keep the report inputs and published evidence.
 /results/*
-!/results/checkpoint-2/
-/results/checkpoint-2/*
-!/results/checkpoint-2/bench-fs.json
-!/results/checkpoint-2/bench-sandbox.json
-!/results/checkpoint-2/ci-summary.json
-!/results/checkpoint-2/clean-build.json
-!/results/checkpoint-2/success.jsonl
-!/results/checkpoint-2/cancel.jsonl
-!/results/checkpoint-2/luna-aa.json
-
-# Keep report-relative trace paths. Working files and other batch data stay local.
-!/results/checkpoint-2/short/
-/results/checkpoint-2/short/**
-!/results/checkpoint-2/short/report.json
-!/results/checkpoint-2/short/*/
-!/results/checkpoint-2/short/*/trace.json
-
-!/results/checkpoint-2/course/
-/results/checkpoint-2/course/**
-!/results/checkpoint-2/course/report.json
-!/results/checkpoint-2/course/*/
-!/results/checkpoint-2/course/*/trace.json
-
-!/results/checkpoint-2/own/
-/results/checkpoint-2/own/**
-!/results/checkpoint-2/own/report.json
-!/results/checkpoint-2/own/*/
-!/results/checkpoint-2/own/*/trace.json
-
-!/results/checkpoint-2/own-remaining/
-/results/checkpoint-2/own-remaining/**
-!/results/checkpoint-2/own-remaining/report.json
-!/results/checkpoint-2/own-remaining/*/
-!/results/checkpoint-2/own-remaining/*/trace.json
+!/results/README.md
+!/results/runtime/
+/results/runtime/*
+!/results/runtime/benchmarks-20261205.json
+!/results/baf/
+/results/baf/*
+!/results/baf/campaign-20261207-all-max-100k-2jobs/
+/results/baf/campaign-20261207-all-max-100k-2jobs/**
+!/results/baf/campaign-20261207-all-max-100k-2jobs/**/
+!/results/baf/campaign-20261207-all-max-100k-2jobs/environment.json
+!/results/baf/campaign-20261207-all-max-100k-2jobs/manifest.json
+!/results/baf/campaign-20261207-all-max-100k-2jobs/reports.json
+!/results/baf/campaign-20261207-all-max-100k-2jobs/summary.json
+!/results/baf/campaign-20261207-all-max-100k-2jobs/raw/**/report.json
+!/results/baf/campaign-20261207-all-max-100k-2jobs/raw/**/trace.json
+/results/baf/campaign-20261207-all-max-100k-2jobs/**/work/
+/results/baf/campaign-20261207-all-max-100k-2jobs/**/.auth/

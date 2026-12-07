@@ -16,6 +16,7 @@ from services.harness.recovery import (
     ProcessIdentity,
     RecoveryError,
 )
+from services.harness.settings import COMMIT, VERSION
 
 RecoveryFixture = tuple[HarnessRecovery, Path, list[tuple[int, int]]]
 
@@ -126,13 +127,16 @@ def test_no_processes_after_container_restart_proves_cleanup(
 ) -> None:
     owner, _, signals = recovery
     home, _ = register_turn(owner)
-    result = asyncio.run(owner.reconcile())["run-1"]
+    controls = asyncio.run(owner.reconcile())
+    assert controls == {"run-1": {"released": True, "session_id": SESSION}}
+    result = owner.status("run-1")
     assert result["done"] and result["released"]
     assert result["execution_status"] == "interrupted"
     assert result["evidence_complete"] is False
     assert home.is_dir() and not (home / "environments.toml").exists()
     assert signals == []
-    assert asyncio.run(owner.reconcile())["run-1"] == result
+    assert asyncio.run(owner.reconcile()) == controls
+    assert owner.status("run-1") == result
     saved = (owner.receipts / "run-1.json").read_text()
     assert "never-store-this" not in saved
 
@@ -189,9 +193,9 @@ def test_unconfirmed_ownership_preserves_processes_and_home(
             "different",
             program="/other/foreign",
         )
-    result = asyncio.run(owner.reconcile())["run-1"]
-    assert result["released"] is False
-    assert result["cleanup_error"] == "harness_cleanup_unconfirmed"
+    controls = asyncio.run(owner.reconcile())["run-1"]
+    assert controls == {"released": False, "session_id": SESSION}
+    assert owner.status("run-1")["cleanup_error"] == "harness_cleanup_unconfirmed"
     assert home.exists()
     assert signals == []
     assert (proc / "500001").exists()
@@ -250,10 +254,8 @@ def native_snapshot() -> dict:
         "thread_id": "thread-1",
         "turn_id": "turn-1",
         "events": [{"item_id": "item-1"}],
-        "traces": [{"output": "normal output"}],
-        "trace_truncated": False,
         "evidence_complete": True,
-        "codex_version": "0.159.3",
+        "harness_provenance": {"name": "codex", "version": VERSION, "commit": COMMIT},
     }
 
 
@@ -267,9 +269,98 @@ def test_normal_completion_receipt_preserves_native_evidence(
     assert result["execution_status"] == "success"
     assert result["evidence_complete"] is True
     assert result["events"] == native_snapshot()["events"]
-    assert result["traces"] == native_snapshot()["traces"]
+    assert result["harness_provenance"] == native_snapshot()["harness_provenance"]
     assert home.is_dir() and not (home / "environments.toml").exists()
-    assert asyncio.run(owner.reconcile())["run-1"] == result
+    asyncio.run(owner.reconcile())
+    assert owner.status("run-1") == result
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("traces", [{"output": "old trace"}]),
+        ("trace_truncated", True),
+        ("codex_version", VERSION),
+        ("legacy_home", "/old/session-home"),
+    ],
+)
+def test_legacy_receipt_fields_are_rejected_without_cleanup(
+    recovery: RecoveryFixture,
+    field: str,
+    value: object,
+) -> None:
+    owner, proc, signals = recovery
+    home, nonce = register_turn(owner)
+    receipt = owner.receipts / "run-1.json"
+    record = json.loads(receipt.read_text())
+    if field == "legacy_home":
+        record[field] = value
+        error = "unsupported_recovery_receipt_fields"
+    else:
+        record["snapshot"] = {**native_snapshot(), field: value}
+        error = "unsupported_recovery_snapshot_fields"
+    receipt.write_text(json.dumps(record))
+    original_receipt = receipt.read_bytes()
+    original_config = (home / "environments.toml").read_bytes()
+    process(proc, 500001, 500001, home, nonce)
+
+    with pytest.raises(RecoveryError, match=error):
+        owner.status("run-1")
+    with pytest.raises(RecoveryError, match=error):
+        asyncio.run(owner.complete("run-1", native_snapshot()))
+    with pytest.raises(RecoveryError, match=error):
+        asyncio.run(owner.reconcile())
+    assert receipt.read_bytes() == original_receipt
+    assert (home / "environments.toml").read_bytes() == original_config
+    assert signals == []
+
+
+def test_startup_validates_every_receipt_before_cleanup(
+    recovery: RecoveryFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, proc, signals = recovery
+    home, nonce = register_turn(owner)
+    owner.begin_attempt("run-2", "d" * 32, FINGERPRINT)
+    old_receipt = owner.receipts / "run-2.json"
+    record = json.loads(old_receipt.read_text())
+    record["snapshot"] = {"traces": []}
+    old_receipt.write_text(json.dumps(record))
+    process(proc, 500001, 500001, home, nonce)
+    current_receipt = owner.receipts / "run-1.json"
+    original_receipts = {
+        receipt: receipt.read_bytes() for receipt in (current_receipt, old_receipt)
+    }
+    original_glob = Path.glob
+    monkeypatch.setattr(
+        Path,
+        "glob",
+        lambda directory, pattern: iter(sorted(original_glob(directory, pattern))),
+    )
+
+    with pytest.raises(RecoveryError, match="unsupported_recovery_snapshot_fields"):
+        asyncio.run(owner.reconcile())
+    assert signals == []
+    assert (home / "environments.toml").is_file()
+    for receipt, original in original_receipts.items():
+        assert receipt.read_bytes() == original
+
+
+def test_current_partial_snapshot_is_readable_at_compact_startup(
+    recovery: RecoveryFixture,
+) -> None:
+    owner, _, _ = recovery
+    register_turn(owner)
+    receipt = owner.receipts / "run-1.json"
+    record = json.loads(receipt.read_text())
+    record["snapshot"] = {"events": [{"item_id": "partial-event"}]}
+    receipt.write_text(json.dumps(record))
+
+    controls = asyncio.run(owner.reconcile())["run-1"]
+    assert controls == {"released": True, "session_id": SESSION}
+    status = owner.status("run-1")
+    assert status["execution_status"] == "interrupted"
+    assert status["events"] == record["snapshot"]["events"]
+    assert status["evidence_complete"] is False
 
 
 def test_mounted_attempt_registry_keeps_codex_home_outside_durable_state(
@@ -289,8 +380,9 @@ def test_mounted_attempt_registry_keeps_codex_home_outside_durable_state(
     assert not (durable / "run-1").exists()
 
     restored = HarnessRecovery(durable, mounted_state=scratch, proc_root=proc)
-    status = asyncio.run(restored.reconcile())["run-1"]
-    assert status["session_id"] == session_id and status["released"]
+    controls = asyncio.run(restored.reconcile())["run-1"]
+    assert controls == {"released": True, "session_id": session_id}
+    status = restored.status("run-1")
     assert (home / "logs.sqlite").is_file() and raw not in json.dumps(status)
     assert not (home / "environments.toml").exists()
     restored.close_session(session_id)
@@ -346,7 +438,8 @@ def test_crash_after_routing_removal_does_not_lose_native_result(
         json.loads((owner.receipts / "run-1.json").read_text())["phase"] == "releasing"
     )
     monkeypatch.setattr(owner, "_write", original)
-    result = asyncio.run(owner.reconcile())["run-1"]
+    asyncio.run(owner.reconcile())
+    result = owner.status("run-1")
     assert result["released"] and result["execution_status"] == "success"
     assert result["events"] == native_snapshot()["events"]
 
@@ -363,16 +456,21 @@ def test_unregistered_legacy_home_is_not_claimed_or_deleted(
     assert signals == []
 
 
-def test_v0_receipt_blocks_recovery_without_signalling(
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("version", "v0"), ("owner_nonce", int("1" * 64))],
+)
+def test_invalid_receipt_blocks_recovery_without_signalling(
     recovery: RecoveryFixture,
+    field: str,
+    value: object,
 ) -> None:
     owner, proc, signals = recovery
-    _, nonce = register_turn(owner)
+    home, nonce = register_turn(owner)
     receipt = owner.receipts / "run-1.json"
     record = json.loads(receipt.read_text())
-    record["version"] = "v0"
+    record[field] = value
     receipt.write_text(json.dumps(record))
-    home = owner.state / "run-1"
     process(proc, 500001, 500001, home, nonce)
 
     with pytest.raises(RecoveryError, match="invalid_recovery_receipt"):
@@ -381,20 +479,29 @@ def test_v0_receipt_blocks_recovery_without_signalling(
     assert signals == []
 
 
-def test_early_v1_run_home_is_still_recovered(recovery: RecoveryFixture) -> None:
+@pytest.mark.parametrize("legacy_layout", ["receipt", "directory", "both"])
+def test_early_v1_layout_blocks_recovery_without_signalling(
+    recovery: RecoveryFixture, legacy_layout: str
+) -> None:
     owner, proc, signals = recovery
     home, nonce = register_turn(owner)
-    attempt_home = owner.mounted_state / "run-1"
-    home.rename(attempt_home)
     receipt = owner.receipts / "run-1.json"
-    record = json.loads(receipt.read_text())
-    del record["shared_home"]
-    receipt.write_text(json.dumps(record))
-    process(proc, 500001, 500001, attempt_home, nonce)
+    if legacy_layout in {"directory", "both"}:
+        home = home.rename(owner.mounted_state / "run-1")
+    if legacy_layout in {"receipt", "both"}:
+        record = json.loads(receipt.read_text())
+        del record["shared_home"]
+        receipt.write_text(json.dumps(record))
+    original_receipt = receipt.read_bytes()
+    original_config = (home / "environments.toml").read_bytes()
+    process(proc, 500001, 500001, home, nonce)
 
-    assert asyncio.run(owner.reconcile())["run-1"]["released"]
-    assert not attempt_home.exists()
-    assert signals == [(500001, signal.SIGTERM)]
+    with pytest.raises(RecoveryError, match="unsupported_recovery_home_layout"):
+        asyncio.run(owner.reconcile())
+    assert receipt.read_bytes() == original_receipt
+    assert (home / "environments.toml").read_bytes() == original_config
+    assert (proc / "500001").is_dir()
+    assert signals == []
 
 
 def test_home_symlink_never_deletes_foreign_directory(
@@ -413,18 +520,17 @@ def test_home_symlink_never_deletes_foreign_directory(
     assert (foreign / "keep").read_text() == "preserve"
 
 
-def test_snapshot_bounds_mark_evidence_and_trace_truncation(
+def test_snapshot_bounds_mark_evidence_truncation(
     recovery: RecoveryFixture,
 ) -> None:
     owner, _, _ = recovery
     register_turn(owner)
     snapshot = native_snapshot()
     snapshot["events"] = [{"value": "x" * 200_000}] * 6
-    snapshot["traces"] = [{"output": "x" * 200_000}] * 6
     result = asyncio.run(owner.complete("run-1", snapshot))
     assert result["released"] is True
     assert result["evidence_complete"] is False
-    assert result["trace_truncated"] is True
+    assert len(result["events"]) == 2
     assert (owner.receipts / "run-1.json").stat().st_size <= 1_048_576
 
 
@@ -434,14 +540,8 @@ def test_compact_startup_keeps_full_evidence_only_in_receipt(
     owner, _, _ = recovery
     register_turn(owner)
     asyncio.run(owner.complete("run-1", native_snapshot()))
-    controls = asyncio.run(owner.reconcile(controls_only=True))["run-1"]
-    assert set(controls) == {
-        "done",
-        "released",
-        "execution_status",
-        "cleanup_error",
-        "session_id",
-    }
+    controls = asyncio.run(owner.reconcile())["run-1"]
+    assert controls == {"released": True, "session_id": SESSION}
     assert owner.status("run-1")["events"] == native_snapshot()["events"]
 
 
@@ -504,11 +604,12 @@ def test_initial_receipt_write_failure_still_attempts_stop_and_retains_home(
     )
 
 
-def test_owned_version_probe_is_a_trusted_separate_session(
+def test_version_probe_cannot_anchor_session_ownership(
     recovery: RecoveryFixture,
 ) -> None:
     owner, proc, signals = recovery
     home, nonce = register_turn(owner)
     process(proc, 500001, 500001, home, nonce, arguments=("--version",))
-    assert asyncio.run(owner.reconcile())["run-1"]["released"]
-    assert signals == [(500001, signal.SIGTERM)]
+    assert not asyncio.run(owner.reconcile())["run-1"]["released"]
+    assert (home / "environments.toml").is_file()
+    assert signals == []

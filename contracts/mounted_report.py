@@ -13,6 +13,7 @@ from .validation import (
     ContractError,
     _require,
     _validate_tokens,
+    provider_token_limit,
     validate_course_model_status,
 )
 
@@ -73,21 +74,26 @@ def _check_result(row: dict[str, Any], profile: str) -> None:
             "Происхождение бинарника требует полной идентификации",
         )
     snapshot = result["provider_snapshot"]
-    if result["execution_status"] == "success":
+    _require(
+        snapshot["name"] == profile and snapshot["model"] == result["model"],
+        "Снимок относится к другой конфигурации провайдера",
+    )
+    _require(
+        result["tokens"]["limit"] == provider_token_limit(snapshot),
+        "Токенный предел не соответствует снимку профиля",
+    )
+    if snapshot["auth"] == "siwc":
         _require(
-            snapshot is not None and result["model"] is not None,
-            "Успешный итог требует конфигурации модели",
-        )
-    if snapshot is not None:
-        _require(
-            snapshot["name"] == profile and snapshot["model"] == result["model"],
-            "Снимок относится к другой конфигурации провайдера",
+            result["tokens"]["mode"] == snapshot["budget_mode"]
+            and result["tokens"]["output_limit"] is None,
+            "Расход не соответствует снимку профиля Sign in with ChatGPT",
         )
     if row["evidence_status"] == "complete":
         evidence = result["evidence"]
         _require(
             result["evidence_status"] == "complete"
             and evidence is not None
+            and ("harness_provenance" not in result or "codex_version" not in evidence)
             and all(
                 evidence.get(field) == result[field]
                 for field in ("session_id", "run_id")
@@ -281,11 +287,7 @@ def course_model_status(
             "checked_at": None,
             "reason": "Версия модели, рейтинг и дата проверки допуска не подтверждены",
         }
-    results = [
-        row["result"]
-        for row in rows
-        if row["result"] and row["result"].get("provider_snapshot") is not None
-    ]
+    results = [row["result"] for row in rows if row["result"] is not None]
     models = {result["model"] for result in results}
     observed_models = {
         result["observed_model"] for result in results if "observed_model" in result
@@ -300,13 +302,13 @@ def course_model_status(
     elif "invalid_provider_model" in model_errors:
         reason = "Провайдер вернул некорректный идентификатор модели"
     elif evidence["intelligence_index"] < evidence["baseline_intelligence_index"]:
-        reason = "Индекс указанной модели ниже значения DeepSeek Flash на дату проверки"
+        reason = "Индекс указанной модели ниже порога сравнения на дату проверки"
     elif observed_models and observed_models != {evidence["model_version"]}:
         reason = "Версия модели из рейтинга не совпадает с моделью прогона"
     elif evidence["comparison"] == "model_upper_bound":
         reason = "Известна только верхняя граница индекса модели"
     elif not any(
-        result["provider_snapshot"]["auth"] == "api_key"
+        result["provider_snapshot"]["auth"] in {"api_key", "siwc"}
         and result["execution_status"] == "success"
         and (result["tokens"]["output"] or 0) > 0
         and result.get("observed_model") == evidence["model_version"]
@@ -344,16 +346,42 @@ def validate_mounted_report(report: Any) -> None:
         )
     cleanup_failed = False
     smoke = report.get("mode") == "smoke"
-    for row in rows:
-        _require(
-            not cleanup_failed or row["run_id"] is None,
-            "Новая попытка запущена после ошибки очистки",
-        )
+    parallel = "jobs" in report
+    stopped_after = report.get("stopped_after")
+    if stopped_after is not None:
+        _require(stopped_after <= len(rows), "Остановка указана вне набора задач")
+    for index, row in enumerate(rows):
+        if not parallel:
+            _require(
+                not cleanup_failed or row["run_id"] is None,
+                "Новая попытка запущена после ошибки очистки",
+            )
+        elif stopped_after is not None and index >= stopped_after:
+            _require(row["run_id"] is None, "Новая попытка запущена после остановки")
         _check_row(row, report["provider_profile"])
         if smoke:
             _check_smoke(row)
         cleanup_failed |= row["cleanup_status"] == "failed"
     totals = smoke_totals(rows) if smoke else quality_totals(rows)
+    if parallel and (
+        cleanup_failed or totals["technical_skips"] or report.get("interrupted")
+    ):
+        _require(stopped_after is not None, "Не указана граница остановки пачки")
+    if parallel:
+        started = sum(row["run_id"] is not None for row in rows)
+        _require(
+            all(
+                (row["run_id"] is not None) == (index < started)
+                for index, row in enumerate(rows)
+            ),
+            "Запуски не образуют начальный отрезок пачки",
+        )
+        if stopped_after is not None:
+            _require(
+                stopped_after == started
+                or (stopped_after == started + 1 and bool(rows[started]["errors"])),
+                "Граница остановки не совпадает с допуском задач",
+            )
     if report.get("interrupted"):
         totals["success"] = False
     for field, expected in totals.items():

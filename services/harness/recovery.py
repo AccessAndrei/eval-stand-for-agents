@@ -21,9 +21,31 @@ from typing import Callable
 
 from contracts.validation import is_storage_id
 from services.common.storage import sync_directory
-from services.harness.settings import OWNER_ENV, ROUTING_FILES, VERSION
+from services.harness.settings import CODEX_EXECUTABLE, OWNER_ENV, ROUTING_FILES
 
 MAX_RECEIPT = 1_048_576
+RECEIPT_FIELDS = {
+    "version",
+    "session_id",
+    "request_fingerprint",
+    "shared_home",
+    "run_id",
+    "owner_nonce",
+    "phase",
+    "snapshot",
+    "cleanup_error",
+}
+SNAPSHOT_FIELDS = {
+    "execution_status",
+    "released",
+    "thread_id",
+    "turn_id",
+    "events",
+    "file_reads",
+    "evidence_complete",
+    "harness_provenance",
+    "continuation_safe",
+}
 
 
 class RecoveryError(RuntimeError):
@@ -135,7 +157,7 @@ class HarnessRecovery:
         self,
         state: Path,
         *,
-        mounted_state: Path | None = None,
+        mounted_state: Path,
         uid: int | None = None,
         proc_root: Path = Path("/proc"),
         allowed_programs: dict[str, tuple[str, ...]] | None = None,
@@ -156,33 +178,31 @@ class HarnessRecovery:
         self.receipts = self.state / ".harness-recovery"
         self.receipts.mkdir(mode=0o700, exist_ok=True)
         _private(self.receipts, self.uid, True)
-        self.mounted_state = (
-            mounted_state.absolute() if mounted_state is not None else None
-        )
-        self.session_homes = None
+        self.mounted_state = mounted_state.absolute()
+        volatile, durable = self.mounted_state.resolve(), self.state.resolve()
+        if volatile.is_relative_to(durable) or durable.is_relative_to(volatile):
+            raise RecoveryError("volatile_home_overlaps_durable_state")
+        self.mounted_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private(self.mounted_state, self.uid, True)
+        self.session_homes = self.mounted_state / ".sessions"
         self.closed_sessions = self.state / ".harness-closed-sessions"
-        if self.mounted_state is not None:
-            volatile, durable = self.mounted_state.resolve(), self.state.resolve()
-            if volatile.is_relative_to(durable) or durable.is_relative_to(volatile):
-                raise RecoveryError("volatile_home_overlaps_durable_state")
-            self.mounted_state.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _private(self.mounted_state, self.uid, True)
-            self.session_homes = self.mounted_state / ".sessions"
-            for directory in (self.session_homes, self.closed_sessions):
-                directory.mkdir(mode=0o700, exist_ok=True)
-                _private(directory, self.uid, True)
-            sync_directory(self.state)
+        for directory in (self.session_homes, self.closed_sessions):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _private(directory, self.uid, True)
+        sync_directory(self.state)
         if not 0 < per_attempt_s <= 30 or not 0 < startup_s <= 90:
             raise RecoveryError("invalid_recovery_timeout")
         self.proc_root = proc_root
-        self.allowed_programs = allowed_programs or {
-            str(Path("/usr/local/bin/codex").resolve()): (
-                "app-server",
-                "--listen",
-                "stdio://",
-            ),
-            str(Path(sys.executable).resolve()): ("-m", "services.harness.relay"),
-        }
+        if allowed_programs is None:
+            allowed_programs = {
+                str(Path(sys.executable).resolve()): ("-m", "services.harness.relay"),
+                str(Path(CODEX_EXECUTABLE).resolve()): (
+                    "app-server",
+                    "--listen",
+                    "stdio://",
+                ),
+            }
+        self.allowed_programs = allowed_programs
         self.send_signal = send_signal
         self.per_attempt_s = per_attempt_s
         self.startup_s = startup_s
@@ -204,9 +224,10 @@ class HarnessRecovery:
             not isinstance(record, dict)
             or record.get("version") != "v1"
             or record.get("run_id") != run_id
-            or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("owner_nonce", "")))
+            or not isinstance(nonce := record.get("owner_nonce"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", nonce)
             or record.get("phase")
-            not in {"registered", "releasing", "released", "failed"}
+            not in ("registered", "releasing", "released", "failed")
             or not (
                 record.get("snapshot") is None
                 or isinstance(record.get("snapshot"), dict)
@@ -223,12 +244,17 @@ class HarnessRecovery:
             or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
         ):
             raise RecoveryError("invalid_recovery_receipt")
-        _valid_id(session_id)
-        if "shared_home" in record and (
-            record["shared_home"] is not True
-            or not re.fullmatch(r"[0-9a-f]{32}", session_id)
+        if record.get("shared_home") is not True:
+            raise RecoveryError("unsupported_recovery_home_layout")
+        if record.keys() - RECEIPT_FIELDS:
+            raise RecoveryError("unsupported_recovery_receipt_fields")
+        if record.keys() != RECEIPT_FIELDS or not re.fullmatch(
+            r"[0-9a-f]{32}", session_id
         ):
             raise RecoveryError("invalid_recovery_receipt")
+        snapshot = record["snapshot"]
+        if snapshot is not None and snapshot.keys() - SNAPSHOT_FIELDS:
+            raise RecoveryError("unsupported_recovery_snapshot_fields")
         return record
 
     def _write(self, record: dict) -> None:
@@ -243,8 +269,6 @@ class HarnessRecovery:
     def session_home(self, session_id: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", session_id):
             raise RecoveryError("invalid_session_id")
-        if self.session_homes is None:
-            raise RecoveryError("mounted_home_unavailable")
         return self.session_homes / session_id
 
     def session_closed(self, session_id: str) -> bool:
@@ -270,8 +294,7 @@ class HarnessRecovery:
                 continue
             if record["phase"] != "released":
                 raise RecoveryError("harness_cleanup_unconfirmed")
-            if record.get("shared_home"):
-                owner_nonce = record["owner_nonce"]
+            owner_nonce = record["owner_nonce"]
         exists = home.exists() or home.is_symlink()
         if exists:
             _private(home, self.uid, True)
@@ -283,14 +306,6 @@ class HarnessRecovery:
         if exists:
             shutil.rmtree(home)
             sync_directory(home.parent)
-
-    def _record_home(self, record: dict) -> Path:
-        if record.get("shared_home"):
-            return self.session_home(record["session_id"])
-        # В раннем v1 временный home принадлежал одному запуску.
-        if self.mounted_state is None:
-            raise RecoveryError("mounted_home_unavailable")
-        return self.mounted_state / record["run_id"]
 
     def begin_attempt(
         self, run_id: str, session_id: str, fingerprint: str
@@ -327,10 +342,7 @@ class HarnessRecovery:
             "thread_id": None,
             "turn_id": None,
             "events": [],
-            "traces": [],
-            "trace_truncated": False,
             "evidence_complete": False,
-            "codex_version": VERSION,
         }
 
     def status(self, run_id: str) -> dict | None:
@@ -340,9 +352,9 @@ class HarnessRecovery:
         return self._status(record)
 
     def _status(self, record: dict) -> dict:
-        snapshot = record["snapshot"] or self._interrupted()
         status = {
-            **snapshot,
+            **self._interrupted(),
+            **(record["snapshot"] or {}),
             "done": record["phase"] != "registered",
             "released": record["phase"] == "released",
             "cleanup_error": record["cleanup_error"],
@@ -375,13 +387,9 @@ class HarnessRecovery:
                         .split(b"\0")
                     )
                     tail = tuple(os.fsdecode(arg) for arg in argv[1:])
-                    expected = self.allowed_programs.get(executable)
-                    anchor = expected is not None and (
-                        tail == expected
-                        or (expected[0] == "app-server" and tail == ("--version",))
+                    anchor = tail == self.allowed_programs.get(executable) and (
+                        pid == sid or tail[:1] != ("app-server",)
                     )
-                    if anchor and tail[0] in {"app-server", "--version"} and pid != sid:
-                        anchor = False
             return ProcessIdentity(
                 pid, sid, started, uid, matching, foreign, anchor, zombie
             )
@@ -457,34 +465,31 @@ class HarnessRecovery:
         raise RecoveryError("recovery_timeout")
 
     def _capture(self, snapshot: dict) -> dict:
-        if not isinstance(snapshot, dict) or any(
-            not isinstance(snapshot.get(key, []), list) for key in ("events", "traces")
+        if not isinstance(snapshot, dict) or not isinstance(
+            snapshot.get("events", []), list
         ):
             raise RecoveryError("invalid_native_snapshot")
-        result = {
-            **self._interrupted(),
-            **{key: snapshot[key] for key in self._interrupted() if key in snapshot},
-        }
+        result = self._interrupted()
+        result.update((key, snapshot[key]) for key in result if key in snapshot)
+        if snapshot.get("file_reads"):
+            result["file_reads"] = snapshot["file_reads"]
+        if "harness_provenance" in snapshot:
+            result["harness_provenance"] = snapshot["harness_provenance"]
         result["released"] = False
-        for key, budget in (("events", 450_000), ("traces", 450_000)):
-            captured, total = [], 0
-            for entry in result[key][:512]:
-                size = len(
-                    json.dumps(entry, ensure_ascii=False, allow_nan=False).encode()
-                )
-                if total + size > budget:
-                    break
-                captured.append(entry)
-                total += size
-            if len(captured) != len(result[key]):
-                result[
-                    "evidence_complete" if key == "events" else "trace_truncated"
-                ] = key != "events"
-            result[key] = captured
+        captured, total = [], 0
+        for entry in result["events"][:512]:
+            size = len(json.dumps(entry, ensure_ascii=False, allow_nan=False).encode())
+            if total + size > 450_000:
+                break
+            captured.append(entry)
+            total += size
+        if len(captured) != len(result["events"]):
+            result["evidence_complete"] = False
+        result["events"] = captured
         return result
 
     async def _finish(self, record: dict, deadline: float) -> dict:
-        home = self._record_home(record)
+        home = self.session_home(record["session_id"])
         record = {
             **record,
             "phase": "releasing",
@@ -503,12 +508,9 @@ class HarnessRecovery:
             if snapshot_persisted:
                 if home.exists() or home.is_symlink():
                     _private(home, self.uid, True)
-                    if record.get("shared_home"):
-                        for name in ROUTING_FILES:
-                            (home / name).unlink(missing_ok=True)
-                        sync_directory(home)
-                    else:
-                        shutil.rmtree(home)
+                    for name in ROUTING_FILES:
+                        (home / name).unlink(missing_ok=True)
+                    sync_directory(home)
                 sync_directory(home.parent)
                 if any(
                     process.matching or process.foreign_home
@@ -532,7 +534,8 @@ class HarnessRecovery:
 
     def _unconfirmed(self, record: dict, code: str) -> dict:
         return {
-            **(record["snapshot"] or self._interrupted()),
+            **self._interrupted(),
+            **(record["snapshot"] or {}),
             "done": True,
             "released": False,
             "cleanup_error": code,
@@ -549,9 +552,10 @@ class HarnessRecovery:
         record = {**record, "snapshot": saved}
         return await self._finish(record, time.monotonic() + self.per_attempt_s)
 
-    async def reconcile(self, *, controls_only: bool = False) -> dict[str, dict]:
+    async def reconcile(self) -> dict[str, dict]:
         deadline = time.monotonic() + self.startup_s
         results = {}
+        run_ids: list[str] = []
         session_homes: set[str] = set()
         # Устойчивый каталог не содержит attempt homes. Чужой каталог
         # с именем запуска блокирует сверку и остаётся нетронутым.
@@ -560,40 +564,42 @@ class HarnessRecovery:
                 raise RecoveryError("recovery_timeout")
             if is_storage_id(home.name) and home.is_dir():
                 raise RecoveryError("unregistered_attempt_home")
-        if self.mounted_state is not None:
-            for home in self.mounted_state.iterdir():
-                if time.monotonic() >= deadline:
-                    raise RecoveryError("recovery_timeout")
-                if is_storage_id(home.name) and home.is_dir():
-                    record = self._load(home.name)
-                    if record is None or record.get("shared_home"):
-                        raise RecoveryError("unregistered_attempt_home")
+        for home in self.mounted_state.iterdir():
+            if time.monotonic() >= deadline:
+                raise RecoveryError("recovery_timeout")
+            if is_storage_id(home.name) and home.is_dir():
+                if self._load(home.name) is None:
+                    raise RecoveryError("unregistered_attempt_home")
+                raise RecoveryError("unsupported_recovery_home_layout")
         for path in self.receipts.glob("*.json"):
             if time.monotonic() >= deadline:
                 raise RecoveryError("recovery_timeout")
             run_id = path.stem
             record = self._load(run_id)
-            if record.get("shared_home"):
-                session_homes.add(record["session_id"])
-            if record["phase"] == "released":
-                status = self._status(record)
-            else:
+            if record is None:
+                raise RecoveryError("missing_recovery_receipt")
+            run_ids.append(run_id)
+            session_homes.add(record["session_id"])
+        for home in self.session_homes.iterdir():
+            if time.monotonic() >= deadline:
+                raise RecoveryError("recovery_timeout")
+            if home.name not in session_homes:
+                raise RecoveryError("unregistered_session_home")
+            _private(home, self.uid, True)
+
+        # При несовместимой квитанции ни одна попытка не должна начать очистку.
+        for run_id in run_ids:
+            if time.monotonic() >= deadline:
+                raise RecoveryError("recovery_timeout")
+            record = self._load(run_id)
+            if record is None:
+                raise RecoveryError("missing_recovery_receipt")
+            released = record["phase"] == "released"
+            if not released:
                 until = min(deadline, time.monotonic() + self.per_attempt_s)
-                status = await self._finish(record, until)
-            results[run_id] = (
-                {
-                    key: status[key]
-                    for key in ("done", "released", "execution_status", "cleanup_error")
-                }
-                if controls_only
-                else status
-            )
-            results[run_id]["session_id"] = record["session_id"]
-        if self.session_homes is not None:
-            for home in self.session_homes.iterdir():
-                if time.monotonic() >= deadline:
-                    raise RecoveryError("recovery_timeout")
-                if home.name not in session_homes:
-                    raise RecoveryError("unregistered_session_home")
-                _private(home, self.uid, True)
+                released = (await self._finish(record, until))["released"]
+            results[run_id] = {
+                "released": released,
+                "session_id": record["session_id"],
+            }
         return results

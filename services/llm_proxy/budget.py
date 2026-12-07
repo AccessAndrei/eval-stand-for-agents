@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
-from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from contracts.validation import provider_token_limit, validate_provider_snapshot
 from services.common.storage import atomic_json
+
+LOGGER = logging.getLogger(__name__)
+MAX_REQUEST_TRACE_ENTRIES = 128
 
 
 class BudgetError(RuntimeError):
@@ -46,56 +51,34 @@ class RunBinding:
         return {"version": "v1", "session_id": self.session_id, "run_id": self.run_id}
 
 
+@dataclass(slots=True)
 class Ledger:
     """Один последовательный владелец; незавершённый резерв не освобождается."""
 
-    def __init__(
-        self,
+    path: Path
+    binding: RunBinding
+    data: dict[str, Any]
+    _active_grant: str | None = field(default=None, repr=False)
+
+    @classmethod
+    def create(
+        cls,
         path: Path,
-        profile: str,
-        *,
-        profile_snapshot: dict[str, Any] | None = None,
-        binding: RunBinding | None = None,
-    ) -> None:
-        self.path = path
-        self._active_grant: str | None = None
+        profile_snapshot: dict[str, Any],
+        binding: RunBinding,
+    ) -> Ledger:
         if path.exists():
-            self.data = json.loads(path.read_text(encoding="utf-8"))
-            self.binding = (
-                RunBinding.read(self.data["binding"])
-                if "binding" in self.data
-                else None
-            )
-            if self.data["profile"] != profile or (
-                binding is not None and self.binding != binding
-            ):
-                raise ValueError("run_conflict")
-            if self.binding is not None and (
-                "token" in self.data
-                or not isinstance(self.data.get("token_sha256"), str)
-                or not re.fullmatch(r"[0-9a-f]{64}", self.data["token_sha256"])
-            ):
-                raise ValueError("invalid_run_grant_verifier")
-            if self.binding is None:
-                self.data.pop("token", None)
-            self.data.setdefault("mode", "strict")
-            previous = self.data.get("profile_snapshot") or {}
-            self.data.setdefault("output_limit", previous.get("output_limit", 30_000))
-        else:
-            self.binding = binding
-            snapshot = profile_snapshot or {}
-            mode = snapshot.get("budget_mode", "strict")
-            output_limit = snapshot.get(
-                "output_limit", 2048 if mode == "observed_usage" else 30_000
-            )
-            if not isinstance(mode, str) or mode not in {"strict", "observed_usage"}:
-                raise ValueError("invalid_budget_mode")
-            if type(output_limit) is not int or not 1 <= output_limit <= 30_000:
-                raise ValueError("invalid_output_limit")
-            self.data = {
+            raise ValueError("run_conflict")
+        profile = profile_snapshot["name"]
+        validate_provider_snapshot(profile_snapshot, profile)
+        grant = secrets.token_urlsafe(32)
+        ledger = cls(
+            path,
+            binding,
+            {
                 "profile": profile,
-                "mode": mode,
-                "output_limit": output_limit,
+                "mode": profile_snapshot["budget_mode"],
+                "output_limit": profile_snapshot["output_limit"],
                 "input": 0,
                 "output": 0,
                 "cached": 0,
@@ -103,20 +86,41 @@ class Ledger:
                 "closed": False,
                 "error": None,
                 "requests": 0,
-                "profile_snapshot": deepcopy(profile_snapshot),
-            }
-            if binding is not None:
-                grant = secrets.token_urlsafe(32)
-                self.data["binding"] = binding.public()
-                self.data["token_sha256"] = sha256(grant.encode()).hexdigest()
-                self._active_grant = grant
-            self.save()
+                "profile_snapshot": profile_snapshot.copy(),
+                "binding": binding.public(),
+                "token_sha256": sha256(grant.encode()).hexdigest(),
+            },
+            grant,
+        )
+        ledger.save()
+        return ledger
+
+    @classmethod
+    def load(cls, path: Path) -> Ledger:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid_run_ledger")
+        binding = RunBinding.read(data.get("binding"))
+        snapshot = data["profile_snapshot"]
+        validate_provider_snapshot(snapshot, data["profile"])
+        if (
+            "token" in data
+            or not isinstance(digest := data.get("token_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid_run_grant_verifier")
+        if (data["mode"], data["output_limit"]) != (
+            snapshot["budget_mode"],
+            snapshot["output_limit"],
+        ):
+            raise ValueError("invalid_run_budget")
+        return cls(path, binding, data)
 
     @property
     def inference_token(self) -> str | None:
         return self._active_grant
 
-    def matches_v1_grant(self, authorization: str) -> bool:
+    def matches_grant(self, authorization: str) -> bool:
         scheme, _, grant = authorization.partition(" ")
         if scheme != "Bearer" or not grant:
             return False
@@ -139,7 +143,7 @@ class Ledger:
         self.check_open()
         held = self._held()
         spent = self.data["input"] + self.data["output"]
-        if input_bound + output_bound + held + spent > 30_000:
+        if input_bound + output_bound + held + spent > self._token_limit:
             self.fail("budget_exceeded")
             raise BudgetError("budget_exceeded")
         return self._reserve(input_bound, output_bound)
@@ -149,15 +153,20 @@ class Ledger:
         if self.data["closed"] or self.data["error"]:
             raise BudgetError(self.data["error"] or "run_closed")
 
-    def _check_output(self, bound: int) -> None:
-        if type(bound) is not int or not 1 <= bound <= self.data["output_limit"]:
+    def _check_output(self, bound: int | None) -> None:
+        limit = self.data["output_limit"]
+        if limit is None:
+            valid = bound is None
+        else:
+            valid = type(bound) is int and 1 <= bound <= limit
+        if not valid:
             raise ValueError("invalid_output_bound")
 
     def reserve_observed(self, output_bound: int | None = None) -> str:
         """Разрешить следующий запрос по уже известному usage, не оценивать вход.
 
-        None во входной позиции резерва означает отсутствие верхней границы.
-        Последний запрос может превысить целевые 30 000; следующий не уйдёт.
+        None в резерве означает отсутствие верхней границы.
+        Последний запрос может превысить цель; следующий не уйдёт.
         """
         if self.data["mode"] != "observed_usage":
             raise ValueError("strict_budget_requires_input_bound")
@@ -169,19 +178,19 @@ class Ledger:
         if self.data["reservations"]:
             self.fail("upstream_usage_unconfirmed")
             raise BudgetError("upstream_usage_unconfirmed")
-        if self.data["input"] + self.data["output"] >= 30_000:
+        if self.data["input"] + self.data["output"] >= self._token_limit:
             self.fail("budget_exceeded")
             raise BudgetError("budget_exceeded")
         return self._reserve(None, output_bound)
 
-    def _reserve(self, input_bound: int | None, output_bound: int) -> str:
+    def _reserve(self, input_bound: int | None, output_bound: int | None) -> str:
         request_id = secrets.token_hex(12)
         self.data["reservations"][request_id] = [input_bound, output_bound]
         self.data["requests"] += 1
         self.save()
         return request_id
 
-    def settle(self, request_id: str, usage: dict[str, Any]) -> None:
+    def settle(self, request_id: str, usage: dict[str, Any]) -> dict[str, int]:
         incoming, outgoing = usage.get("input_tokens"), usage.get("output_tokens")
         details = usage.get("input_tokens_details") or {}
         if not isinstance(details, dict):
@@ -195,7 +204,7 @@ class Ledger:
         ):
             self.fail("provider_budget_violation")
             raise BudgetError("provider_budget_violation")
-        violation = outgoing > bounds[1]
+        violation = bounds[1] is not None and outgoing > bounds[1]
         if self.data["mode"] == "strict" and (incoming > bounds[0] or violation):
             self.fail("provider_budget_violation")
             raise BudgetError("provider_budget_violation")
@@ -208,6 +217,39 @@ class Ledger:
             # Известный расход сохраняется даже при нарушенном провайдером cap.
             self.fail("provider_budget_violation")
             raise BudgetError("provider_budget_violation")
+        return {
+            "input": incoming,
+            "output": outgoing,
+            "cached": cached,
+            "actual": incoming + outgoing,
+        }
+
+    def record_request_trace(
+        self,
+        *,
+        number: int,
+        started_at: datetime,
+        duration_s: float,
+        outcome: str,
+        tokens: dict[str, int] | None,
+    ) -> None:
+        entries = self.data.setdefault("request_trace", [])
+        if len(entries) >= MAX_REQUEST_TRACE_ENTRIES:
+            return
+        entries.append(
+            {
+                "request_number": number,
+                "started_at": started_at.isoformat(),
+                "finished_at": datetime.now(UTC).isoformat(),
+                "duration_s": round(duration_s, 6),
+                "outcome": outcome,
+                "tokens": tokens,
+            }
+        )
+        try:
+            self.save()
+        except OSError:
+            LOGGER.warning("Запись метаданных запроса к модели недоступна")
 
     def fail(self, code: str) -> None:
         self.data["error"] = self.data["error"] or code
@@ -240,11 +282,12 @@ class Ledger:
         held = self._held()
         unknown = bool(self.data["reservations"])
         actual = None if unknown else self.data["input"] + self.data["output"]
+        limit = self._token_limit
         return {
-            "limit": 30_000,
+            "limit": limit,
             "mode": self.data["mode"],
             "output_limit": self.data["output_limit"],
-            "over_target": None if actual is None else actual > 30_000,
+            "over_target": None if actual is None else actual > limit,
             "actual": actual,
             "input": self.data["input"],
             "output": self.data["output"],
@@ -252,6 +295,10 @@ class Ledger:
             "reserved": held,
             "unknown_reason": "upstream_usage_unconfirmed" if unknown else None,
         }
+
+    @property
+    def _token_limit(self) -> int:
+        return provider_token_limit(self.data["profile_snapshot"])
 
     def _held(self) -> int:
         # В observed_usage это лишь pending output cap, не общий резерв токенов.

@@ -54,7 +54,7 @@ def test_default_cli_runs_mounted_batch_with_safe_host_settings(
 
     async def run(supplied: object, **options: Any) -> tuple[Path, dict]:
         assert supplied is client
-        assert "smoke" not in options
+        assert options["smoke"] is False
         assert options["profile"] == "mock"
         assert options["storage_limit"] == int(file_storage_limit or "1000000000")
         results = (

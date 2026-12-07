@@ -9,16 +9,6 @@
     "budget_mechanism": "mock-utf8-quarter-v1",
     "budget_mode": "strict"
   },
-  "mock-alt": {
-    "model": "mock-codex-alt",
-    "endpoint": "http://mock-provider-alt:8090",
-    "protocol": "responses",
-    "auth": "none",
-    "timeout_s": 30,
-    "output_limit": 2048,
-    "budget_mechanism": "mock-utf8-quarter-v1",
-    "budget_mode": "strict"
-  },
   "api": {
     "model": null,
     "endpoint": null,
@@ -29,6 +19,54 @@
     "auth": "api_key",
     "timeout_s": 180,
     "output_limit": 2048,
+    "budget_mechanism": "observed-usage-v1",
+    "budget_mode": "observed_usage"
+  },
+  "chatgpt_plan": {
+    "model": null,
+    "endpoint": "https://api.openai.com/v1",
+    "model_env": "MODEL_ID",
+    "protocol": "responses",
+    "auth": "siwc",
+    "timeout_s": 180,
+    "output_limit": null,
+    "token_limit": 50000,
+    "budget_mechanism": "observed-usage-v1",
+    "budget_mode": "observed_usage"
+  },
+  "terra": {
+    "model": "gpt-6.1-terra",
+    "endpoint": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "protocol": "responses",
+    "auth": "api_key",
+    "timeout_s": 600,
+    "output_limit": 30000,
+    "token_limit": 100000,
+    "budget_mechanism": "observed-usage-v1",
+    "budget_mode": "observed_usage"
+  },
+  "luna": {
+    "model": "gpt-6-luna",
+    "endpoint": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "protocol": "responses",
+    "auth": "api_key",
+    "timeout_s": 600,
+    "output_limit": 30000,
+    "token_limit": 100000,
+    "budget_mechanism": "observed-usage-v1",
+    "budget_mode": "observed_usage"
+  },
+  "deepseek": {
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "endpoint": "https://openrouter.ai/api/v1",
+    "api_key_env": "OPENROUTER_API_KEY",
+    "protocol": "responses",
+    "auth": "api_key",
+    "timeout_s": 600,
+    "output_limit": 30000,
+    "token_limit": 100000,
     "budget_mechanism": "observed-usage-v1",
     "budget_mode": "observed_usage"
   }

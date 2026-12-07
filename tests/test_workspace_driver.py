@@ -199,6 +199,24 @@ def test_mounts_are_distinct_read_only_checked_and_cleanup_is_explicit(
     assert len(request(driver, "List")["Volumes"]) == 1
 
 
+def test_ready_workspace_reports_sshfs_exit_once(
+    driver: plugin.WorkspaceDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fs = Filesystem(monkeypatch)
+    create(driver, "volume-a", REF, "rw")
+    request(driver, "Mount", Name="volume-a", ID="container-a")
+    [child] = fs.mounts.values()
+    child.returncode = 1
+    for _ in range(2):
+        status = request(driver, "Get", Name="volume-a")["Volume"]["Status"]
+        assert status == {"Mounted": True, "Ready": False, "Mode": "rw"}
+    assert caplog.messages == [
+        "workspace_mount_lost volume=volume-a mounted=True sshfs_exit=1"
+    ]
+
+
 def test_driver_restart_recognizes_old_mount_but_never_reconnects_it(
     driver: plugin.WorkspaceDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

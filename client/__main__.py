@@ -10,7 +10,10 @@ import secrets
 import sys
 from pathlib import Path
 
+from contracts.mounted import VERSION
+
 from .session import (
+    DEFAULT_RUN_TIMEOUT_S,
     PARTIAL_WRITE_WARNING,
     ClientError,
     MountedClient,
@@ -26,9 +29,12 @@ def _arguments() -> argparse.ArgumentParser:
     parser.add_argument("--profile", required=True, help="Профиль модели")
     parser.add_argument("--prompt", required=True, help="Сообщение для агента")
     parser.add_argument(
-        "--timeout-s", type=int, default=120, help="Лимит turn в секундах"
+        "--timeout-s",
+        type=int,
+        default=DEFAULT_RUN_TIMEOUT_S,
+        help="Лимит turn в секундах",
     )
-    parser.add_argument("--task-id", help="Идентификатор задачи БАФ")
+    parser.add_argument("--task-id", help="Идентификатор задачи")
     parser.add_argument("--ssh-host", help="Адрес брокера при отдельных точках входа")
     return parser
 
@@ -102,6 +108,7 @@ async def _main(arguments: argparse.Namespace, token: str) -> int:
                 ):
                     _print_result(
                         {
+                            "version": VERSION,
                             "type": "result",
                             "seq": terminal["last_seq"],
                             "result": terminal,

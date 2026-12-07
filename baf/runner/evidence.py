@@ -1,21 +1,20 @@
-"""Проверка отдельного доверенного доказательства B5.1, не файлов агента.
+"""Проверка доверенного доказательства выполнения команды.
 
-Envelope v0 создаёт адаптер: version, codex_version, run_id, thread_id,
-turn_id, complete, protected_inputs, input_manifest, events. events содержит
-нормализованные нативные commandExecution с phase started/completed, теми же
-run/thread/turn id, item_id, command, cwd, source; completed добавляет exit_code.
-Поле complete выставляет сборщик доказательства, независимо от stdout.
+Доказательство v1 фиксирует харнесс отдельно от исполнителя команд.
+В сохранённых запусках v0 харнесс подтверждён через codex_version.
+Оба формата требуют пары событий commandExecution с одной командой,
+рабочей папкой и идентификаторами попытки. Завершение содержит код выхода.
 """
 
 from dataclasses import dataclass
 
+from contracts import ContractError
 from contracts.tool_evidence import (
-    B5_COMMAND,
-    B5_COMMAND_KIND,
-    B5_CWD,
-    B5_SOURCES,
-    is_b5_command,
+    AGENT_COMMAND_SOURCES,
+    CommandEvidenceRule,
+    matches_command,
 )
+from contracts.validation import validate_harness_provenance
 
 MAX_EVENTS = 256
 TOOL_FIELDS = ("type", "phase", "thread_id", "turn_id", "item_id")
@@ -29,7 +28,9 @@ class EvidenceResult:
     reason: str
 
 
-def _pairs(events: list[dict], evidence: dict) -> EvidenceResult:
+def _pairs(
+    events: list[dict], evidence: dict, rule: CommandEvidenceRule
+) -> EvidenceResult:
     started: dict[str, dict] = {}
     finished: set[str] = set()
     succeeded = False
@@ -74,9 +75,9 @@ def _pairs(events: list[dict], evidence: dict) -> EvidenceResult:
                 return EvidenceResult(False, False, "Потерян код завершения")
             finished.add(item)
             succeeded |= (
-                is_b5_command(event.get("command"))
-                and event.get("cwd") == B5_CWD
-                and event.get("source") in B5_SOURCES
+                matches_command(event.get("command"), rule.command)
+                and event.get("cwd") == rule.cwd
+                and event.get("source") in AGENT_COMMAND_SOURCES
                 and event["exit_code"] == 0
             )
         else:
@@ -88,8 +89,12 @@ def _pairs(events: list[dict], evidence: dict) -> EvidenceResult:
     )
 
 
-def validate_evidence(
-    evidence: object, *, run_id: str, input_manifest: dict[str, str]
+def validate_command_evidence(
+    evidence: object,
+    rule: CommandEvidenceRule,
+    *,
+    run_id: str,
+    input_manifest: dict[str, str],
 ) -> EvidenceResult:
     """Отличить утрату доказательства от полного отрицательного результата."""
     if not isinstance(evidence, dict) or evidence.get("complete") is not True:
@@ -101,9 +106,17 @@ def validate_evidence(
         return EvidenceResult(False, False, "Потеряны идентификаторы попытки")
     if evidence["run_id"] != run_id:
         return EvidenceResult(True, False, "Доказательство относится к другой попытке")
-    if evidence.get("version") != "v0":
+    version = evidence.get("version")
+    if version == "v1":
+        if "codex_version" in evidence:
+            return EvidenceResult(False, False, "Не подтверждён харнесс")
+        try:
+            validate_harness_provenance(evidence.get("harness_provenance"))
+        except ContractError:
+            return EvidenceResult(False, False, "Не подтверждён харнесс")
+    elif version != "v0" or "harness_provenance" in evidence:
         return EvidenceResult(False, False, "Неверная версия доказательства")
-    if evidence.get("codex_version") != "0.159.3":
+    elif evidence.get("codex_version") != "0.159.3":
         return EvidenceResult(False, False, "Неподдерживаемая версия нативных событий")
     if evidence.get("protected_inputs") is not True:
         return EvidenceResult(False, False, "Не подтверждена защита исходных файлов")
@@ -112,7 +125,7 @@ def validate_evidence(
     events = evidence.get("events")
     if not isinstance(events, list) or len(events) > MAX_EVENTS:
         return EvidenceResult(False, False, "Список событий повреждён или усечён")
-    return _pairs(events, evidence)
+    return _pairs(events, evidence, rule)
 
 
 def mounted_evidence_metadata(value: object) -> dict | None:
@@ -153,8 +166,14 @@ def mounted_evidence_metadata(value: object) -> dict | None:
     return {**identifiers(value, top_fields), "events": metadata}
 
 
-def mounted_b5_evidence(result: dict, input_manifest: dict[str, str]) -> dict | None:
-    """Нормализовать события после сверки локальной защиты входов вызывающим кодом."""
+def mounted_command_evidence(
+    result: dict,
+    input_manifest: dict[str, str],
+    rule: CommandEvidenceRule,
+    *,
+    archived: bool = False,
+) -> dict | None:
+    """Нормализовать текущую запись или доказательство из сохранённого отчёта."""
     value = mounted_evidence_metadata(result.get("evidence"))
     if (
         result.get("evidence_status") != "complete"
@@ -174,11 +193,11 @@ def mounted_b5_evidence(result: dict, input_manifest: dict[str, str]) -> dict | 
         if "command_kind" not in item:
             continue
         if (
-            item["command_kind"] != B5_COMMAND_KIND
+            item["command_kind"] != rule.command_kind
             or item.get("type") != "commandExecution"
             or item.get("thread_id") != thread_id
             or item.get("turn_id") != turn_id
-            or item.get("source") not in B5_SOURCES
+            or item.get("source") not in AGENT_COMMAND_SOURCES
             or any(
                 item.get(field, value[field]) != value[field]
                 for field in ("session_id", "run_id")
@@ -189,14 +208,21 @@ def mounted_b5_evidence(result: dict, input_manifest: dict[str, str]) -> dict | 
         events.append(
             {
                 **{field: item[field] for field in fields if field in item},
-                "command": B5_COMMAND,
-                "cwd": B5_CWD,
+                "command": rule.command,
+                "cwd": rule.cwd,
                 "run_id": value["run_id"],
             }
         )
+    if "harness_provenance" in result:
+        if "codex_version" in value:
+            return None
+        adapter = {"version": "v1", "harness_provenance": result["harness_provenance"]}
+    elif archived and "codex_version" in value:
+        adapter = {"version": "v0", "codex_version": value["codex_version"]}
+    else:
+        return None
     return {
-        "version": "v0",
-        "codex_version": value.get("codex_version"),
+        **adapter,
         "run_id": value["run_id"],
         "thread_id": thread_id,
         "turn_id": turn_id,

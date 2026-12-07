@@ -130,88 +130,95 @@ async def memory(sandbox: str | None) -> dict[str, int]:
 
 
 async def exec_latency(session: str) -> int:
+    import aiohttp
+
     from services.common.processes import stop_group
     from services.gateway.clients import Client
     from services.harness.rpc import Rpc
 
     project = os.environ["PROJECT_ID"]
     url = os.environ["MANAGER_URL"]
-    client = Client(url, os.environ["MANAGER_TOKEN"], project)
-    status = await client.request("GET", f"/v1/environments/by-session/{session}")
-    if status["session_id"] != session or status["state"] != "ready":
-        raise RuntimeError("sandbox_not_ready")
-    handle, run = status["handle"], secrets.token_hex(16)
-    path = f"/v1/environments/{handle}"
-    turn = {
-        "version": "v1",
-        "project_id": project,
-        "session_id": session,
-        "handle": handle,
-        "run_id": run,
-    }
-    await client.request("POST", f"{path}/runs", {**turn, "timeout_s": 45})
-    relay = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "services.harness.relay",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-        env={
-            **os.environ,
-            "MANAGER_TUNNEL_URL": f"http://{urlsplit(url).hostname}:8082",
-            "SANDBOX_HANDLE": handle,
-            "SANDBOX_SESSION_ID": session,
-            "RUN_ID": run,
-        },
-    )
-    assert relay.stdout is not None and relay.stdin is not None
-    exited: asyncio.Future[tuple[int, dict[str, Any]]] = (
-        asyncio.get_running_loop().create_future()
-    )
-
-    async def on_event(event: dict[str, Any]) -> None:
-        if event.get("method") == "process/exited" and not exited.done():
-            exited.set_result((perf_counter_ns(), event["params"]))
-
-    rpc = Rpc(relay.stdout, relay.stdin, on_event)
-    reader = asyncio.create_task(rpc.read())
-    try:
-        await rpc.call("initialize", {"clientName": "runtime-bench"}, timeout=12)
-        await rpc.send({"method": "initialized", "params": {}})
-        started = perf_counter_ns()
-        result = await rpc.call(
-            "process/start",
-            {
-                "argv": ["/bin/true"],
-                "cwd": "file:///work",
-                "env": {"PATH": "/usr/bin:/bin"},
-                "processId": "benchmark",
-                "tty": False,
-                "pipeStdin": False,
+    async with aiohttp.ClientSession(
+        cookie_jar=aiohttp.DummyCookieJar(), trust_env=False
+    ) as http:
+        client = Client(url, os.environ["MANAGER_TOKEN"], project, session=http)
+        status = await client.request("GET", f"/v1/environments/by-session/{session}")
+        if status["session_id"] != session or status["state"] != "ready":
+            raise RuntimeError("sandbox_not_ready")
+        handle, run = status["handle"], secrets.token_hex(16)
+        path = f"/v1/environments/{handle}"
+        turn = {
+            "version": "v1",
+            "project_id": project,
+            "session_id": session,
+            "handle": handle,
+            "run_id": run,
+        }
+        await client.request("POST", f"{path}/runs", {**turn, "timeout_s": 45})
+        relay = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "services.harness.relay",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "MANAGER_TUNNEL_URL": f"http://{urlsplit(url).hostname}:8082",
+                "SANDBOX_HANDLE": handle,
+                "SANDBOX_SESSION_ID": session,
+                "RUN_ID": run,
             },
-            timeout=12,
         )
-        ended, outcome = await asyncio.wait_for(exited, timeout=12)
-        if (
-            result.get("processId") != "benchmark"
-            or outcome.get("processId") != "benchmark"
-            or outcome.get("exitCode") != 0
-        ):
-            raise RuntimeError("sandbox_exec_failed")
-        collected = await client.request("POST", f"{path}/collect", turn, timeout=48)
-        if (
-            collected.get("writers_stopped") is not True
-            or collected.get("collection_status") != "complete"
-        ):
-            raise RuntimeError("sandbox_exec_cleanup_unconfirmed")
-        return ended - started
-    finally:
-        reader.cancel()
-        await asyncio.gather(reader, return_exceptions=True)
-        if not await stop_group(relay):
-            raise RuntimeError("benchmark_relay_cleanup_unconfirmed")
+        assert relay.stdout is not None and relay.stdin is not None
+        exited: asyncio.Future[tuple[int, dict[str, Any]]] = (
+            asyncio.get_running_loop().create_future()
+        )
+
+        async def on_event(event: dict[str, Any]) -> None:
+            if event.get("method") == "process/exited" and not exited.done():
+                exited.set_result((perf_counter_ns(), event["params"]))
+
+        rpc = Rpc(relay.stdout, relay.stdin, on_event)
+        reader = asyncio.create_task(rpc.read())
+        try:
+            await rpc.call("initialize", {"clientName": "runtime-bench"}, timeout=12)
+            await rpc.send({"method": "initialized", "params": {}})
+            started = perf_counter_ns()
+            result = await rpc.call(
+                "process/start",
+                {
+                    "argv": ["/bin/true"],
+                    "cwd": "file:///work",
+                    "env": {"PATH": "/usr/bin:/bin"},
+                    "processId": "benchmark",
+                    "tty": False,
+                    "pipeStdin": False,
+                },
+                timeout=12,
+            )
+            ended, outcome = await asyncio.wait_for(exited, timeout=12)
+            if (
+                result.get("processId") != "benchmark"
+                or outcome.get("processId") != "benchmark"
+                or outcome.get("exitCode") != 0
+            ):
+                raise RuntimeError("sandbox_exec_failed")
+            collected = await client.request(
+                "POST", f"{path}/collect", turn, timeout=48
+            )
+            if (
+                collected.get("writers_stopped") is not True
+                or collected.get("collection_status") != "complete"
+            ):
+                raise RuntimeError("sandbox_exec_cleanup_unconfirmed")
+            return ended - started
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            if not await stop_group(relay):
+                raise RuntimeError("benchmark_relay_cleanup_unconfirmed")
 
 
 def main() -> None:

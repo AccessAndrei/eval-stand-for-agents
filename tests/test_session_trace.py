@@ -188,10 +188,10 @@ def test_fsync_failure_for_one_session_is_retried_after_another_writes(
 ) -> None:
     disk = Storage(tmp_path, 1_000_000)
     trace = SessionTrace(disk)
-    # Legacy terminal has no reserve fsync before the trace file write.
+    trace.reserve(SESSION, RUN)
     result = {"session_id": SESSION, "run_id": RUN, "execution_status": "success"}
     with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", Mock(side_effect=OSError))
+        patch.setattr(os, "fsync", Mock(side_effect=(None, OSError())))
         assert not trace.record_result(result)
 
     other_session = "c" * 32
@@ -233,8 +233,9 @@ def test_nonterminal_rows_preserve_credit_for_successful_close_and_run_result(
 def test_interrupted_result_keeps_unknown_runtime_and_dedup_at_quota(
     tmp_path: Path,
 ) -> None:
-    disk = Storage(tmp_path, 10_000)
+    disk = Storage(tmp_path, 1_000_000)
     trace = SessionTrace(disk)
+    trace.reserve(SESSION, RUN)
     result = {
         "session_id": SESSION,
         "run_id": RUN,
@@ -244,6 +245,7 @@ def test_interrupted_result_keeps_unknown_runtime_and_dedup_at_quota(
         "duration_s": 0.1,
     }
     assert trace.record_result(result)
+    trace.release(SESSION, RUN)
     disk.limit = disk.used()
     assert SessionTrace(disk).record_result(result)
     (entry,) = _read_trace(trace)
@@ -276,8 +278,9 @@ def test_api_records_only_accepted_no_turn_session(tmp_path: Path) -> None:
             )
             return await application._handle(request)
 
-        with pytest.raises(web.HTTPUnauthorized):
-            await send("POST", "/v1/sessions", token="bad", body=OPEN_A)
+        denied = await send("POST", "/v1/sessions", token="bad", body=OPEN_A)
+        assert denied.status == 401
+        assert json.loads(denied.body) == {"version": "v1", "error": "unauthorized"}
         assert not trace.root.exists()
         assert (
             await send("POST", "/v1/sessions", token=TOKEN, body=OPEN_A)

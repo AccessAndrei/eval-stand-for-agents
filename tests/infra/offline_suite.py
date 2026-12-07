@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import secrets
 import signal
 import subprocess
@@ -14,13 +13,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from scripts.env_file import assignments
-from services.sandbox_manager.config import OWNER, PREFIX
+from services.common import MOUNTED_SESSION_SLOTS
+from services.sandbox_manager.config import DEFAULT_SANDBOX_NANO_CPUS, OWNER, PREFIX
 
 FILES = (
     "docker-compose.yml",
     "docker/compose.mock.yml",
 )
-COMPOSE = ["docker", "compose", *(part for file in FILES for part in ("-f", file))]
+BAF_FILES = (*FILES, "docker/compose.baf.yml")
 TOKENS = (
     "CLIENT_TOKEN",
     "MANAGER_TOKEN",
@@ -41,6 +41,10 @@ class SuiteFailure(RuntimeError):
     pass
 
 
+def compose(files: tuple[str, ...]) -> list[str]:
+    return ["docker", "compose", *(part for file in files for part in ("-f", file))]
+
+
 def workspace_driver_prefix(project: str) -> str:
     return f"eval-workspace-{hashlib.sha256(project.encode()).hexdigest()[:16]}-"
 
@@ -52,21 +56,16 @@ def local_settings(path: Path = Path(".env")) -> dict[str, str]:
     }
 
 
-def verify_offline_profiles(path: Path = Path("config/profiles.json")) -> None:
-    profiles = json.loads(path.read_text())
-    for name, model, host in (
-        ("mock", "mock-codex", "mock-provider"),
-        ("mock-alt", "mock-codex-alt", "mock-provider-alt"),
+def verify_offline_profile(path: Path = Path("config/profiles.json")) -> None:
+    profile = json.loads(path.read_text()).get("mock", {})
+    if (
+        profile.get("auth") != "none"
+        or profile.get("protocol") != "responses"
+        or profile.get("model") != "mock-codex"
+        or profile.get("endpoint") != "http://mock-provider:8090"
+        or profile.get("budget_mechanism") != "mock-utf8-quarter-v1"
     ):
-        profile = profiles.get(name, {})
-        if (
-            profile.get("auth") != "none"
-            or profile.get("protocol") != "responses"
-            or profile.get("model") != model
-            or profile.get("endpoint") != f"http://{host}:8090"
-            or profile.get("budget_mechanism") != "mock-utf8-quarter-v1"
-        ):
-            raise SuiteFailure("offline_profiles_required_no_live_calls")
+        raise SuiteFailure("offline_profile_required_no_live_calls")
 
 
 class Suite:
@@ -74,12 +73,13 @@ class Suite:
         self.output = output.resolve()
         self.output.mkdir(parents=True, exist_ok=False)
         self.planned = GROUPS[group]
+        self.files = {
+            "all": FILES,
+            "infra": FILES,
+            "smoke": BAF_FILES,
+        }[group]
         settings = local_settings()
-        architecture = (
-            "arm64" if platform.machine() in {"arm64", "aarch64"} else "amd64"
-        )
-        docker_platform = settings.get("DOCKER_PLATFORM", f"linux/{architecture}")
-        compose_project = os.environ.get("COMPOSE_PROJECT_NAME", "eval-stand-ci")
+        compose_project = os.environ.get("COMPOSE_PROJECT_NAME", "eval-stand-test")
         self.tokens = {
             name: "ci-canary-" + secrets.token_urlsafe(32) for name in TOKENS
         }
@@ -99,19 +99,27 @@ class Suite:
             "COMPOSE_PROJECT_NAME": compose_project,
             "PROJECT_ID": os.environ.get("PROJECT_ID", compose_project),
             "GATEWAY_PORT": settings.get("GATEWAY_PORT", "8080"),
-            "DOCKER_PLATFORM": docker_platform,
-            "DOCKER_DEFAULT_PLATFORM": docker_platform,
             "COMPOSE_DISABLE_ENV_FILE": "1",
             "COMPOSE_ENV_FILES": "/dev/null",
             "COMPOSE_PROFILES": "",
             "COMPOSE_PARALLEL_LIMIT": "1",
-            # prerequisites() проверяет одну общую vCPU Docker до запуска стека.
             "MOCK_PROVIDER_CPUS": "1",
-            "MOCK_SCRIPT_PATH": (
-                INFRA_RECORDING if "mounted-infra" in self.planned else SMOKE_RECORDING
-            ),
+            "MOUNTED_SESSION_SLOTS": str(MOUNTED_SESSION_SLOTS),
+            "SANDBOX_NANO_CPUS": str(DEFAULT_SANDBOX_NANO_CPUS),
+            "MOCK_SCRIPT_PATH": {
+                "all": INFRA_RECORDING,
+                "infra": INFRA_RECORDING,
+                "smoke": SMOKE_RECORDING,
+            }[group],
         }
-        for key in ("COMPOSE_FILE", "MODEL_API_KEY", "MODEL_ID", "MODEL_ENDPOINT"):
+        for key in (
+            "COMPOSE_FILE",
+            "MODEL_API_KEY",
+            "MODEL_ID",
+            "MODEL_ENDPOINT",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+        ):
             self.env.pop(key, None)
         self.env["GATEWAY_URL"] = f"http://127.0.0.1:{self.env['GATEWAY_PORT']}"
         self.steps: list[dict] = []
@@ -128,7 +136,6 @@ class Suite:
         command: list[str],
         *,
         timeout: int = 300,
-        required: bool = True,
     ) -> subprocess.CompletedProcess:
         try:
             result = subprocess.run(
@@ -148,10 +155,10 @@ class Suite:
                 "returncode": result.returncode,
                 "log": str(log),
                 "passed": result.returncode == 0,
-                "required": required,
+                "required": True,
             }
         )
-        if result.returncode and required:
+        if result.returncode:
             raise SuiteFailure(name)
         return result
 
@@ -193,19 +200,9 @@ class Suite:
         return counts
 
     def prerequisites(self) -> None:
-        verify_offline_profiles()
+        verify_offline_profile()
         if any(self.resources("before").values()):
             raise SuiteFailure("existing_project_resources")
-        builder = self.command(
-            "builder-state",
-            ["docker", "buildx", "inspect", "eval-stand-compose"],
-            required=False,
-            timeout=15,
-        )
-        if "Status: running" in (
-            " ".join(line.split()) for line in builder.stdout.splitlines()
-        ):
-            raise SuiteFailure("builder_running_no_changes_made")
         self.command(
             "preflight",
             [
@@ -215,13 +212,17 @@ class Suite:
                 "--output",
                 str(self.output / "preflight.json"),
             ],
-            # Последовательные проверки Docker и диска плюс обход файлов на хосте.
+            # Последовательные проверки Docker и свободного места.
             timeout=360,
         )
         info = json.loads((self.output / "preflight.json").read_text())
         if str(info["cgroup_version"]) != "2":
             raise SuiteFailure("cgroup_v2_required")
-        images = self.command("images", COMPOSE + ["config", "--images"], timeout=30)
+        images = set(
+            self.command(
+                "images", [*compose(self.files), "config", "--images"], timeout=30
+            ).stdout.splitlines()
+        )
         self.command(
             "inspect-images",
             [
@@ -230,7 +231,7 @@ class Suite:
                 "inspect",
                 "--format",
                 "{{.Id}}",
-                *sorted(set(images.stdout.splitlines())),
+                *sorted(images),
             ],
             timeout=30,
         )
@@ -240,7 +241,7 @@ class Suite:
         self.command(
             "select-recording" if service else "up",
             [
-                *COMPOSE,
+                *compose(self.files),
                 "up",
                 "--no-build",
                 "--pull",
@@ -261,7 +262,9 @@ class Suite:
             self.prerequisites()
             if "unit-ui" in self.planned:
                 self.command(
-                    "unit-ui", [sys.executable, "-m", "pytest", "--tb=short", "-q"]
+                    "unit-ui",
+                    [sys.executable, "-m", "pytest", "--tb=short", "-q"],
+                    timeout=600,
                 )
             self.up()
             if "mounted-infra" in self.planned:
@@ -281,9 +284,10 @@ class Suite:
                     timeout=1100,
                 )
             if "smoke-baf" in self.planned:
-                if self.env["MOCK_SCRIPT_PATH"] != SMOKE_RECORDING:
+                if self.files == FILES:
+                    self.files = BAF_FILES
                     self.env["MOCK_SCRIPT_PATH"] = SMOKE_RECORDING
-                    self.up("--no-deps", "--force-recreate", "mock-provider")
+                    self.up("--no-deps", "--force-recreate", "mock-provider", "gateway")
                 self.command(
                     "smoke-baf",
                     [
@@ -341,13 +345,7 @@ class Suite:
         try:
             self.command(
                 "down",
-                [
-                    sys.executable,
-                    "-m",
-                    "scripts.shutdown",
-                    "--down",
-                    *(part for file in FILES for part in ("--compose-file", file)),
-                ],
+                [*compose(self.files), "down", "-v"],
                 timeout=600,
             )
             remaining = self.resources("after")

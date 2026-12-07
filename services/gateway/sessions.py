@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -21,8 +22,9 @@ from weakref import WeakValueDictionary
 from aiohttp import ClientError, web
 
 from contracts import ContractError
-from contracts.mounted import mounted_validator, validate_mounted
+from contracts.mounted import VERSION, mounted_validator, validate_mounted
 from contracts.validation import validate_provider_snapshot
+from services.common.http import read_json
 from services.common.storage import StorageBudgetExceeded, encode, sync_directory
 from services.gateway.clients import Client, RemoteError
 
@@ -54,14 +56,16 @@ async def session_errors(
     handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
     try:
+        if request.method in {"GET", "HEAD", "DELETE"} and request.can_read_body:
+            raise SessionError(400, "unexpected_request_body")
         return await handler(request)
     except SessionError as error:
         return web.json_response(
-            {"version": "v1", "error": error.code}, status=error.status
+            {"version": VERSION, "error": error.code}, status=error.status
         )
     except StorageBudgetExceeded:
         return web.json_response(
-            {"version": "v1", "error": "storage_budget_exceeded"}, status=507
+            {"version": VERSION, "error": "storage_budget_exceeded"}, status=507
         )
 
 
@@ -74,6 +78,7 @@ class MountedSession:
     fingerprint: str
     workspace_ref: str
     profile_snapshot: dict[str, Any]
+    prepare_deadline: float
     state: str = "pending_mount"
     tunnel_fingerprint: str | None = None
     mount_requested: bool = False
@@ -83,11 +88,10 @@ class MountedSession:
     cleanup_error: str | None = None
     admission_requested: bool = False
     admitted: bool = False
-    prepare_deadline: float | None = None
 
     def public(self) -> dict[str, Any]:
         return {
-            "version": "v1",
+            "version": VERSION,
             "session_id": self.session_id,
             "profile": self.profile,
             "mode": self.mode,
@@ -117,7 +121,7 @@ def _proof(request: web.Request) -> str:
 
 async def _body(request: web.Request) -> dict[str, Any]:
     try:
-        body = await request.json()
+        body = await read_json(request)
     except ValueError as error:
         raise SessionError(400, "invalid_request") from error
     if not isinstance(body, dict):
@@ -208,9 +212,13 @@ class MountedSessions:
 
     def _load(self, session_id: str) -> MountedSession | None:
         try:
-            return MountedSession(**json.loads(self._record(session_id).read_text()))
+            data = json.loads(self._record(session_id).read_text())
         except FileNotFoundError:
             return None
+        deadline = data.get("prepare_deadline") if isinstance(data, dict) else None
+        if type(deadline) not in {int, float} or not 0 < deadline < math.inf:
+            raise SessionError(503, "invalid_mounted_session")
+        return MountedSession(**data)
 
     @staticmethod
     def _reservation(record: MountedSession) -> str:
@@ -285,7 +293,7 @@ class MountedSessions:
         timeout: float = 15,
     ) -> dict[str, Any]:
         try:
-            reply = await client.request(method, path, data, timeout)
+            return await client.request(method, path, data, timeout)
         except RemoteError as error:
             if error.status == 507:
                 raise SessionError(507, "storage_budget_exceeded") from error
@@ -304,9 +312,6 @@ class MountedSessions:
             raise SessionError(502, f"{component}_unavailable") from error
         except (TimeoutError, ClientError, OSError, ValueError) as error:
             raise SessionError(502, f"{component}_unavailable") from error
-        if not isinstance(reply, dict):
-            raise SessionError(502, f"{component}_invalid_reply")
-        return reply
 
     async def _preflight(self, profile: str) -> dict[str, Any]:
         reply = await self._remote(
@@ -329,7 +334,7 @@ class MountedSessions:
     ) -> str:
         handle = reply.get("handle")
         if (
-            reply.get("version") != "v1"
+            reply.get("version") != VERSION
             or reply.get("session_id") != record.session_id
             or reply.get("project_id") != self.project_id
             or not isinstance(handle, str)
@@ -377,12 +382,24 @@ class MountedSessions:
                 raise
             return None
 
-    async def _reconcile(self, record: MountedSession) -> MountedSession:
+    async def _reconcile(
+        self, record: MountedSession, runs: MountedRuns | None = None
+    ) -> MountedSession:
         if not record.mount_requested or record.state not in {"pending_mount", "ready"}:
             return record
         reply = await self._lookup(record)
         if reply is not None:
             observed = self._observe(record, reply)
+            if (
+                runs is not None
+                and reply["state"] == "executing"
+                and any(
+                    error.get("stage") == "execution"
+                    and error.get("code") == "transport_error"
+                    for error in reply.get("errors", ())
+                )
+            ):
+                runs.executor_lost(record.session_id, reply.get("run_id"))
             if record.state == "pending_mount" and observed.state in {
                 "ready",
                 "failed",
@@ -412,7 +429,10 @@ class MountedSessions:
             except ContractError as error:
                 raise SessionError(400, "invalid_request") from error
             profile, mode = data["profile"], data["mode"]
-            fingerprint = _digest(data)
+            # Версия транспорта не меняет идентичность ранее принятой сессии.
+            fingerprint = _digest(
+                {"session_id": session_id, "profile": profile, "mode": mode}
+            )
             if previous is not None:
                 if previous.fingerprint != fingerprint:
                     raise SessionError(409, "session_conflict")
@@ -461,7 +481,11 @@ class MountedSessions:
                     self.trace.release(record.session_id)
                     finish(None)
                 raise
-            if reply.get("status") != "reserved":
+            try:
+                validate_mounted("manager_admission_status", reply)
+            except ContractError as error:
+                raise SessionError(502, "manager_invalid_reply") from error
+            if reply["status"] != "reserved":
                 raise SessionError(502, "manager_invalid_reply")
             return self._change(record, admitted=True)
 
@@ -469,19 +493,25 @@ class MountedSessions:
         async with self.locked(request) as record:
             return web.json_response((await self._reconcile(record)).public())
 
+    def _require_tunnel_available(self, record: MountedSession) -> None:
+        if (
+            record.state not in {"pending_mount", "ready"}
+            or not record.admitted
+            or self._preparation_expired(record)
+        ):
+            raise SessionError(409, "session_inactive")
+
     async def tunnel(self, request: web.Request) -> web.Response:
         async with self.locked(request) as record:
-            if (
-                record.state not in {"pending_mount", "ready"}
-                or not record.admitted
-                or self._preparation_expired(record)
-            ):
-                raise SessionError(409, "session_inactive")
-            body = await _body(request)
-            if body.keys() != {"export_host_public_key"}:
-                raise SessionError(400, "invalid_request")
+            self._require_tunnel_available(record)
+        body = await _body(request)
+        async with self.locked(request) as record:
+            self._require_tunnel_available(record)
             try:
                 validate_mounted("session_tunnel", body)
+            except ContractError as error:
+                raise SessionError(400, "invalid_request") from error
+            try:
                 host_key = _ed25519(body["export_host_public_key"])
             except ValueError as error:
                 raise SessionError(400, "invalid_ssh_key") from error
@@ -506,6 +536,7 @@ class MountedSessions:
                     raise SessionError(502, "broker_invalid_reply") from error
             return web.json_response(
                 {
+                    "version": VERSION,
                     "ssh_port": self.ssh_port,
                     "export_client_key": export_client_key,
                 }
@@ -513,7 +544,7 @@ class MountedSessions:
 
     def _provision_body(self, record: MountedSession) -> dict[str, str]:
         return {
-            "version": "v1",
+            "version": VERSION,
             "project_id": self.project_id,
             "session_id": record.session_id,
             "workspace_ref": record.workspace_ref,
@@ -521,9 +552,10 @@ class MountedSessions:
         }
 
     async def mount(self, request: web.Request) -> web.Response:
+        self.owned(request)
+        body = await _body(request)
+        validate_mounted("control_request", body)
         async with self.locked(request) as record:
-            if await _body(request) != {}:
-                raise SessionError(400, "invalid_request")
             if self._preparation_expired(record):
                 raise SessionError(409, "session_inactive")
             record = await self._reconcile(record)
@@ -582,7 +614,7 @@ class MountedSessions:
                 "POST",
                 f"/v1/environments/{handle}/release",
                 {
-                    "version": "v1",
+                    "version": VERSION,
                     "project_id": self.project_id,
                     "session_id": record.session_id,
                     "handle": handle,
@@ -671,9 +703,10 @@ class MountedSessions:
                 "/v1/environments/admit",
                 self._provision_body(record),
             )
-        except SessionError:
+            validate_mounted("manager_admission_status", reply)
+        except (SessionError, ContractError):
             return False
-        return reply.get("status") == "released"
+        return reply["status"] == "released"
 
     @staticmethod
     async def _dispose_context(session_id: str, runs: MountedRuns) -> bool:
@@ -737,18 +770,13 @@ class MountedSessions:
                     return
                 if record.state == "pending_mount":
                     self.watched.add(session_id)
-                    if record.prepare_deadline is None:
-                        record = self._change(
-                            record,
-                            prepare_deadline=time.time() + SESSION_PREPARE_TIMEOUT,
-                        )
                     if self._preparation_expired(record):
                         record = self._change(record, mount_error="mount_timeout")
                         await self._close(record, runs)
                         return
                 if record.state == "ready":
                     self.watched.add(session_id)
-                    record = await self._reconcile(record)
+                    record = await self._reconcile(record, runs)
                     if record.state == "ready" and not await self._tunnel_ready(record):
                         record = self._change(
                             record, state="failed", mount_error="mount_lost"
@@ -780,9 +808,7 @@ class MountedSessions:
     @staticmethod
     def _preparation_expired(record: MountedSession) -> bool:
         return (
-            record.state == "pending_mount"
-            and record.prepare_deadline is not None
-            and time.time() >= record.prepare_deadline
+            record.state == "pending_mount" and time.time() >= record.prepare_deadline
         )
 
     def routes(self, runs: MountedRuns) -> list[web.RouteDef]:

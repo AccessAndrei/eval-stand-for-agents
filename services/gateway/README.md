@@ -1,12 +1,14 @@
 # gateway
 
-Вход GUI, headless CLI и раннера БАФ. Gateway проверяет владельца сессии,
-регистрирует SSH-экспорт, координирует монтирование и запуск turn, отдаёт
-поток событий и сохраняет терминальный результат.
-[ADR сессий](../../docs/adr/0006-mounted-client-runtime.md) · [ADR восстановления](../../docs/adr/0004-run-lifecycle.md)
+Gateway принимает подключения GUI, CLI и раннера БАФ. Он проверяет владельца
+сессии, регистрирует SSH-экспорт, координирует монтирование и запуск turn,
+передаёт события и сохраняет итог запуска.
+[ADR сессий и восстановления](../../docs/adr/0006-mounted-client-runtime.md)
 
-Все маршруты требуют `Authorization: Bearer <CLIENT_TOKEN>`. При открытии
-сессии и во всех запросах к ней клиент передаёт `X-Session-Proof`.
+В Compose HTTP опубликован на loopback хоста через `GATEWAY_PORT` (по умолчанию
+`8080`). Все маршруты требуют `Authorization: Bearer <CLIENT_TOKEN>`, сессионные
+маршруты также требуют `X-Session-Proof`. В JSON-телах сессионных запросов
+передаётся `"version": "v1"`. [Контракты](../../contracts/README.md)
 
 - `GET /health` сообщает готовность сервиса и наличие активных запусков
   через флаг `busy`.
@@ -21,11 +23,4 @@
 - `POST /v1/sessions/{session_id}/runs/{run_id}/cancel` запрашивает отмену turn.
   `DELETE /v1/sessions/{session_id}` закрывает сессию.
 
-Gateway сохраняет приватный JSONL сессии в `/state/.session-traces/<session_id>.jsonl`
-на томе `gateway-state`. Записи содержат `trace_id`, этапы, исходы,
-время и длительности, а для итогов запуска и учёта LLM - расход токенов.
-Gateway исключает текст запросов, команды, вывод инструментов и секреты.
-
-Точка входа `python -m services.gateway.server`. Compose публикует порт
-`GATEWAY_PORT` на loopback хоста (по умолчанию `8080`).
-[Сессии](sessions.py) · [Запуски](mounted_runs.py) · [Dockerfile](../../docker/Dockerfile.services)
+[Исходники](server.py) · [Dockerfile](../../docker/Dockerfile.services)

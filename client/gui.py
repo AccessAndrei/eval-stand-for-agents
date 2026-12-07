@@ -1,29 +1,32 @@
-"""Одно окно для работы с локальной папкой через общий клиент."""
+"""Локальный Web UI для работы с агентом через общий клиент."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import queue
+import os
 import secrets
-import sys
-import threading
 from collections.abc import Callable, Coroutine
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+from nicegui import app, background_tasks, ui
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from client.session import (
+    DEFAULT_RUN_TIMEOUT_S,
     PARTIAL_WRITE_WARNING,
     MountedClient,
     MountedSession,
     collection_warning,
 )
 
-if TYPE_CHECKING:
-    import tkinter as tk
-
-RUN_TIMEOUT = 120
 CLOSE_TIMEOUT = 90
+UI_HOST = "127.0.0.1"
+UI_PORT = 8765
 RESULTS = {
     "success": "успех",
     "command_error": "ошибка команды",
@@ -38,10 +41,6 @@ RESULTS = {
     "storage_budget_exceeded": "исчерпан лимит хранилища",
     "not_started": "не запущен",
 }
-
-
-def _mounted_client(address: str, token: str) -> MountedClient:
-    return MountedClient(address, token)
 
 
 def _error(operation: str, error: Exception) -> str:
@@ -83,16 +82,19 @@ class _Chat:
         self._closing_task = None
         try:
             client = await self._client.enter_async_context(
-                _mounted_client(address, token)
+                MountedClient(address, token)
             )
             self._session = client.session(folder, profile=profile, mode=mode)
             await self._session.mount()
             self.notify("ready", f"Папка подключена в /work ({mode}).")
         except Exception as error:
             message = _error("connect", error)
-            if not await self._release():
-                message += " Освобождение сессии не подтверждено."
-            self.notify("disconnected", message)
+            if await self._release():
+                self.notify("disconnected", message)
+            else:
+                self.notify(
+                    "cleanup_failed", message + " Освобождение сессии не подтверждено."
+                )
         finally:
             self._task = None
 
@@ -104,7 +106,9 @@ class _Chat:
         self._run_id = secrets.token_hex(16)
         self._cursor = 0
         try:
-            await session.start_run(prompt, timeout_s=RUN_TIMEOUT, run_id=self._run_id)
+            await session.start_run(
+                prompt, timeout_s=DEFAULT_RUN_TIMEOUT_S, run_id=self._run_id
+            )
         except Exception as error:
             if getattr(error, "http_status", None) in (400, 401, 403, 404, 409, 507):
                 self._run_id = None
@@ -124,12 +128,14 @@ class _Chat:
         self._task = asyncio.current_task()
         try:
             async for event in session.events(
-                run_id, after=self._cursor, timeout=RUN_TIMEOUT + CLOSE_TIMEOUT
+                run_id,
+                after=self._cursor,
+                timeout=DEFAULT_RUN_TIMEOUT_S + CLOSE_TIMEOUT,
             ):
                 self._cursor = event["seq"]
                 event_type = event["type"]
                 if event_type == "message":
-                    self.notify("chat", f"\nАгент: {event['text']}\n")
+                    self.notify("chat", event["text"])
                 elif event_type == "result":
                     await self._finish(event["result"], session.mode)
                     return
@@ -140,7 +146,12 @@ class _Chat:
                         if tool["type"] == "commandExecution"
                         else "Правка файла"
                     )
-                    action = "началась" if tool["phase"] == "started" else "завершилась"
+                    if tool["phase"] == "started":
+                        action = "началась"
+                    elif tool.get("status") == "failed":
+                        action = "не удалась"
+                    else:
+                        action = "завершилась"
                     code = tool.get("exit_code")
                     details = f" (код {code})" if type(code) is int else ""
                     self.notify("log", f"{subject} {action}{details}.")
@@ -154,14 +165,9 @@ class _Chat:
                 self._cursor = oldest - 1
                 message += f" Первый доступный номер - {oldest}."
             self.notify("log", message)
-            try:
-                status = await session.run_status(run_id)
-            except Exception as status_error:
-                self.notify("paused", _error("stream", status_error))
-                return
-            result = status.get("result")
-            if status.get("state") == "terminal" and isinstance(result, dict):
-                await self._finish(result, session.mode)
+            status = getattr(error, "run_status", None)
+            if status is not None and status["state"] == "terminal":
+                await self._finish(status["result"], session.mode)
             else:
                 self.notify(
                     "paused",
@@ -185,7 +191,7 @@ class _Chat:
     async def _finish(self, result: dict[str, Any], mode: str) -> None:
         self._run_id = None
         message = self._log_outcome(result, mode)
-        if result.get("continuation_ready") is False:
+        if not result["continuation_ready"]:
             if any(
                 error.get("code") == "workspace_mount_lost"
                 for error in result.get("errors", [])
@@ -254,237 +260,307 @@ class _Chat:
         return ok
 
 
-class _Window:
-    def __init__(self, root: tk.Tk) -> None:
-        import tkinter as tk
-        from tkinter import ttk
-        from tkinter.scrolledtext import ScrolledText
+class _LoopbackOnly:
+    def __init__(self, app: ASGIApp, port: int) -> None:
+        self.app = app
+        self.host = f"{UI_HOST}:{port}".encode("ascii")
+        self.origin = b"http://" + self.host
 
-        self.root = root
-        self.root.title("eval-stand-for-agents")
-        self.root.minsize(680, 520)
-        self._messages: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
-        self._loop = asyncio.new_event_loop()
-        self._stop = asyncio.Event()
-        threading.Thread(target=self._run_loop, daemon=True).start()
-        self._chat = _Chat(lambda kind, text: self._messages.put((kind, text)))
-        self._state = "disconnected"
-        self._exit = False
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        kind = scope["type"]
+        if kind not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        headers = scope["headers"]
+        hosts = [value for name, value in headers if name == b"host"]
+        origins = [value for name, value in headers if name == b"origin"]
+        allowed_origin = origins == [self.origin] or (kind == "http" and not origins)
+        if hosts != [self.host] or not allowed_origin:
+            if kind == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            else:
+                await send(
+                    {"type": "http.response.start", "status": 403, "headers": []}
+                )
+                await send({"type": "http.response.body", "body": b"Forbidden"})
+            return
 
-        controls = ttk.Frame(root, padding=12)
-        controls.pack(fill="both", expand=True)
-        controls.columnconfigure(1, weight=1)
-        controls.rowconfigure(5, weight=3)
-        controls.rowconfigure(6, weight=1)
+        async def protect_page(message: Message) -> None:
+            if message["type"] == "http.response.start" and any(
+                name == b"content-type" and value.startswith(b"text/html")
+                for name, value in message["headers"]
+            ):
+                message["headers"] = [
+                    *message["headers"],
+                    (b"cache-control", b"no-store"),
+                    (b"x-frame-options", b"DENY"),
+                ]
+            await send(message)
 
-        self._address = tk.StringVar(value="http://127.0.0.1:8080")
-        self._token = tk.StringVar()
-        self._profile = tk.StringVar(value="api")
-        self._folder = tk.StringVar()
-        self._mode = tk.StringVar(value="rw")
-        self._status = tk.StringVar(value="Выберите папку и подключитесь к Gateway.")
-        self._fields = []
-        for row, (label, value) in enumerate(
-            (
-                ("Адрес Gateway", self._address),
-                ("Токен", self._token),
-                ("Профиль", self._profile),
-            )
+        await self.app(
+            scope,
+            receive,
+            protect_page if kind == "http" else send,
+        )
+
+
+@dataclass(slots=True)
+class _Conversation:
+    directory: Path
+    profile: str
+    mode: str
+    controller: _Chat = field(init=False)
+    state: str = "connecting"
+    status: str = "Подключение и монтирование папки…"
+    entries: list[tuple[str, str]] = field(default_factory=list)
+
+
+class _WebClient:
+    def __init__(
+        self, address: str, token: str, directories: tuple[Path, ...], profile: str
+    ) -> None:
+        self.address = address
+        self._token = token
+        self.directories = directories
+        self.profile = profile
+        self.conversation: _Conversation | None = None
+        self.views: set[Callable[[], None]] = set()
+
+    @property
+    def can_connect(self) -> bool:
+        return self.conversation is None or self.conversation.state == "disconnected"
+
+    def connect(self, directory: Path, profile: str, mode: str) -> None:
+        if not self.can_connect:
+            return
+        chat = _Conversation(directory, profile, mode)
+        chat.controller = _Chat(partial(self._notification, chat))
+        self.conversation = chat
+        self.update()
+        background_tasks.create(
+            chat.controller.connect(self.address, self._token, directory, profile, mode)
+        )
+
+    def update(self) -> None:
+        for view in tuple(self.views):
+            view()
+
+    def _notification(self, chat: _Conversation, kind: str, text: str) -> None:
+        if chat is not self.conversation:
+            return
+        if kind in {"chat", "log"}:
+            chat.entries.append((kind, text))
+        elif chat.state != "disconnecting" or kind in {
+            "disconnected",
+            "cleanup_failed",
+        }:
+            chat.state, chat.status = kind, text
+        self.update()
+
+    async def close(self) -> None:
+        chat = self.conversation
+        if chat is not None and chat.state not in {"disconnected", "cleanup_failed"}:
+            await chat.controller.disconnect()
+
+
+class _ChatPage:
+    def __init__(self, desktop: _WebClient) -> None:
+        self.desktop = desktop
+        self.displayed: _Conversation | None = None
+        self.rendered = 0
+
+        ui.query(".nicegui-content").classes("p-0")
+        with ui.header(bordered=True).classes(
+            "h-16 items-center bg-white text-slate-900"
         ):
-            ttk.Label(controls, text=label).grid(
-                row=row, column=0, sticky="w", padx=(0, 8), pady=2
-            )
-            entry = ttk.Entry(
-                controls, textvariable=value, show="•" if value is self._token else ""
-            )
-            entry.grid(row=row, column=1, sticky="ew", columnspan=3, pady=2)
-            self._fields.append(entry)
-
-        folder_button = ttk.Button(
-            controls, text="Выбрать папку…", command=self._choose_folder
-        )
-        folder_button.grid(row=3, column=0, sticky="w", pady=4)
-        self._fields.append(folder_button)
-        ttk.Entry(controls, textvariable=self._folder, state="readonly").grid(
-            row=3, column=1, columnspan=3, sticky="ew"
-        )
-        ttk.Label(controls, text="Режим доступа").grid(row=4, column=0, sticky="w")
-        for column, (mode, caption) in enumerate(
-            (("rw", "Чтение и запись"), ("ro", "Только чтение")), 1
+            ui.label("eval-stand-for-agents").classes("font-semibold")
+        with ui.column().classes(
+            "mx-auto w-full max-w-4xl h-[calc(100dvh-64px)] p-5 gap-4"
         ):
-            button = ttk.Radiobutton(
-                controls, text=caption, value=mode, variable=self._mode
-            )
-            button.grid(row=4, column=column, sticky="w", padx=(0, 8))
-            self._fields.append(button)
-        self._connect_button = ttk.Button(
-            controls, text="Подключить", command=self._connect
-        )
-        self._connect_button.grid(row=4, column=3, padx=(8, 0), sticky="e")
+            with ui.row().classes("w-full items-end gap-3") as self.setup:
+                self.directory = ui.select(
+                    {i: str(path) for i, path in enumerate(desktop.directories)},
+                    value=0,
+                    label="Папка",
+                ).classes("w-full")
+                self.profile = ui.input("Профиль", value=desktop.profile)
+                self.mode = ui.select(
+                    {"rw": "Чтение и запись", "ro": "Только чтение"},
+                    value="rw",
+                    label="Режим",
+                )
+                ui.button("Подключить", on_click=self._connect)
+            self.pane = ui.column().classes("w-full flex-1 min-h-0 gap-4")
 
-        self._transcript = ScrolledText(
-            controls, height=14, wrap="word", state="disabled"
-        )
-        self._transcript.grid(row=5, column=0, columnspan=4, sticky="nsew", pady=(8, 4))
-        self._history = ScrolledText(controls, height=4, wrap="word", state="disabled")
-        self._history.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=(0, 4))
-        self._prompt = tk.Text(controls, height=3, wrap="word")
-        self._prompt.grid(row=7, column=0, columnspan=3, sticky="ew", pady=4)
-        self._send_button = ttk.Button(controls, text="Отправить", command=self._send)
-        self._send_button.grid(row=7, column=3, padx=(8, 0), sticky="e")
-        ttk.Label(controls, textvariable=self._status, wraplength=445).grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=4
-        )
-        self._reconnect_button = ttk.Button(
-            controls, text="Возобновить поток", command=self._reconnect
-        )
-        self._reconnect_button.grid(row=8, column=2, sticky="e", padx=(8, 0))
-        self._cancel_button = ttk.Button(
-            controls, text="Отменить запуск", command=self._cancel
-        )
-        self._cancel_button.grid(row=8, column=3, sticky="e", padx=(8, 0))
-
-        self.root.protocol("WM_DELETE_WINDOW", self._quit)
+        desktop.views.add(self._render)
+        ui.context.client.on_delete(lambda: desktop.views.discard(self._render))
         self._render()
-        self.root.after(40, self._receive)
 
-    def _run_loop(self) -> None:
-        with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
-            runner.run(self._stop.wait())
-
-    def _submit(self, work: Coroutine[Any, Any, None]) -> None:
-        asyncio.run_coroutine_threadsafe(work, self._loop)
-
-    def _choose_folder(self) -> None:
-        from tkinter import filedialog
-
-        folder = filedialog.askdirectory(
-            parent=self.root, mustexist=True, title="Папка для /work"
-        )
-        if folder:
-            self._folder.set(folder)
+    def _build_chat(self, chat: _Conversation) -> None:
+        self.pane.clear()
+        with self.pane:
+            with ui.row().classes("w-full items-center justify-between gap-2"):
+                ui.label(f"{chat.directory} · {chat.profile} · {chat.mode}").classes(
+                    "text-sm text-slate-600 break-all"
+                )
+                self.close_button = ui.button(
+                    "Закрыть сессию", on_click=partial(self._close, chat)
+                ).props("flat")
+            self.status = ui.label().classes("text-sm text-slate-700")
+            with ui.scroll_area().classes("w-full flex-1 min-h-0") as self.scroll:
+                self.timeline = ui.column().classes("w-full gap-3 pr-3")
+            with ui.row().classes("w-full items-end no-wrap gap-2") as self.editor:
+                self.prompt = (
+                    ui.textarea("Сообщение агенту")
+                    .classes("grow")
+                    .props("outlined autogrow")
+                )
+                self.prompt.on("keydown.enter.exact.prevent", partial(self._send, chat))
+                self.send_button = ui.button(
+                    "Отправить", on_click=partial(self._send, chat)
+                )
+            with ui.row().classes("w-full justify-end gap-2"):
+                self.resume_button = ui.button(
+                    "Возобновить поток", on_click=partial(self._resume, chat)
+                ).props("flat")
+                self.cancel_button = ui.button(
+                    "Отменить запуск", on_click=partial(self._cancel, chat)
+                ).props("flat")
 
     def _connect(self) -> None:
-        if self._state != "disconnected":
-            self._disconnect()
+        index = self.directory.value
+        profile = self.profile.value.strip()
+        mode = self.mode.value
+        if type(index) is not int or not 0 <= index < len(self.desktop.directories):
+            ui.notify("Выберите папку из списка.", type="warning")
             return
-        address, token, profile = (
-            self._address.get().strip(),
-            self._token.get().strip(),
-            self._profile.get().strip(),
-        )
-        folder = self._folder.get()
-        if not all((address, token, profile, folder)):
-            self._status.set("Укажите адрес, токен, профиль и папку.")
+        if not profile or mode not in {"ro", "rw"}:
+            ui.notify("Укажите профиль и режим.", type="warning")
             return
-        self._set_state("connecting", "Подключение и монтирование папки…")
-        self._submit(
-            self._chat.connect(address, token, Path(folder), profile, self._mode.get())
-        )
-
-    def _send(self) -> None:
-        prompt = self._prompt.get("1.0", "end-1c")
-        if self._state != "ready" or not prompt.strip():
-            return
-        self._prompt.delete("1.0", "end")
-        self._append(self._transcript, f"\nВы: {prompt}\n")
-        self._set_state("running", "Агент выполняет запрос…")
-        self._submit(self._chat.send(prompt))
-
-    def _reconnect(self) -> None:
-        self._set_state("running", "Возобновление потока…")
-        self._submit(self._chat.watch())
-
-    def _cancel(self) -> None:
-        self._submit(self._chat.cancel())
-
-    def _disconnect(self) -> None:
-        self._set_state("disconnecting", "Закрытие сессии и освобождение ресурсов…")
-        self._submit(self._chat.disconnect())
-
-    def _quit(self) -> None:
-        self._exit = True
-        if self._state == "disconnected":
-            self._loop.call_soon_threadsafe(self._stop.set)
-            self.root.destroy()
-        elif self._state != "disconnecting":
-            self._disconnect()
-
-    def _receive(self) -> None:
-        for _ in range(100):
-            try:
-                kind, text = self._messages.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "chat":
-                self._append(self._transcript, text)
-            elif kind == "log":
-                self._append(self._history, text + "\n")
-            elif self._state != "disconnecting" or kind in {
-                "disconnected",
-                "cleanup_failed",
-            }:
-                self._set_state(
-                    "disconnected" if kind == "cleanup_failed" else kind, text
-                )
-                if self._exit and self._state == "disconnected":
-                    if kind == "cleanup_failed":
-                        from tkinter import messagebox
-
-                        messagebox.showwarning(
-                            "Закрытие сессии", text, parent=self.root
-                        )
-                    self._quit()
-                    return
-        self.root.after(40, self._receive)
-
-    @staticmethod
-    def _append(widget: tk.Text, content: str) -> None:
-        widget.configure(state="normal")
-        widget.insert("end", content)
-        widget.see("end")
-        widget.configure(state="disabled")
-
-    def _set_state(self, state: str, text: str) -> None:
-        self._state = state
-        self._status.set(text)
-        self._render()
+        self.desktop.connect(self.desktop.directories[index], profile, mode)
 
     def _render(self) -> None:
-        disconnected = self._state == "disconnected"
-        for item in self._fields:
-            item.configure(state="normal" if disconnected else "disabled")
-        self._connect_button.configure(
-            text="Подключить" if disconnected else "Закрыть сессию",
-            state="disabled" if self._state == "disconnecting" else "normal",
+        chat = self.desktop.conversation
+        self.setup.set_visibility(self.desktop.can_connect)
+        self.pane.set_visibility(chat is not None)
+        if chat is None:
+            return
+        if chat is not self.displayed:
+            # Запоздалое событие старой страницы не должно затронуть новую сессию.
+            self.displayed = chat
+            self.rendered = 0
+            self._build_chat(chat)
+        self.status.set_text(chat.status)
+        active = chat.state not in {"disconnected", "cleanup_failed"}
+        self.editor.set_visibility(active)
+        self.prompt.set_enabled(chat.state == "ready")
+        self.send_button.set_enabled(chat.state == "ready")
+        self.close_button.set_visibility(active)
+        self.close_button.set_enabled(chat.state != "disconnecting")
+        self.resume_button.set_visibility(chat.state == "paused")
+        self.cancel_button.set_visibility(chat.state in {"running", "paused"})
+        if len(chat.entries) > self.rendered:
+            with self.timeline:
+                for kind, text in chat.entries[self.rendered :]:
+                    if kind == "log":
+                        ui.label(text).classes(
+                            "text-xs text-slate-600 break-words max-w-full"
+                        )
+                    else:
+                        user = kind == "user"
+                        ui.chat_message(
+                            text, name="Вы" if user else "Агент", sent=user
+                        ).classes("w-full whitespace-pre-wrap break-words")
+            self.rendered = len(chat.entries)
+            self.scroll.scroll_to(percent=1.0)
+
+    def _send(self, chat: _Conversation) -> None:
+        if self.desktop.conversation is not chat or chat.state != "ready":
+            return
+        prompt = self.prompt.value
+        if not prompt.strip():
+            return
+        self.prompt.value = ""
+        chat.entries.append(("user", prompt))
+        self._start_action(
+            chat, "running", "Агент выполняет запрос…", chat.controller.send(prompt)
         )
-        self._send_button.configure(
-            state="normal" if self._state == "ready" else "disabled"
-        )
-        self._reconnect_button.configure(
-            state="normal" if self._state == "paused" else "disabled"
-        )
-        self._cancel_button.configure(
-            state="normal" if self._state in {"running", "paused"} else "disabled"
-        )
+
+    def _resume(self, chat: _Conversation) -> None:
+        if self.desktop.conversation is chat and chat.state == "paused":
+            self._start_action(
+                chat, "running", "Возобновление потока…", chat.controller.watch()
+            )
+
+    def _cancel(self, chat: _Conversation) -> None:
+        if self.desktop.conversation is chat and chat.state in {
+            "running",
+            "paused",
+        }:
+            background_tasks.create(chat.controller.cancel())
+
+    def _close(self, chat: _Conversation) -> None:
+        if self.desktop.conversation is chat and chat.state not in {
+            "disconnected",
+            "cleanup_failed",
+            "disconnecting",
+        }:
+            self._start_action(
+                chat, "disconnecting", "Закрытие сессии…", chat.controller.disconnect()
+            )
+
+    def _start_action(
+        self,
+        chat: _Conversation,
+        state: str,
+        status: str,
+        action: Coroutine[Any, Any, None],
+    ) -> None:
+        chat.state, chat.status = state, status
+        self.desktop.update()
+        background_tasks.create(action)
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gateway", default="http://127.0.0.1:8080")
+    parser.add_argument(
+        "--directory",
+        type=Path,
+        action="append",
+        required=True,
+        help="Разрешённая локальная папка. Флаг можно повторять.",
+    )
+    parser.add_argument(
+        "--profile", default="api", help="Профиль при открытии новой сессии"
+    )
+    args = parser.parse_args()
+    token = os.environ.get("CLIENT_TOKEN", "")
     try:
-        import tkinter as tk
-    except ImportError:
-        print(
-            "Для графического клиента нужен Tk. Для Homebrew Python 3.13 есть python-tk@3.13.",
-            file=sys.stderr,
+        MountedClient(args.gateway, token)
+        directories = tuple(
+            dict.fromkeys(
+                path.expanduser().resolve(strict=True) for path in args.directory
+            )
         )
-        return 2
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        print("Не удалось открыть окно Tk.", file=sys.stderr)
-        return 2
-    _Window(root)
-    root.mainloop()
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if any(not directory.is_dir() for directory in directories):
+        parser.error("--directory должен указывать на папку")
+
+    desktop = _WebClient(args.gateway, token, directories, args.profile)
+    app.add_middleware(_LoopbackOnly, port=UI_PORT)
+    app.on_shutdown(desktop.close)
+    with suppress(KeyboardInterrupt):
+        ui.run(
+            lambda: _ChatPage(desktop),
+            title="eval-stand-for-agents",
+            language="ru",
+            host=UI_HOST,
+            port=UI_PORT,
+            reload=False,
+            show_welcome_message=False,
+        )
     return 0
 
 

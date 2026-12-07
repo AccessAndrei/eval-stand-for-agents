@@ -10,21 +10,29 @@ import re
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
 from contracts import ContractError
-from contracts.mounted import validate_mounted
-from contracts.validation import validate_provider_snapshot
+from contracts.mounted import VERSION, validate_mounted
+from contracts.tool_evidence import (
+    AGENT_COMMAND_SOURCES,
+    CommandEvidenceRule,
+    is_command_kind,
+)
+from contracts.validation import validate_harness_provenance, validate_provider_snapshot
+from services.common.http import read_json
 from services.common.storage import StorageBudgetExceeded, encode, sync_directory
 
 from .clients import RemoteError
 from .runtime import IO_ERRORS, Runtime
+from .sessions import SessionError
 from .store import now
 
 if TYPE_CHECKING:
@@ -37,9 +45,9 @@ COMMAND_FIELDS = (
     "turn_id",
     "item_id",
     "exit_code",
-    "command_kind",
-    "source",
 )
+EVIDENCE_ID = re.compile(r"(?=.*[A-Za-z0-9])[A-Za-z0-9_.-]{1,128}")
+MAX_NATIVE_EVENTS = 256
 MIN_FINAL_RESERVE = 256 * 1024
 RUN_RESERVE_NAME = re.compile(
     r"mount-v1-([0-9a-f]{32})-([0-9a-f]{32})(-status)?\.reserve"
@@ -49,14 +57,92 @@ MAX_RECENT_RUNS = 16
 RUN_STOP_TIMEOUT = 50
 CANCEL_GRACE = 18
 LOGGER = logging.getLogger(__name__)
+PROXY_FAILURE_OUTCOMES = {
+    "auth_error": "auth_error",
+    "budget_exceeded": "budget_exceeded",
+    "invalid_provider_model": "provider_error",
+    "invalid_responses_request": "provider_error",
+    "model_version_changed": "provider_error",
+    "previous_response_id_unsupported": "provider_error",
+    "provider_budget_violation": "provider_error",
+    "provider_error": "provider_error",
+    "transport_error": "transport_error",
+    "upstream_generation_timeout": "timeout",
+}
 
 
-def command_events(snapshot: dict) -> list[dict]:
-    """Оставить в клиентском стриме и доказательствах только метаданные команд."""
-    return [
-        {field: item[field] for field in COMMAND_FIELDS if field in item}
-        for item in snapshot.get("events", [])[:256]
-    ]
+def _evidence_id(value: object) -> bool:
+    return isinstance(value, str) and EVIDENCE_ID.fullmatch(value) is not None
+
+
+def _command_claim(item: dict, snapshot: dict, kind: str) -> bool:
+    return (
+        item["command_kind"] == kind
+        and item.get("type") == "commandExecution"
+        and item.get("source") in AGENT_COMMAND_SOURCES
+        and all(
+            _evidence_id(snapshot.get(key)) and item.get(key) == snapshot[key]
+            for key in ("thread_id", "turn_id")
+        )
+        and all(
+            key not in item or item[key] == snapshot.get(key)
+            for key in ("session_id", "run_id")
+        )
+    )
+
+
+def command_events(
+    snapshot: dict, evidence_kind: str | None
+) -> tuple[list[dict], bool]:
+    """Проецировать метаданные и проверить заявленные пары доказательств."""
+    raw = snapshot.get("events", [])
+    if not isinstance(raw, list):
+        return [], False
+    events = []
+    started: dict[str, str] = {}
+    finished: set[str] = set()
+    intact = len(raw) <= MAX_NATIVE_EVENTS
+    for item in raw[:MAX_NATIVE_EVENTS]:
+        if (
+            not isinstance(item, dict)
+            or item.get("type") not in ("commandExecution", "fileChange")
+            or item.get("phase") not in ("started", "completed")
+            or not _evidence_id(item.get("item_id"))
+        ):
+            intact = False
+            continue
+        event = {field: item[field] for field in COMMAND_FIELDS if field in item}
+        if (
+            event.get("type") == "fileChange"
+            and event.get("phase") == "completed"
+            and (status := item.get("status")) in ("completed", "failed")
+        ):
+            event["status"] = status
+        if evidence_kind is not None and "command_kind" in item:
+            if not _command_claim(item, snapshot, evidence_kind):
+                intact = False
+            else:
+                item_id, source, phase = (
+                    item["item_id"],
+                    item["source"],
+                    item.get("phase"),
+                )
+                if phase == "started" and item_id not in started:
+                    started[item_id] = source
+                    event.update(command_kind=evidence_kind, source=source)
+                elif (
+                    phase == "completed"
+                    and started.get(item_id) == source
+                    and item_id not in finished
+                    and type(exit_code := item.get("exit_code")) is int
+                    and -(2**31) <= exit_code < 2**31
+                ):
+                    finished.add(item_id)
+                    event.update(command_kind=evidence_kind, source=source)
+                else:
+                    intact = False
+        events.append(event)
+    return events, intact and len(started) == len(finished)
 
 
 @dataclass
@@ -71,9 +157,9 @@ class EventLog:
         if kind != "result" and self.save_cursor is not None:
             self.save_cursor(self.seq + 1)
         self.seq += 1
-        self.events.append({"seq": self.seq, "type": kind, **data})
+        self.events.append({"version": VERSION, "seq": self.seq, "type": kind, **data})
 
-    def update(self, snapshot: dict) -> None:
+    def update(self, snapshot: dict, evidence_kind: str | None) -> None:
         for item in snapshot.get("messages", [])[:64]:
             text = item.get("text")
             key = ("message", item.get("item_id"))
@@ -81,23 +167,41 @@ class EventLog:
                 self.seen.add(key)
                 self.publish("message", text=text[:4096])
         new_tools = []
-        for event in command_events(snapshot):
+        tools, _ = command_events(snapshot, evidence_kind)
+        for event in tools:
             key = ("tool", event.get("item_id"), event.get("type"), event.get("phase"))
-            if key not in self.seen and event.get("type") in {
-                "commandExecution",
-                "fileChange",
-            }:
+            if key not in self.seen:
                 self.seen.add(key)
                 self.publish("tool", tool=event)
                 new_tools.append(event)
+        reads = snapshot.get("file_reads")
+        if isinstance(reads, list):
+            for entry in reads[:MAX_NATIVE_EVENTS]:
+                if not isinstance(entry, dict) or not _evidence_id(
+                    entry.get("item_id")
+                ):
+                    continue
+                key = ("file_read", entry["item_id"])
+                if key not in self.seen:
+                    self.seen.add(key)
+                    new_tools.append({**entry, "type": "fileRead"})
         if new_tools and self.trace_tools is not None:
             self.trace_tools(new_tools)
 
 
 class MountedRuns:
-    def __init__(self, runtime: Runtime, sessions: MountedSessions) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        sessions: MountedSessions,
+        *,
+        command_evidence_rules: Mapping[str, CommandEvidenceRule] | None = None,
+    ) -> None:
         self.runtime = runtime
         self.sessions = sessions
+        self.command_evidence_rules = MappingProxyType(
+            dict(command_evidence_rules or {})
+        )
         self.root = runtime.store.path / ".mounted-runs"
         self.root.mkdir(exist_ok=True, mode=0o700)
         if self.root.is_symlink():
@@ -106,6 +210,7 @@ class MountedRuns:
         self.logs: OrderedDict[tuple[str, str], EventLog] = OrderedDict()
         self.active: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self.cancelled: set[tuple[str, str]] = set()
+        self.executor_losses: set[tuple[str, str]] = set()
         # Значение показывает, инициировала ли потеря монтирования отмену.
         self.mount_losses: dict[tuple[str, str], bool] = {}
         self.unsafe_sessions: dict[str, str | None] = {}
@@ -115,6 +220,14 @@ class MountedRuns:
             key = (session_id, active[0])
             self.mount_losses.setdefault(key, key not in self.cancelled)
             self.cancelled.add(key)
+
+    def executor_lost(self, session_id: str, run_id: object) -> None:
+        active = self.active.get(session_id)
+        if active is not None and run_id == active[0]:
+            key = (session_id, active[0])
+            if key not in self.cancelled:
+                self.executor_losses.add(key)
+                self.cancelled.add(key)
 
     async def stop_session(self, session_id: str) -> bool:
         active = self.active.get(session_id)
@@ -138,7 +251,7 @@ class MountedRuns:
     def ensure_no_active_run(self, session_id: str) -> None:
         active = self.active.get(session_id)
         if active is not None and not active[1].done():
-            raise web.HTTPConflict(text="run_active")
+            raise SessionError(409, "run_active")
 
     def _session_runs(self, session_id: str) -> Iterator[dict]:
         for path in self.root.glob("*/receipt.json"):
@@ -148,11 +261,10 @@ class MountedRuns:
 
     def _require_prior_clearance(self, session_id: str) -> None:
         if any(
-            not previous["result"]
-            or previous["result"].get("continuation_ready") is not True
+            previous["result"] is None or not previous["result"]["continuation_ready"]
             for previous in self._session_runs(session_id)
         ):
-            raise web.HTTPConflict(text="previous_run_unconfirmed")
+            raise SessionError(409, "previous_run_unconfirmed")
 
     async def dispose_context(self, session_id: str) -> bool:
         context_present = False
@@ -168,25 +280,56 @@ class MountedRuns:
         reply = await self.runtime.harness.request(
             "DELETE", f"/v1/sessions/{session_id}", timeout=10
         )
-        if not closed or reply.get("cleanup_status") != "success":
+        if (
+            not closed
+            or reply.get("version") != VERSION
+            or reply.get("cleanup_status") != "success"
+        ):
             return False
         for key in tuple(self.logs):
             if key[0] == session_id:
                 del self.logs[key]
         return True
 
+    @staticmethod
+    def _read_receipt(path: Path) -> dict:
+        record = json.loads(path.read_text())
+        if (
+            not isinstance(record, dict)
+            or record.get("version") != VERSION
+            or not isinstance(record.get("started_at"), str)
+            or not isinstance(profile := record.get("profile"), str)
+            or (
+                "command_evidence_kind" in record
+                and not is_command_kind(record["command_evidence_kind"])
+            )
+        ):
+            raise SessionError(503, "invalid_mounted_receipt")
+        try:
+            validate_provider_snapshot(record.get("profile_snapshot"), profile)
+        except ContractError as error:
+            raise SessionError(503, "invalid_mounted_receipt") from error
+        return record
+
+    @staticmethod
+    def _read_result(path: Path) -> dict:
+        result = json.loads(path.read_text())
+        try:
+            validate_mounted("run_result", result)
+        except ContractError as error:
+            raise SessionError(503, "invalid_mounted_result") from error
+        return result
+
     def _receipt(self, session_id: str, run_id: str) -> dict | None:
         directory = self.root / run_id
         path = directory / "receipt.json"
         if not path.exists():
             return None
-        record = json.loads(path.read_text())
+        record = self._read_receipt(path)
         if record["session_id"] != session_id:
             return None
         terminal = directory / "result.json"
-        record["result"] = (
-            json.loads(terminal.read_text()) if terminal.exists() else None
-        )
+        record["result"] = self._read_result(terminal) if terminal.exists() else None
         return record
 
     @staticmethod
@@ -249,8 +392,12 @@ class MountedRuns:
         tool_starts: dict[tuple[str, str], float],
     ) -> None:
         outcomes = []
+        reads = []
         observed_at = time.monotonic()
         for event in events:
+            if event["type"] == "fileRead":
+                reads.append(event)
+                continue
             tool_id = event.get("item_id")
             if not isinstance(tool_id, str) or not tool_id:
                 continue
@@ -266,7 +413,7 @@ class MountedRuns:
                 continue
             started = tool_starts.pop(key, None)
             if not command:
-                outcome = "completed"
+                outcome = event.get("status", "completed")
             elif type(exit_code := event.get("exit_code")) is not int:
                 outcome = "unknown"
             else:
@@ -279,13 +426,20 @@ class MountedRuns:
             task_id=record["task_id"],
             outcomes=outcomes,
         )
+        if reads:
+            self.runtime.trace.record_file_reads(
+                record["session_id"],
+                run_id=record["run_id"],
+                task_id=record["task_id"],
+                reads=reads,
+            )
 
     def _open(self, session: MountedSession, body: dict, fingerprint: str) -> dict:
         session_id, run_id = session.session_id, body["run_id"]
         disk = self.runtime.store.disk
         directory = self.root / run_id
         if directory.exists():
-            raise web.HTTPConflict(text="run_conflict")
+            raise SessionError(409, "run_conflict")
         key = f"mount-v1-{session_id}-{run_id}"
         reserve = disk.reserve(key + "-status", 4096)
         final = None
@@ -297,7 +451,7 @@ class MountedRuns:
             directory.mkdir(mode=0o700)
             sync_directory(self.root)
             receipt = {
-                "version": "v1",
+                "version": VERSION,
                 "session_id": session_id,
                 "run_id": run_id,
                 "task_id": body.get("task_id"),
@@ -309,6 +463,9 @@ class MountedRuns:
                 "fingerprint": fingerprint,
                 "reserve": final.name,
             }
+            rule = self.command_evidence_rules.get(receipt["task_id"])
+            if rule is not None:
+                receipt["command_evidence_kind"] = rule.command_kind
             disk.write_reserved(reserve, path, receipt)
         except (OSError, StorageBudgetExceeded):
             if not path.exists():
@@ -326,34 +483,31 @@ class MountedRuns:
 
     async def start(self, request: web.Request) -> web.Response:
         started = time.monotonic()
+        self.sessions.owned(request)
+        body = await read_json(request)
+        validate_mounted("run_start", body)
+        if not body["prompt"].strip():
+            raise SessionError(400, "empty_prompt")
+        # Сохраняем идентичность квитанций, принятых до явной версии конверта.
+        fingerprint = hashlib.sha256(
+            encode({key: value for key, value in body.items() if key != "version"})
+        ).hexdigest()
         async with self.sessions.locked(request) as session:
-            body = await request.json()
-            validate_mounted("run_start", body)
-            if not body["prompt"].strip():
-                raise web.HTTPBadRequest(text="empty_prompt")
-            fingerprint = hashlib.sha256(encode(body)).hexdigest()
             run_id = body["run_id"]
             record = self._receipt(session.session_id, run_id)
             if record is not None:
                 if record["fingerprint"] != fingerprint:
-                    raise web.HTTPConflict(text="run_conflict")
+                    raise SessionError(409, "run_conflict")
                 return web.json_response(self._public(record))
             if session.state != "ready" or not session.manager_handle:
-                raise web.HTTPConflict(text="workspace_not_ready")
+                raise SessionError(409, "workspace_not_ready")
             self.ensure_no_active_run(session.session_id)
             self._require_prior_clearance(session.session_id)
             try:
                 validate_provider_snapshot(session.profile_snapshot, session.profile)
-            except ContractError:
-                return web.json_response(
-                    {"version": "v1", "error": "profile_incompatible"}, status=409
-                )
-            try:
-                record = self._open(session, body, fingerprint)
-            except StorageBudgetExceeded:
-                return web.json_response(
-                    {"error": "storage_budget_exceeded"}, status=507
-                )
+            except ContractError as error:
+                raise SessionError(409, "profile_incompatible") from error
+            record = self._open(session, body, fingerprint)
             self._trace(record, "run_start", started=started, outcome="started")
             tool_starts: dict[tuple[str, str], float] = {}
             queue = EventLog(
@@ -387,7 +541,7 @@ class MountedRuns:
         validate_mounted("id", run_id)
         record = self._receipt(session.session_id, run_id)
         if record is None:
-            raise web.HTTPNotFound()
+            raise SessionError(404, "not_found")
         return (session.session_id, run_id), record
 
     async def status(self, request: web.Request) -> web.Response:
@@ -396,6 +550,8 @@ class MountedRuns:
 
     async def cancel(self, request: web.Request) -> web.Response:
         started = time.monotonic()
+        self.sessions.owned(request)
+        validate_mounted("control_request", await read_json(request))
         key, record = self._known(request)
         if record["result"] is None and key not in self.cancelled:
             self.cancelled.add(key)
@@ -410,7 +566,14 @@ class MountedRuns:
             items = list(queue.events)
         elif record["result"] is not None:
             result = record["result"]
-            items = [{"seq": result["last_seq"], "type": "result", "result": result}]
+            items = [
+                {
+                    "version": VERSION,
+                    "seq": result["last_seq"],
+                    "type": "result",
+                    "result": result,
+                }
+            ]
         else:
             items = []
         return [item for item in items if item["seq"] > after]
@@ -419,14 +582,14 @@ class MountedRuns:
         key, record = self._known(request)
         try:
             after = int(request.query.get("after", "0"))
+            validate_mounted("event_cursor", after)
         except ValueError:
-            raise web.HTTPBadRequest(text="invalid_cursor") from None
-        if after < 0:
-            raise web.HTTPBadRequest(text="invalid_cursor")
+            raise SessionError(400, "invalid_cursor") from None
         entries = self._events_after(key, record, after)
         if entries and entries[0]["seq"] != after + 1:
             return web.json_response(
                 {
+                    "version": VERSION,
                     "error": "history_unavailable",
                     "earliest_seq": entries[0]["seq"],
                     "run_status": self._public(record),
@@ -434,7 +597,7 @@ class MountedRuns:
                 status=409,
             )
         if record["result"] is not None and after >= record["result"]["last_seq"]:
-            raise web.HTTPBadRequest(text="invalid_cursor")
+            raise SessionError(400, "invalid_cursor")
         stream = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
         await stream.prepare(request)
         try:
@@ -469,6 +632,12 @@ class MountedRuns:
             "handle": record["handle"],
         }
         result = self._result(record)
+        evidence_kind = record.get("command_evidence_kind")
+        evidence_rule = (
+            self.command_evidence_rules.get(record["task_id"])
+            if evidence_kind is not None
+            else None
+        )
         started = time.monotonic()
         stage = "sandbox"
         manager_requested = False
@@ -480,13 +649,25 @@ class MountedRuns:
             if key in self.cancelled:
                 result.update(execution_status="cancelled", **no_harness, **no_writers)
                 return
+            if evidence_kind is not None and (
+                evidence_rule is None or evidence_rule.command_kind != evidence_kind
+            ):
+                result.update(
+                    execution_status="transport_error", **no_harness, **no_writers
+                )
+                runtime.error(result, "execution", "command_evidence_rule_unavailable")
+                return
             manager_requested = True
             with self._trace_start(record, "sandbox_reserve"):
-                await runtime.manager.request(
+                reserved = await runtime.manager.request(
                     "POST",
                     manager_path + "/runs",
                     {**control, "timeout_s": request["timeout_s"]},
                 )
+                if any(
+                    reserved.get(field) != value for field, value in control.items()
+                ):
+                    raise ValueError("manager_run_identity_mismatch")
             if key in self.cancelled:
                 result.update(execution_status="cancelled", **no_harness)
                 return
@@ -506,10 +687,11 @@ class MountedRuns:
                 return
             stage = "execution"
             with self._trace_start(record, "harness_start"):
-                await runtime.harness.request(
+                accepted = await runtime.harness.request(
                     "POST",
                     "/v1/runs",
                     {
+                        "version": VERSION,
                         "request": {
                             **identity,
                             "prompt": request["prompt"],
@@ -520,11 +702,28 @@ class MountedRuns:
                         "proxy_url": runtime.proxy.url + proxy_path,
                         "inference_token": grant["inference_token"],
                         "model": result["model"],
+                        "command_evidence_rule": (
+                            asdict(evidence_rule) if evidence_rule is not None else None
+                        ),
                     },
                 )
-            native = await self._wait(
-                harness_path, key, request["timeout_s"] + 90, queue
+                if (
+                    accepted.get("version") != VERSION
+                    or accepted.get("run_id") != key[1]
+                    or accepted.get("accepted") is not True
+                ):
+                    raise ValueError("harness_start_unconfirmed")
+            snapshot = await self._wait(
+                harness_path,
+                key,
+                request["timeout_s"] + 90,
+                queue,
+                evidence_kind=evidence_kind,
             )
+            if "harness_provenance" in snapshot:
+                validate_harness_provenance(snapshot["harness_provenance"])
+                result["harness_provenance"] = snapshot["harness_provenance"]
+            native = snapshot
             result["execution_status"] = native["execution_status"]
             result["harness_released"] = native.get("released") is True
             result["native_continuation_safe"] = native.get("continuation_safe") is True
@@ -557,9 +756,7 @@ class MountedRuns:
                 runtime.error(result, stage, error.code)
             if stage == "execution":
                 try:
-                    await runtime.harness.request(
-                        "POST", harness_path + "/cancel", timeout=5
-                    )
+                    await self._cancel_harness(harness_path, key, timeout=5)
                 except IO_ERRORS:
                     runtime.error(result, "execution", "cancel_unconfirmed")
         finally:
@@ -569,6 +766,12 @@ class MountedRuns:
                 await self._close_proxy(record, result)
             else:
                 result["proxy_closed"] = True
+            if key in self.executor_losses:
+                result["execution_status"] = "transport_error"
+                if not any(
+                    error["code"] == "transport_error" for error in result["errors"]
+                ):
+                    runtime.error(result, "execution", "transport_error")
             collection_reported_loss = any(
                 error["code"] == "workspace_mount_lost" for error in result["errors"]
             )
@@ -580,16 +783,21 @@ class MountedRuns:
                 if not collection_reported_loss:
                     runtime.error(result, "collection", "workspace_mount_lost")
             if native:
+                thread_id, turn_id = native.get("thread_id"), native.get("turn_id")
+                events, evidence_intact = command_events(native, evidence_kind)
                 result["evidence"] = {
                     **identity,
-                    "codex_version": native.get("codex_version"),
-                    "thread_id": native.get("thread_id"),
-                    "turn_id": native.get("turn_id"),
-                    "events": command_events(native),
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "events": events,
                 }
                 if (
-                    record["task_id"] == "B5.1"
+                    evidence_kind is not None
                     and native.get("evidence_complete") is True
+                    and evidence_intact
+                    and "harness_provenance" in result
+                    and _evidence_id(thread_id)
+                    and _evidence_id(turn_id)
                 ):
                     result["evidence_status"] = "complete"
             if result["execution_status"] != "success" and not any(
@@ -614,10 +822,11 @@ class MountedRuns:
             self._finish(record, result, time.monotonic() - started, queue)
             self._track_unsafe_result(result)
             self.cancelled.discard(key)
+            self.executor_losses.discard(key)
             self.mount_losses.pop(key, None)
 
     def _track_unsafe_result(self, result: dict) -> None:
-        if result.get("continuation_ready") is not True:
+        if not result["continuation_ready"]:
             session_id = result["session_id"]
             if any(
                 error["code"] == "workspace_mount_lost" for error in result["errors"]
@@ -631,13 +840,13 @@ class MountedRuns:
         return {key: record[key] for key in ("version", "session_id", "run_id")}
 
     def _result(self, record: dict) -> dict:
-        snapshot = record.get("profile_snapshot")
+        snapshot = record["profile_snapshot"]
         return {
             **self._identity(record),
             "trace_id": record["run_id"],
             "task_id": record["task_id"],
             "provider_profile": record["profile"],
-            "model": snapshot["model"] if snapshot is not None else None,
+            "model": snapshot["model"],
             "provider_snapshot": snapshot,
             "execution_status": "interrupted",
             "collection_status": "not_started",
@@ -647,15 +856,13 @@ class MountedRuns:
             "proxy_closed": False,
             "continuation_ready": False,
             "evidence_status": "incomplete"
-            if record["task_id"] == "B5.1"
+            if "command_evidence_kind" in record
             else "not_required",
             "evidence": None,
             "errors": [],
-            "tokens": self.runtime.unknown_tokens(
-                {"provider_snapshot": snapshot}, "not_started"
-            ),
+            "tokens": self.runtime.unknown_tokens(snapshot, "not_started"),
             "provenance": self.runtime.provenance,
-            "started_at": record.get("started_at", now()),
+            "started_at": record["started_at"],
         }
 
     async def _collect(self, record: dict, result: dict) -> None:
@@ -670,7 +877,9 @@ class MountedRuns:
                 "POST", f"/v1/environments/{handle}/collect", control, 55
             )
             validate_mounted("manager_collection", collection)
-            if any(collection.get(field) != value for field, value in identity.items()):
+            if any(
+                collection.get(field) != value for field, value in identity.items()
+            ) or (collection.get("project_id") != self.runtime.project_id):
                 raise ValueError("collection_identity_mismatch")
             result.update(
                 writers_stopped=collection["writers_stopped"],
@@ -702,30 +911,32 @@ class MountedRuns:
             if tokens["closed"] is not True:
                 raise ValueError("proxy_close_unconfirmed")
             result["proxy_closed"] = True
-            snapshot = record.get("profile_snapshot")
-            if snapshot is not None and tokens.get("provider_snapshot") != snapshot:
+            if tokens.get("provider_snapshot") != record["profile_snapshot"]:
                 raise ValueError("proxy_profile_mismatch")
             result["tokens"] = tokens["tokens"]
+            self.runtime.trace.record_model_requests(
+                record["session_id"],
+                run_id=record["run_id"],
+                task_id=record["task_id"],
+                requests=tokens.get("request_trace"),
+            )
             observed_model = tokens.get("observed_model")
             if observed_model is not None:
                 result["observed_model"] = observed_model
-            if tokens.get("error") in {"budget_exceeded", "auth_error"}:
-                self.runtime.error(result, "provider", tokens["error"])
+            code = tokens.get("error")
+            outcome = (
+                PROXY_FAILURE_OUTCOMES.get(code) if isinstance(code, str) else None
+            )
+            if outcome is not None:
+                self.runtime.error(result, "provider", code)
                 if result["execution_status"] in {"success", "provider_error"}:
-                    result["execution_status"] = tokens["error"]
-            elif tokens.get("error") in {
-                "model_version_changed",
-                "invalid_provider_model",
-            }:
-                self.runtime.error(result, "provider", tokens["error"])
-                if result["execution_status"] == "success":
-                    result["execution_status"] = "provider_error"
+                    result["execution_status"] = outcome
         except IO_ERRORS as error:
             if isinstance(error, RemoteError) and error.code == "proxy_ref_fenced":
                 result["proxy_closed"] = True
             else:
                 result["tokens"] = self.runtime.unknown_tokens(
-                    result, "token_accounting_unavailable"
+                    record["profile_snapshot"], "token_accounting_unavailable"
                 )
                 self.runtime.error(result, "provider", "token_accounting_unavailable")
         finally:
@@ -803,11 +1014,11 @@ class MountedRuns:
         self._prune_unaccepted_runs()
         pending = []
         for path in sorted(self.root.glob("*/receipt.json")):
-            record = json.loads(path.read_text())
-            self._release_status_reserve(path, record)
+            record = self._read_receipt(path)
             terminal = path.parent / "result.json"
-            if terminal.exists():
-                result = json.loads(terminal.read_text())
+            result = self._read_result(terminal) if terminal.exists() else None
+            self._release_status_reserve(path, record)
+            if result is not None:
                 self._track_unsafe_result(result)
                 self._trace_result(result)
             else:
@@ -847,25 +1058,19 @@ class MountedRuns:
         started = time.monotonic()
         result = self._result(record)
         self.runtime.error(result, "execution", "interrupted")
+        key = (record["session_id"], record["run_id"])
         try:
-            endpoint = f"/v1/sessions/{record['session_id']}/runs/{record['run_id']}"
+            endpoint = f"/v1/sessions/{key[0]}/runs/{key[1]}"
             native = await self.runtime.harness.request("GET", endpoint, timeout=8)
-            if (
-                native.get("session_id") != record["session_id"]
-                or native.get("run_id") != record["run_id"]
-            ):
-                raise ValueError("harness_run_identity_mismatch")
+            self._check_harness_run(native, key)
             if not native["done"]:
-                await self.runtime.harness.request(
-                    "POST", endpoint + "/cancel", timeout=10
-                )
+                await self._cancel_harness(endpoint, key, timeout=10)
             else:
                 result["harness_released"] = native.get("released") is True
         except IO_ERRORS:
             self.runtime.error(result, "execution", "previous_turn_unconfirmed")
         await self._close_proxy(record, result)
         await self._collect(record, result)
-        key = (record["session_id"], record["run_id"])
         queue = self.logs.get(key)
         if queue is None:
             cursor = self.root / record["run_id"] / "cursor.json"
@@ -874,24 +1079,44 @@ class MountedRuns:
         self._finish(record, result, time.monotonic() - started, queue)
         return result
 
+    @staticmethod
+    def _check_harness_run(snapshot: dict, key: tuple[str, str]) -> None:
+        if (
+            snapshot.get("version") != VERSION
+            or (snapshot.get("session_id"), snapshot.get("run_id")) != key
+            or type(snapshot.get("done")) is not bool
+        ):
+            raise ValueError("harness_run_identity_mismatch")
+
+    async def _cancel_harness(
+        self, path: str, key: tuple[str, str], *, timeout: float
+    ) -> None:
+        snapshot = await self.runtime.harness.request(
+            "POST", path + "/cancel", {"version": VERSION}, timeout=timeout
+        )
+        self._check_harness_run(snapshot, key)
+
     async def _wait(
-        self, path: str, key: tuple[str, str], timeout: int, queue: EventLog
+        self,
+        path: str,
+        key: tuple[str, str],
+        timeout: int,
+        queue: EventLog,
+        *,
+        evidence_kind: str | None = None,
     ) -> dict:
         cancel_sent = False
         async with asyncio.timeout(timeout):
             while True:
                 if key in self.cancelled and not cancel_sent:
                     cancel_deadline = asyncio.get_running_loop().time() + CANCEL_GRACE
-                    await self.runtime.harness.request(
-                        "POST", path + "/cancel", timeout=5
-                    )
+                    await self._cancel_harness(path, key, timeout=5)
                     cancel_sent = True
                 if cancel_sent and asyncio.get_running_loop().time() >= cancel_deadline:
                     raise TimeoutError
                 snapshot = await self.runtime.harness.request("GET", path, timeout=5)
-                if (snapshot.get("session_id"), snapshot.get("run_id")) != key:
-                    raise ValueError("harness_run_identity_mismatch")
-                queue.update(snapshot)
+                self._check_harness_run(snapshot, key)
+                queue.update(snapshot, evidence_kind)
                 if snapshot["done"]:
                     return snapshot
                 await asyncio.sleep(0.1)

@@ -27,14 +27,9 @@ RUN --mount=type=cache,id=eval-stand-codex-cargo-registry,target=/usr/local/carg
     && python3 /opt/build_codex.py --write-provenance /src/codex-rs
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libssl3 libcap2 libasound2 libstdc++6 \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=source /out/codex /usr/local/bin/codex
 COPY --from=source /src/codex-rs/.build-evidence/ /usr/local/share/codex-build/
 LABEL org.opencontainers.image.source="https://github.com/openai/codex" \
       org.opencontainers.image.revision="01fc69f4026735edfdf6789820549727a4867b11" \
       org.eval-stand.codex-origin="source_build" \
       org.eval-stand.codex-version="0.159.3"
-ENTRYPOINT ["/usr/local/bin/codex"]
-CMD ["--version"]

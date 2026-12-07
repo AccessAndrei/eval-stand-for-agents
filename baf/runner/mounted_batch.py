@@ -6,7 +6,7 @@ import asyncio
 import errno
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -26,9 +26,9 @@ from contracts.mounted_report import (
 )
 from services.common.storage import Storage, StorageBudgetExceeded, encode
 
-from .catalog import CatalogError, Task, validate_mounted_task
+from .catalog import PROTECTED_PATH, CatalogError, Task, validate_mounted_task
 from .checkers import run_checker
-from .evidence import TOOL_FIELDS, mounted_b5_evidence, mounted_evidence_metadata
+from .evidence import TOOL_FIELDS, mounted_command_evidence, mounted_evidence_metadata
 from .mounted_files import (
     MAX_WORKTREE_BYTES,
     MAX_WORKTREE_FILES,
@@ -45,10 +45,17 @@ CONTINUE_ERRORS = {"command_error", "timeout", "budget_exceeded"}
 CONTINUE_EXECUTION = {"success", *CONTINUE_ERRORS}
 REPORT_HEADER_BYTES = 4_096
 REPORT_ROW_BYTES = 4_000_000 + 16_384
-PROTECTED_PATH = "input"
+MAX_JOBS = 4
 INTERRUPTED = "operator_interrupted"
 INTERRUPTION_REASON = "Прогон прерван оператором"
 NOT_STARTED = "Набор ещё не дошёл до задачи"
+COLLECTION_FAILURES = {
+    "workspace_mount_lost",
+    "writers_unconfirmed",
+    "collection_unconfirmed",
+}
+TRANSIENT_FAILURES = {"transport_error", *COLLECTION_FAILURES}
+UPSTREAM_GENERATION_TIMEOUT = "upstream_generation_timeout"
 ProtectedTree = tuple[tuple[str, ...], dict[str, str]]
 
 
@@ -144,7 +151,7 @@ async def _receive(
     session: MountedSession, task: Task, run_id: str, profile: str, trace: dict
 ) -> dict:
     result = None
-    async for event in session.events(run_id, timeout=task.timeout_s + 120):
+    async for event in session.events(run_id, timeout=task.timeout_s + 160):
         _record_event(trace, event)
         if event["type"] == "result":
             # MountedSession.events проверяет схему вложенного run_result.
@@ -240,10 +247,66 @@ def _run_error(result: dict) -> str | None:
         code = error.get("code") if isinstance(error, dict) else None
         if not isinstance(code, str):
             return "invalid_result"
+        if code == "timeout" and error.get("stage") in {
+            "provider",
+            "sandbox",
+            "mount",
+            "collection",
+        }:
+            return code
         if code not in CONTINUE_ERRORS:
             return code
     status = result["execution_status"]
     return None if status in CONTINUE_EXECUTION else status
+
+
+def _confirmed_teardown(row: dict) -> bool:
+    result, cleanup = row["result"], row["cleanup"]
+    return (
+        result is not None
+        and cleanup is not None
+        and row["cleanup_status"] == "success"
+        and cleanup["server_status"] == "success"
+        and cleanup["export_drained"]
+        and cleanup["tunnel_closed"]
+        and cleanup["error"] is None
+        and result.get("proxy_closed") is True
+        and result.get("harness_released") is True
+    )
+
+
+def measured_timeout(row: dict) -> str | None:
+    result = row["result"]
+    if (
+        result is None
+        or result["execution_status"] != "timeout"
+        or row["errors"]
+        or row["files_status"] != "confirmed"
+        or not _confirmed_teardown(row)
+        or not writes_finished(row)
+    ):
+        return None
+    execution_timeout = ("execution", "timeout")
+    upstream_timeout = ("provider", UPSTREAM_GENERATION_TIMEOUT)
+    errors = {(error["stage"], error["code"]) for error in result["errors"]}
+    if not errors or errors == {execution_timeout}:
+        return "timeout"
+    if upstream_timeout in errors and errors <= {upstream_timeout, execution_timeout}:
+        return UPSTREAM_GENERATION_TIMEOUT
+    return None
+
+
+def recoverable_failure(row: dict) -> bool:
+    if not _confirmed_teardown(row):
+        return False
+    result = row["result"]
+    errors = {error["code"] for error in result["errors"]} - CONTINUE_ERRORS
+    failure = _run_error(result)
+    if failure not in TRANSIENT_FAILURES or errors - TRANSIENT_FAILURES:
+        return False
+    if errors & COLLECTION_FAILURES:
+        return {error["code"] for error in row["errors"]} == {"worktree_unconfirmed"}
+    return writes_finished(row) and not row["errors"]
 
 
 def _evaluate(
@@ -254,6 +317,7 @@ def _evaluate(
     *,
     smoke: bool,
     run_error: str | None,
+    measure_timeouts: bool,
 ) -> str | None:
     result = row["result"]
     if not writes_finished(row):
@@ -302,18 +366,26 @@ def _evaluate(
         else:
             row.update(smoke_status="failed", skip_reason="Ожидаемый файл отсутствует")
         return None
-    if result["execution_status"] not in CONTINUE_EXECUTION:
+    timed_out = measure_timeouts and result["execution_status"] == "timeout"
+    if not timed_out and (
+        run_error is not None or result["execution_status"] not in CONTINUE_EXECUTION
+    ):
         return _skip_check(
             row,
             "not_run_execution_failed",
             "Инфраструктурный исход попытки",
         )
 
-    evidence = None
-    if task.evidence_required:
+    if (rule := task.command_evidence_rule) is not None:
         if protected_before is None or protected_before != protected_after:
             return _evidence_skip(row, "Не подтверждена неизменность защищённых входов")
-        evidence = mounted_b5_evidence(result, protected_before[1])
+    if timed_out:
+        return _skip_check(row, "not_run_execution_failed", "Истёк таймаут попытки")
+    evidence = (
+        mounted_command_evidence(result, protected_before[1], rule)
+        if rule is not None
+        else None
+    )
     check = run_checker(
         task,
         workdir,
@@ -339,6 +411,10 @@ async def _attempt(
     row: dict,
     *,
     smoke: bool,
+    checker_lock: asyncio.Lock,
+    measure_timeouts: bool,
+    on_stop: Callable[[str], None] | None = None,
+    on_result: Callable[[dict], None] | None = None,
 ) -> str | None:
     run_id = uuid4().hex
     reserve = storage.reserve(f"mounted-run-{run_id}", RUN_RESERVE_BYTES)
@@ -393,13 +469,29 @@ async def _attempt(
             await session.start_run(**task.mounted_request(run_id))
             row["result"] = await _receive(session, task, run_id, profile, trace)
             row["evidence_status"] = row["result"]["evidence_status"]
+            if on_stop is not None:
+                code = _run_error(row["result"])
+                if (
+                    measure_timeouts
+                    and code is None
+                    and row["result"]["execution_status"] == "timeout"
+                ):
+                    code = "timeout"
+                if code is not None:
+                    on_stop(code)
+            if on_result is not None:
+                on_result(row["result"])
         except (ClientError, ContractError) as error:
             code = error.code if isinstance(error, ClientError) else "invalid_result"
             stage = error.stage if isinstance(error, ClientError) else "execution"
             _error(row, stage, code, "Не удалось получить подтверждённый итог попытки")
             stop_reason = code
+            if on_stop is not None:
+                on_stop(code)
         except asyncio.CancelledError:
             interrupted = True
+            if on_stop is not None:
+                on_stop(INTERRUPTED)
         finally:
             close = asyncio.create_task(session.close())
             try:
@@ -407,6 +499,35 @@ async def _attempt(
             except asyncio.CancelledError:
                 interrupted = True
             _record_close(row, await close)
+        run_error = None
+        check_reason = None
+        if not interrupted:
+            result = row["result"]
+            run_error = _run_error(result) if result is not None else None
+            try:
+                async with checker_lock:
+                    checking = asyncio.create_task(
+                        asyncio.to_thread(
+                            _evaluate,
+                            task,
+                            workdir,
+                            row,
+                            protected_before,
+                            smoke=smoke,
+                            run_error=run_error,
+                            measure_timeouts=measure_timeouts,
+                        )
+                    )
+                    while True:
+                        try:
+                            check_reason = await asyncio.shield(checking)
+                            break
+                        except asyncio.CancelledError:
+                            if checking.cancelled():
+                                raise
+                            interrupted = True
+            except asyncio.CancelledError:
+                interrupted = True
         if interrupted:
             _error(row, "execution", INTERRUPTED, INTERRUPTION_REASON)
             row["files_status"] = "unconfirmed"
@@ -417,12 +538,6 @@ async def _attempt(
                 await _record_terminal_status(
                     session, task, run_id, profile, row, trace
                 )
-        else:
-            result = row["result"]
-            run_error = _run_error(result) if result is not None else None
-            check_reason = _evaluate(
-                task, workdir, row, protected_before, smoke=smoke, run_error=run_error
-            )
         storage.finalize(reserve, attempt / "trace.json", trace)
         row["trace_path"] = f"{run_id}/trace.json"
         if interrupted:
@@ -475,8 +590,18 @@ async def run_mounted_batch(
     storage_limit: int = 1_000_000_000,
     smoke: bool = False,
     model_evidence: dict[str, Any] | None = None,
+    jobs: int = 1,
+    allow_recovery: bool = False,
 ) -> tuple[Path, dict]:
     """Зарезервировать отчёт и выполнить датасет через один headless-клиент."""
+    if type(jobs) is not int or not 1 <= jobs <= MAX_JOBS:
+        raise CatalogError(f"Число параллельных задач должно быть от 1 до {MAX_JOBS}")
+    if jobs > 1 and smoke:
+        raise CatalogError("Параллельность доступна только для оценки качества")
+    if allow_recovery and smoke:
+        raise CatalogError(
+            "Повтор технических попыток доступен только для оценки качества"
+        )
     if not tasks or len({task.id for task in tasks}) != len(tasks):
         raise CatalogError("Нужен непустой набор задач с уникальными ID")
     if model_evidence is not None:
@@ -497,74 +622,131 @@ async def run_mounted_batch(
     directory = results / batch_id
     started = now()
     rows = [_row(task, smoke=smoke) for task in tasks]
-    stop_reason = None
+    stop_reason: str | None = None
+    stopped_after: int | None = None
+    admitted = 0
     models: dict[str, str] = {}
+    pending = iter(zip(tasks, rows, strict=True))
+    checker_lock = asyncio.Lock()
+    admission = asyncio.Event()
+    admission.set()
+    awaiting_cleanup: set[str] = set()
+
+    def stop(reason: str) -> None:
+        nonlocal stop_reason, stopped_after
+        if stop_reason is None:
+            stopped_after = admitted
+            stop_reason = reason
+        elif reason == INTERRUPTED:
+            stop_reason = reason
+        admission.set()
+
+    def record_model(result: dict, row: dict) -> str | None:
+        for field in ("model", "observed_model"):
+            model = result.get(field)
+            if model is not None and models.setdefault(field, model) != model:
+                _error(
+                    row,
+                    "provider",
+                    "model_version_changed",
+                    "Версия модели изменилась внутри набора",
+                )
+                return "model_version_changed"
+        return None
+
+    async def work() -> None:
+        nonlocal admitted
+        while stop_reason is None:
+            await asyncio.sleep(0)
+            await admission.wait()
+            if stop_reason is not None or (entry := next(pending, None)) is None:
+                return
+            task, row = entry
+            admitted += 1
+            row["skip_reason"] = None
+            observed = False
+            model_error = None
+
+            def result_received(result: dict) -> None:
+                nonlocal observed, model_error
+                observed = True
+                model_error = record_model(result, row)
+                if model_error is not None:
+                    stop(model_error)
+
+            def report_failure(reason: str) -> None:
+                if (
+                    stop_reason is None
+                    and allow_recovery
+                    and reason
+                    in {*TRANSIENT_FAILURES, "timeout", UPSTREAM_GENERATION_TIMEOUT}
+                ):
+                    awaiting_cleanup.add(task.id)
+                    admission.clear()
+                else:
+                    stop(reason)
+
+            try:
+                failure = await _attempt(
+                    client,
+                    storage,
+                    directory,
+                    task,
+                    profile,
+                    row,
+                    smoke=smoke,
+                    checker_lock=checker_lock,
+                    measure_timeouts=allow_recovery,
+                    on_stop=report_failure if jobs > 1 else None,
+                    on_result=result_received if jobs > 1 else None,
+                )
+            except StorageBudgetExceeded:
+                failure = "storage_budget_exceeded"
+                _error(row, "storage", failure, "Недостаточно места для попытки")
+            except (OSError, WorkspaceTreeError):
+                failure = "runner_io_error"
+                _error(row, "runner", failure, "Ошибка локальной папки или отчёта")
+            if any(error["code"] == INTERRUPTED for error in row["errors"]):
+                failure = INTERRUPTED
+            if not observed and row["result"]:
+                model_error = record_model(row["result"], row)
+            failure = failure or model_error
+            if failure is not None and not (
+                allow_recovery
+                and model_error is None
+                and (recoverable_failure(row) or measured_timeout(row) is not None)
+            ):
+                stop(failure)
+            awaiting_cleanup.discard(task.id)
+            if not awaiting_cleanup or stop_reason is not None:
+                admission.set()
+            if smoke and row["run_id"] is not None and row["errors"]:
+                row["smoke_status"] = "technical_skip"
+                if row["skip_reason"] is None:
+                    row["skip_reason"] = "Попытка не подтверждена: " + str(failure)
+            if row["result"] is None and not row["skip_reason"]:
+                row["skip_reason"] = "Попытка не подтверждена: " + str(failure)
+
     try:
         directory.mkdir(mode=0o700)
         try:
             async with client:
-                for task, row in zip(tasks, rows, strict=True):
-                    if stop_reason is not None:
-                        row["skip_reason"] = (
-                            INTERRUPTION_REASON
-                            if stop_reason == INTERRUPTED
-                            else "Запуск остановлен: " + stop_reason
-                        )
-                        continue
-                    await asyncio.sleep(0)
-                    row["skip_reason"] = None
-                    try:
-                        stop_reason = await _attempt(
-                            client, storage, directory, task, profile, row, smoke=smoke
-                        )
-                    except StorageBudgetExceeded:
-                        stop_reason = "storage_budget_exceeded"
-                        _error(
-                            row,
-                            "storage",
-                            stop_reason,
-                            "Недостаточно места для попытки",
-                        )
-                    except (OSError, WorkspaceTreeError):
-                        stop_reason = "runner_io_error"
-                        _error(
-                            row,
-                            "runner",
-                            stop_reason,
-                            "Ошибка локальной папки или отчёта",
-                        )
-                    if any(error["code"] == INTERRUPTED for error in row["errors"]):
-                        stop_reason = INTERRUPTED
-                    if row["result"]:
-                        for field in ("model", "observed_model"):
-                            model = row["result"].get(field)
-                            if (
-                                model is not None
-                                and models.setdefault(field, model) != model
-                            ):
-                                stop_reason = stop_reason or "model_version_changed"
-                                _error(
-                                    row,
-                                    "provider",
-                                    "model_version_changed",
-                                    "Версия модели изменилась внутри набора",
-                                )
-                                break
-                    if smoke and row["run_id"] is not None and row["errors"]:
-                        row["smoke_status"] = "technical_skip"
-                        if row["skip_reason"] is None:
-                            row["skip_reason"] = "Попытка не подтверждена: " + str(
-                                stop_reason
-                            )
-                    if row["result"] is None and not row["skip_reason"]:
-                        row["skip_reason"] = "Попытка не подтверждена: " + str(
-                            stop_reason
-                        )
+                if jobs == 1:
+                    await work()
+                else:
+                    async with asyncio.TaskGroup() as group:
+                        for _ in range(jobs):
+                            group.create_task(work())
         except asyncio.CancelledError:
-            stop_reason = INTERRUPTED
+            stop(INTERRUPTED)
+        if stop_reason is not None:
             for row in rows:
                 if row["skip_reason"] == NOT_STARTED:
-                    row["skip_reason"] = INTERRUPTION_REASON
+                    row["skip_reason"] = (
+                        INTERRUPTION_REASON
+                        if stop_reason == INTERRUPTED
+                        else "Запуск остановлен: " + stop_reason
+                    )
         report = _report(
             batch_id,
             profile,
@@ -574,6 +756,13 @@ async def run_mounted_batch(
             model_evidence=model_evidence,
             interrupted=stop_reason == INTERRUPTED,
         )
+        if jobs > 1:
+            report["jobs"] = jobs
+            if allow_recovery and report["technical_skips"] and stopped_after is None:
+                # v1 требует границу допущенных задач даже при обработке всего набора.
+                stopped_after = admitted
+            if stopped_after is not None:
+                report["stopped_after"] = stopped_after
         path = directory / "report.json"
         storage.finalize(reserve, path, report)
         return path, report

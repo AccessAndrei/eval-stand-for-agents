@@ -12,6 +12,11 @@
     {
       "prompt": "Выполни ограниченную по времени проверку heartbeat.",
       "script": "mounted-hold.json"
+    },
+    {
+      "prompt": "Продолжи в смонтированной папке и сохрани текущее значение heartbeat.",
+      "previous_prompt": "Выполни ограниченную по времени проверку heartbeat.",
+      "script": "mounted-resume.json"
     }
   ]
 }

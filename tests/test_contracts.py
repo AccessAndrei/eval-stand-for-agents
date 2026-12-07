@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
 from contracts import ContractError
 from contracts.mounted import validate_mounted
@@ -25,10 +26,11 @@ def test_v1_gateway_status_and_reconnect_payloads() -> None:
         "session_status",
         {"version": "v1", "session_id": session_id, "state": "pending_mount"},
     )
-    validate_mounted("session_mount", {})
+    validate_mounted("control_request", {"version": "v1"})
     validate_mounted("event_cursor", 0)
     validate_mounted("run_status", status)
     history = {
+        "version": "v1",
         "error": "history_unavailable",
         "earliest_seq": 8,
         "run_status": status,
@@ -46,28 +48,40 @@ def test_v1_gateway_status_and_reconnect_payloads() -> None:
         "execution_status": "timeout",
         "collection_status": "incomplete",
         "writers_stopped": True,
+        "continuation_ready": False,
         "evidence_status": "not_required",
         "errors": [{"stage": "execution", "code": "timeout"}],
         "tokens": {},
         "provenance": {},
     }
     validate_mounted("run_status", {**status, "state": "terminal", "result": terminal})
-    validate_mounted("event", {"seq": 8, "type": "result", "result": terminal})
+    validate_mounted(
+        "event", {"version": "v1", "seq": 8, "type": "result", "result": terminal}
+    )
+    obsolete = {**terminal, "evidence": {"codex_version": "0.159.3"}}
+    with pytest.raises(ContractError):
+        validate_mounted(
+            "run_status", {**status, "state": "terminal", "result": obsolete}
+        )
+    with pytest.raises(ContractError):
+        validate_mounted(
+            "event", {"version": "v1", "seq": 8, "type": "result", "result": obsolete}
+        )
 
 
-def test_v1_gateway_tunnel_and_error_have_route_version() -> None:
+def test_v1_gateway_tunnel_and_error_have_message_version() -> None:
     key = "ssh-ed25519 " + "A" * 68
     registration = {
+        "version": "v1",
         "ssh_port": 2222,
         "export_client_key": key,
     }
     validate_mounted("session_tunnel_status", registration)
-    validate_mounted("session_tunnel", {"export_host_public_key": key})
+    validate_mounted("session_tunnel", {"version": "v1", "export_host_public_key": key})
     with pytest.raises(ContractError):
         validate_mounted("session_tunnel_status", {**registration, "ssh_port": 0})
 
     error = {"error": "invalid_request"}
-    validate_mounted("gateway_error", error)
     validate_mounted("gateway_error", {**error, "version": "v1"})
     with pytest.raises(ContractError):
         validate_mounted("gateway_error", {**error, "version": "v0"})
@@ -88,6 +102,12 @@ def test_v1_gateway_tunnel_and_error_have_route_version() -> None:
             {"argv": [False]},
         ),
         ("fs/readFile", {"path": "file:///work/input.txt"}, {"path": 0}),
+        (
+            "process/write",
+            {"processId": "p1", "chunk": "b2s=", "writeId": "1:0"},
+            {"writeId": ""},
+        ),
+        ("process/terminate", {"processId": "p1"}, {"processId": 1}),
         (
             "fs/writeFile",
             {"path": "file:///work/output.txt", "dataBase64": "b2s="},
@@ -132,11 +152,68 @@ def test_pinned_executor_reply_and_process_notifications() -> None:
 
 @pytest.mark.parametrize(
     "filename",
-    ["common.schema.json", "mounted.schema.json", "mounted_report.schema.json"],
+    [
+        "client-server.v1.schema.json",
+        "harness-sandbox.v1.schema.json",
+        "common.schema.json",
+        "mounted.schema.json",
+        "mounted_report.schema.json",
+    ],
 )
 def test_current_json_schemas_are_valid(filename: str) -> None:
     path = Path(__file__).resolve().parents[1] / "contracts" / filename
     Draft202012Validator.check_schema(json.loads(path.read_text(encoding="utf-8")))
+
+
+def test_v1_protocol_entrypoints_resolve_against_local_mounted_schema() -> None:
+    root = Path(__file__).resolve().parents[1] / "contracts"
+    mounted = json.loads((root / "mounted.schema.json").read_text(encoding="utf-8"))
+    registry = Registry().with_resource(mounted["$id"], Resource.from_contents(mounted))
+    client, sandbox = (
+        Draft202012Validator(
+            json.loads((root / filename).read_text(encoding="utf-8")), registry=registry
+        )
+        for filename in (
+            "client-server.v1.schema.json",
+            "harness-sandbox.v1.schema.json",
+        )
+    )
+    session_open = {
+        "version": "v1",
+        "session_id": "a" * 32,
+        "profile": "mock",
+        "mode": "rw",
+    }
+    provision = {
+        "version": "v1",
+        "session_id": "a" * 32,
+        "project_id": "eval-stand",
+        "workspace_ref": "b" * 32,
+        "mode": "rw",
+    }
+    environment = {
+        "version": "v1",
+        "session_id": "a" * 32,
+        "project_id": "eval-stand",
+        "handle": "d" * 48,
+        "fingerprint": "e" * 64,
+        "state": "ready",
+        "collection_status": "not_started",
+        "cleanup_status": "not_started",
+        "errors": [],
+    }
+    assert client.is_valid(session_open)
+    assert not client.is_valid({**session_open, "version": "v0"})
+    assert not client.is_valid(provision)
+    assert client.is_valid({"version": "v1", "error": "invalid_request"})
+    assert not client.is_valid({"version": "v1", "error": "history_unavailable"})
+    assert sandbox.is_valid(provision)
+    assert sandbox.is_valid(environment)
+    assert sandbox.is_valid({**environment, "run_id": "c" * 32})
+    assert not sandbox.is_valid({**environment, "run_id": "c" * 32, "state": "unknown"})
+    assert not sandbox.is_valid({**environment, "version": "v0"})
+    assert not sandbox.is_valid(session_open)
+    assert sandbox.is_valid({"id": 1, "result": {"processId": "p1"}})
 
 
 @pytest.mark.parametrize("task_id", ["B1.1", "C1", "own_search.v2-ru", "A" * 64])
@@ -144,7 +221,13 @@ def test_task_id_matches_catalog_and_run_start(task_id: str) -> None:
     validate_task_id(task_id)
     validate_mounted(
         "run_start",
-        {"run_id": "a" * 32, "prompt": "Run task", "timeout_s": 1, "task_id": task_id},
+        {
+            "version": "v1",
+            "run_id": "a" * 32,
+            "prompt": "Run task",
+            "timeout_s": 1,
+            "task_id": task_id,
+        },
     )
 
 
@@ -154,15 +237,49 @@ def test_task_id_matches_catalog_and_run_start(task_id: str) -> None:
 def test_task_id_rejects_unsafe_or_malformed_values(task_id: object) -> None:
     with pytest.raises(ContractError):
         validate_task_id(task_id)
-    request = {"run_id": "a" * 32, "prompt": "Run task", "timeout_s": 1}
+    request = {
+        "version": "v1",
+        "run_id": "a" * 32,
+        "prompt": "Run task",
+        "timeout_s": 1,
+    }
     with pytest.raises(ContractError):
         validate_mounted("run_start", {**request, "task_id": task_id})
 
 
 def test_v1_run_start_allows_no_task_id() -> None:
-    request = {"run_id": "a" * 32, "prompt": "Run task", "timeout_s": 1}
+    request = {
+        "version": "v1",
+        "run_id": "a" * 32,
+        "prompt": "Run task",
+        "timeout_s": 1,
+    }
     validate_mounted("run_start", request)
     validate_mounted("run_start", {**request, "task_id": None})
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [
+        ("session_open", {"session_id": "a" * 32, "profile": "mock", "mode": "rw"}),
+        ("session_tunnel", {"export_host_public_key": "ssh-ed25519 " + "A" * 68}),
+        (
+            "session_tunnel_status",
+            {"ssh_port": 2222, "export_client_key": "ssh-ed25519 " + "A" * 68},
+        ),
+        ("control_request", {}),
+        ("run_start", {"run_id": "b" * 32, "prompt": "Hello", "timeout_s": 1}),
+        ("event", {"seq": 1, "type": "message", "text": "Hello"}),
+        ("gateway_error", {"error": "invalid_request"}),
+        ("manager_admission_status", {"status": "reserved"}),
+    ],
+)
+def test_project_protocol_messages_require_v1(kind: str, body: dict) -> None:
+    validate_mounted(kind, {**body, "version": "v1"})
+    with pytest.raises(ContractError):
+        validate_mounted(kind, body)
+    with pytest.raises(ContractError):
+        validate_mounted(kind, {**body, "version": "v0"})
 
 
 def test_observed_tokens_keep_unknown_usage_distinct_from_zero() -> None:

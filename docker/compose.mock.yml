@@ -3,10 +3,9 @@ services:
   llm-proxy:
     depends_on:
       mock-provider: {condition: service_healthy}
-      mock-provider-alt: {condition: service_healthy}
 
-  mock-provider: &mock-provider
-    platform: ${DOCKER_PLATFORM:-linux/arm64}
+  mock-provider:
+    platform: ${DOCKER_PLATFORM:-}
     build:
       context: .
       dockerfile: docker/Dockerfile.services
@@ -21,6 +20,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     networks: [control]
     environment:
+      # Значение требуется при старте mock, а config, build и down читают его до старта.
       MOCK_SCRIPT_PATH: ${MOCK_SCRIPT_PATH:-}
     volumes:
       - type: bind
@@ -42,9 +42,6 @@ services:
       timeout: 20s
       retries: 6
       start_period: 45s
-
-  mock-provider-alt:
-    <<: *mock-provider
 
 networks:
   proxy-egress: {internal: true}

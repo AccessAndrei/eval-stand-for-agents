@@ -12,14 +12,16 @@ from pathlib import Path
 import pytest
 
 from baf.runner.catalog import (
-    B5_COMMAND,
     CatalogError,
     Task,
+    load_catalog_command_rules,
     load_dataset,
 )
 from baf.runner.checkers import run_checker
 
 CONTROL_DATASET = Path("baf/control.yaml")
+B5_RULE = load_catalog_command_rules(CONTROL_DATASET.parent)["B5.1"]
+B5_COMMAND = B5_RULE.command
 
 
 @pytest.fixture
@@ -50,7 +52,7 @@ def proof(task: Task) -> dict:
         "turn_id": "turn-1",
         "item_id": "item-1",
         "command": B5_COMMAND,
-        "cwd": "/work",
+        "cwd": B5_RULE.cwd,
     }
     return {
         "version": "v0",
@@ -81,6 +83,47 @@ def test_smoke_dataset_covers_each_baf_once() -> None:
     tasks = load_dataset(Path("baf/smoke.yaml"))
     expected_ids = tuple(f"B{baf}.1" for baf in range(1, 10))
     assert tuple(task.id for task in tasks) == expected_ids
+
+
+def test_loads_command_rule_for_another_task(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset.yaml"
+    dataset.write_text("version: 0\ntasks:\n  - id: B4.5\n    directory: case\n")
+    files = tmp_path / "case/fixture/input"
+    files.mkdir(parents=True)
+    (files / "data.txt").write_text("5\n")
+    (tmp_path / "case/check.py").touch()
+    task_yaml = tmp_path / "case/task.yaml"
+    task_yaml.write_text(
+        "id: B4.5\nbaf: B4\nmessages: ['Run {command} in {cwd}.']\n"
+        "answer_file: answer.txt\ntimeout_s: 90\nevidence: commandExecution\n"
+        "fixture_files: [input/data.txt]\nread_only_files: [input/data.txt]\n"
+    )
+    rule_path = tmp_path / "command-evidence.json"
+    rule_path.write_text(
+        json.dumps(
+            {
+                "B4.5": {
+                    "command_kind": "read_data",
+                    "command": "cat /work/input/data.txt",
+                    "cwd": "/work",
+                }
+            }
+        )
+    )
+    (task,) = load_dataset(dataset)
+    assert task.evidence_required
+    assert task.messages == ("Run cat /work/input/data.txt in /work.",)
+    assert set(task.input_manifest) == {"input/data.txt"}
+    assert task.command_evidence_rule is not None
+    assert task.command_evidence_rule.command_kind == "read_data"
+
+    task_yaml.write_text(
+        task_yaml.read_text().replace(
+            "read_only_files: [input/data.txt]", "read_only_files: []"
+        )
+    )
+    with pytest.raises(CatalogError, match="защищённых файлов"):
+        load_dataset(dataset)
 
 
 def test_incomplete_fixture_rejected_before_run(tmp_path: Path) -> None:

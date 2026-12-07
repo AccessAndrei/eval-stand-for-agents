@@ -4,18 +4,16 @@ import asyncio
 import hashlib
 import json
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
-from contracts.tool_evidence import B5_COMMAND_KIND, B5_CWD, B5_SOURCES, is_b5_command
-from services.common.processes import (
-    read_bounded,
-    session_members,
-    stop_group,
-    stop_session,
+from contracts.tool_evidence import (
+    AGENT_COMMAND_SOURCES,
+    CommandEvidenceRule,
+    matches_command,
 )
+from services.common.processes import session_members, stop_session
 from services.harness.rpc import Rpc, RpcError
-from services.harness.settings import OWNER_ENV, VERSION
+from services.harness.settings import CODEX_EXECUTABLE, reasoning_effort
 
 EARLY_EVENT_LIMIT = 256
 EARLY_EVENT_BYTES = 524_288
@@ -29,10 +27,11 @@ class AttemptCancelled(RuntimeError):
 class Adapter:
     def __init__(
         self,
-        binary: str = "/usr/local/bin/codex",
+        binary: str = CODEX_EXECUTABLE,
         secrets: tuple[str, ...] = (),
         *,
         resume_thread_id: str | None = None,
+        command_evidence_rule: CommandEvidenceRule | None = None,
     ) -> None:
         if resume_thread_id is not None and (
             not isinstance(resume_thread_id, str) or not resume_thread_id
@@ -41,6 +40,7 @@ class Adapter:
         self.binary = binary
         self.secrets = tuple(value for value in secrets if value)
         self.resume_thread_id = resume_thread_id
+        self.command_evidence_rule = command_evidence_rule
         self.messages: list[dict[str, str]] = []
         self.message_bytes = 0
         self.process: asyncio.subprocess.Process | None = None
@@ -53,9 +53,6 @@ class Adapter:
         self._rollout_failed = False
         self.finished = asyncio.Event()
         self.events: list[dict] = []
-        self.traces: list[dict] = []
-        self.trace_bytes = 0
-        self.trace_truncated = False
         self.evidence_bytes = 0
         self.evidence_complete = True
         self.execution_status = "transport_error"
@@ -111,8 +108,6 @@ class Adapter:
             return
         if method == "turn/completed":
             status = params.get("turn", {}).get("status")
-            if status == "failed":
-                self.record_diagnostic()
             self.execution_status = {
                 "completed": "success",
                 "interrupted": "cancelled",
@@ -125,8 +120,6 @@ class Adapter:
         kind = item.get("type")
         if kind == "agentMessage" and method == "item/completed":
             self._record_message(item)
-        if kind in {"commandExecution", "fileChange"}:
-            self.record_trace(item, method.split("/")[1])
         if kind not in {"commandExecution", "fileChange"}:
             return
         item_id = item.get("id")
@@ -149,18 +142,24 @@ class Adapter:
             "turn_id": params.get("turnId"),
             "item_id": item_id,
         }
-        if kind == "commandExecution" and item.get("cwd") == B5_CWD:
-            command, source = item.get("command"), item.get("source")
-            if (
-                source in B5_SOURCES
-                and isinstance(command, str)
-                and len(command) <= 16_384
-                and is_b5_command(command)
+        rule = self.command_evidence_rule
+        if (
+            kind == "commandExecution"
+            and rule is not None
+            and item.get("cwd") == rule.cwd
+        ):
+            source = item.get("source")
+            if source in AGENT_COMMAND_SOURCES and matches_command(
+                item.get("command"), rule.command
             ):
-                event.update(command_kind=B5_COMMAND_KIND, source=source)
+                event.update(command_kind=rule.command_kind, source=source)
         if method == "item/completed" and kind == "commandExecution":
             exit_code = item.get("exitCode")
             event["exit_code"] = exit_code if type(exit_code) is int else None
+        if method == "item/completed" and kind == "fileChange":
+            status = item.get("status")
+            if status in {"completed", "failed", "declined"}:
+                event["status"] = "completed" if status == "completed" else "failed"
         size = len(json.dumps(event))
         if (
             len(self.events) >= 256
@@ -202,58 +201,15 @@ class Adapter:
             text = text.replace(secret, "[REDACTED]")
         return text
 
-    def record_diagnostic(self) -> None:
-        self.traces.append(
-            {
-                "timestamp": datetime.now(UTC).isoformat(),
-                "type": "harness_error",
-                "output": "",
-                "output_truncated": False,
-                "outcome": "failed",
-            }
-        )
-
-    def record_trace(self, item: dict, phase: str) -> None:
-        outcome = item.get("exitCode", item.get("status"))
-        if type(outcome) is not int and outcome not in (
-            "inProgress",
-            "completed",
-            "failed",
-            "declined",
-        ):
-            outcome = None
-        trace = {
-            "timestamp": datetime.now(UTC).isoformat(),
-            "type": (
-                "command_" if item["type"] == "commandExecution" else "file_change_"
-            )
-            + phase,
-            "output": "",
-            "output_truncated": False,
-            "outcome": str(outcome),
-        }
-        if self.trace_bytes + len(json.dumps(trace)) > 524288:
-            trace.update(output="", output_truncated=True)
-            self.trace_truncated = True
-        if (
-            len(self.traces) < 512
-            and self.trace_bytes + len(json.dumps(trace)) <= 524288
-        ):
-            self.traces.append(trace)
-            self.trace_bytes += len(json.dumps(trace))
-        else:
-            self.trace_truncated = True
-
     async def run(
         self, prompt: str, model: str, home: Path, env: dict, timeout: int
     ) -> dict:
+        if self.cancel_requested.is_set():
+            self.execution_status = "cancelled"
+            self.released = True
+            self.continuation_safe = True
+            return self.snapshot()
         try:
-            await self.check_version(env)
-            if self.cancel_requested.is_set():
-                self.execution_status = "cancelled"
-                self.released = True
-                self.continuation_safe = True
-                return self.snapshot()
             self.process = await asyncio.create_subprocess_exec(
                 self.binary,
                 "app-server",
@@ -299,7 +255,6 @@ class Adapter:
         except (RpcError, OSError, ValueError):
             self.execution_status = "transport_error"
             self.evidence_complete = False
-            self.record_diagnostic()
         finally:
             try:
                 # Канал ещё читается для остановки app-server, но события
@@ -349,43 +304,10 @@ class Adapter:
             "thread_id": self.thread_id,
             "turn_id": self.turn_id,
             "events": self.events,
-            "traces": self.traces,
-            "trace_truncated": self.trace_truncated,
             "evidence_complete": self.evidence_complete and not self.tool_started,
-            "codex_version": VERSION,
             "messages": self.messages,
             "continuation_safe": self.continuation_safe,
         }
-
-    async def check_version(self, attempt_env: dict[str, str] | None = None) -> None:
-        environment = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
-        for key in ("CODEX_HOME", OWNER_ENV):
-            if attempt_env and key in attempt_env:
-                environment[key] = attempt_env[key]
-        process = await asyncio.create_subprocess_exec(
-            self.binary,
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
-            env=environment,
-        )
-        assert process.stdout
-        reader = asyncio.create_task(read_bounded(process.stdout, 1024))
-        try:
-            async with asyncio.timeout(10):
-                await process.wait()
-                output, truncated = await reader
-            if (
-                process.returncode != 0
-                or truncated
-                or output.strip() != f"codex-cli {VERSION}".encode()
-            ):
-                raise ValueError("Неподдерживаемая версия Codex")
-        finally:
-            await stop_group(process)
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
 
     async def _initialize(self, prompt: str, model: str) -> None:
         assert self.rpc
@@ -440,6 +362,7 @@ class Adapter:
                     "threadId": self.thread_id,
                     "input": [{"type": "text", "text": prompt}],
                     "model": model,
+                    "effort": reasoning_effort(model),
                     "approvalPolicy": "never",
                     "sandboxPolicy": {
                         "type": "externalSandbox",

@@ -1,4 +1,4 @@
-"""Один JSON-RPC канал Codex без повторной отправки запросов."""
+"""Один канал к процессу Codex без повторной отправки запросов."""
 
 import asyncio
 import json
@@ -8,6 +8,10 @@ from typing import Any
 
 class RpcError(RuntimeError):
     pass
+
+
+class RpcEOF(RpcError):
+    """Канал завершился без ошибки разбора сообщения."""
 
 
 class Rpc:
@@ -33,15 +37,26 @@ class Rpc:
         future = asyncio.get_running_loop().create_future()
         self.pending[request_id] = future
         try:
-            await self.send({"id": request_id, "method": method, "params": params})
-            return await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                await self.send({"id": request_id, "method": method, "params": params})
+                return await future
         finally:
             self.pending.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                # Ответ мог прийти, пока отправка ещё ждала drain.
+                future.exception()
 
     async def read(self) -> None:
         try:
             while line := await self.reader.readline():
                 message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise ValueError("Кадр JSON-RPC должен быть объектом")
+                message_id = message.get("id")
+                if message_id is not None and type(message_id) not in {int, str}:
+                    raise ValueError("Недопустимый идентификатор JSON-RPC")
                 if "method" in message:
                     if "id" in message:
                         # Нет интерактивных разрешений или динамических инструментов.
@@ -56,18 +71,18 @@ class Rpc:
                         )
                     else:
                         await self.on_event(message)
-                elif message.get("id") in self.pending:
-                    future = self.pending[message["id"]]
+                elif message_id in self.pending:
+                    future = self.pending[message_id]
                     if not future.done():
                         if "error" in message:
                             future.set_exception(RpcError("Codex отклонил запрос"))
                         else:
-                            future.set_result(message.get("result"))
-        except (OSError, ValueError, RpcError) as error:
-            cause = error
+                            future.set_result(message["result"])
+        except (OSError, ValueError, KeyError, TypeError, RpcError) as error:
+            raise RpcError("Канал Codex потерян") from error
         else:
-            cause = RpcError("Канал Codex закрыт")
-        for future in self.pending.values():
-            if not future.done():
-                future.set_exception(RpcError("Канал Codex потерян"))
-        raise RpcError("Канал Codex потерян") from cause
+            raise RpcEOF("Канал Codex закрыт")
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(RpcError("Канал Codex потерян"))

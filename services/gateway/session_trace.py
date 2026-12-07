@@ -27,7 +27,8 @@ RUN_RESERVE_BYTES = 160 * 1024
 MAX_RECORD_BYTES = 4096
 RECENT_SESSION_LIMIT = 16
 MAX_TOOL_BATCH = 256
-TOOL_OPERATIONS = frozenset({"tool_command", "tool_file_change"})
+MAX_MODEL_REQUEST_BATCH = 128
+TOOL_OPERATIONS = frozenset({"tool_command", "tool_file_change", "tool_file_read"})
 OPERATIONS = (
     frozenset(
         {
@@ -41,6 +42,7 @@ OPERATIONS = (
             "sandbox_reserve",
             "harness_start",
             "sandbox_collect",
+            "llm_request",
             "llm_usage",
         }
     )
@@ -247,6 +249,80 @@ class SessionTrace:
                 entries.append(entry)
         return bool(entries) and self._record(entries)
 
+    def record_model_requests(
+        self,
+        session_id: str,
+        *,
+        run_id: str,
+        task_id: str | None = None,
+        requests: object,
+    ) -> bool:
+        if not isinstance(requests, list):
+            return False
+        entries = []
+        for request in requests[:MAX_MODEL_REQUEST_BATCH]:
+            if not isinstance(request, dict):
+                continue
+            number = request.get("request_number")
+            started_at = _timestamp(request.get("started_at"))
+            finished_at = _timestamp(request.get("finished_at"))
+            duration = _duration(request.get("duration_s"))
+            if (
+                type(number) is not int
+                or not 1 <= number <= MAX_MODEL_REQUEST_BATCH
+                or started_at is None
+                or finished_at is None
+                or duration is None
+            ):
+                continue
+            entry = self._entry(
+                session_id,
+                "llm_request",
+                run_id=run_id,
+                task_id=task_id,
+                outcome=request.get("outcome"),
+                started_at=started_at,
+                finished_at=finished_at,
+                duration=duration,
+                tokens=request.get("tokens"),
+            )
+            if entry is not None:
+                entry["request_number"] = number
+                entry["duration_source"] = "proxy_observed"
+                entries.append(entry)
+        return bool(entries) and self._record(entries)
+
+    def record_file_reads(
+        self,
+        session_id: str,
+        *,
+        run_id: str,
+        task_id: str | None = None,
+        reads: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        entries = []
+        for read in reads[:MAX_TOOL_BATCH]:
+            finished_at = _timestamp(read.get("finished_at"))
+            duration = _duration(read.get("duration_s"))
+            if finished_at is None or duration is None:
+                continue
+            entry = self._entry(
+                session_id,
+                "tool_file_read",
+                run_id=run_id,
+                task_id=task_id,
+                outcome=read.get("outcome"),
+                started_at=finished_at - timedelta(seconds=duration),
+                finished_at=finished_at,
+                duration=duration,
+                tokens=None,
+            )
+            if entry is not None:
+                entry["tool_id"] = self._tool_digest(read.get("item_id"))
+                entry["duration_source"] = "harness_observed"
+                entries.append(entry)
+        return bool(entries) and self._record(entries)
+
     @staticmethod
     def _tool_digest(tool_id: str | None) -> str | None:
         if not isinstance(tool_id, str) or not 1 <= len(tool_id) <= 128:
@@ -316,7 +392,7 @@ class SessionTrace:
             "outcome": outcome,
             "duration_s": duration,
             "tokens": _tokens(tokens)
-            if operation in {"llm_usage", "run_result"}
+            if operation in {"llm_request", "llm_usage", "run_result"}
             else None,
         }
 
@@ -337,11 +413,11 @@ class SessionTrace:
         path = self.root / f"{session_id}.jsonl"
         data = b"".join(encode(entry) + b"\n" for entry in entries)
         operation = first["operation"]
-        terminal_key = self._terminal_key(first)
+        dedupe_key = self._dedupe_key(first)
         reserve = self.disk.root / (
             self._reserve_name(session_id, first["run_id"]) + ".reserve"
         )
-        terminal = terminal_key is not None
+        terminal = dedupe_key is not None and operation != "llm_request"
         with self.disk.locked():
             created = not path.exists()
             if created and not self._charge(reserve, len(data), operation, terminal):
@@ -356,10 +432,10 @@ class SessionTrace:
                 already_indexed = session_id in self._results
                 results = (
                     self._results_through(stream, session_id, offset)
-                    if terminal_key
+                    if dedupe_key
                     else None
                 )
-                if results is not None and terminal_key in results:
+                if results is not None and dedupe_key in results:
                     if not already_indexed or needs_directory_sync:
                         self._unsynced.add(session_id)
                         os.fsync(stream.fileno())
@@ -374,8 +450,8 @@ class SessionTrace:
                         stream.truncate(offset)
                         raise OSError("Не записана полная строка JSONL")
                     os.fsync(stream.fileno())
-                    if results is not None and terminal_key is not None:
-                        results.add(terminal_key)
+                    if results is not None and dedupe_key is not None:
+                        results.add(dedupe_key)
                         self._results[session_id] = (offset + len(data), results)
             if needs_directory_sync:
                 sync_directory(self.root)
@@ -387,9 +463,6 @@ class SessionTrace:
         try:
             credit = reserve.open("r+b", buffering=0)
         except FileNotFoundError:
-            # У старых завершённых запусков резерв трейса ещё отсутствовал.
-            if operation == "run_result" and self.disk.used() + size <= self.disk.limit:
-                return True
             self._warn(operation, "Резерв JSONL-трейса недоступен")
             return False
         with credit:
@@ -426,19 +499,18 @@ class SessionTrace:
         return end
 
     @staticmethod
-    def _terminal_key(entry: dict[str, Any]) -> str | None:
+    def _dedupe_key(entry: dict[str, Any]) -> str | None:
         if (
             entry.get("operation") == "session_close"
             and entry.get("outcome") == "success"
         ):
             return "session_close"
         run_id = entry.get("run_id")
-        if (
-            entry.get("operation") == "run_result"
-            and isinstance(run_id, str)
-            and IDENTIFIER.fullmatch(run_id)
-        ):
-            return run_id
+        if isinstance(run_id, str) and IDENTIFIER.fullmatch(run_id):
+            if entry.get("operation") == "run_result":
+                return run_id
+            if entry.get("operation") == "llm_request":
+                return f"llm_requests:{run_id}"
         return None
 
     def _results_through(
@@ -450,10 +522,7 @@ class SessionTrace:
         stream.seek(previous)
         for line in stream:
             entry = json.loads(line)
-            if (
-                isinstance(entry, dict)
-                and (key := self._terminal_key(entry)) is not None
-            ):
+            if isinstance(entry, dict) and (key := self._dedupe_key(entry)) is not None:
                 results.add(key)
         self._results[session_id] = (offset, results)
         if len(self._results) > RECENT_SESSION_LIMIT:

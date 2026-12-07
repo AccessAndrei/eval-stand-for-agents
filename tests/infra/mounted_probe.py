@@ -22,7 +22,7 @@ import aiohttp
 from baf.runner.mounted_batch import _trace_event
 from client.session import ClientError, MountedClient, MountedSession
 from services.sandbox_manager.config import AGENT_UID, OWNER, PREFIX
-from tests.infra.offline_suite import COMPOSE, TOKENS, workspace_driver_prefix
+from tests.infra.offline_suite import FILES, TOKENS, compose, workspace_driver_prefix
 
 MARKER = b"from-client-\xf1\xe1\r\n"
 UPDATED_MARKER = b"client-edited-\x00\xfe\n"
@@ -31,6 +31,7 @@ WRITE_LIMIT = 16_384
 ROUTE_PROMPT = "Прочитай маркер, создай route-proof.txt и ответь."
 HOLD_PROMPT = "Выполни ограниченную по времени проверку heartbeat."
 READ_PROMPT = "Прочитай файл только для чтения и ответь."
+RESUME_PROMPT = "Продолжи в смонтированной папке и сохрани текущее значение heartbeat."
 PYTHON = "/usr/local/bin/python3"
 
 
@@ -99,7 +100,7 @@ def _agent(
 
 
 def _compose(*arguments: str, timeout: int = 20) -> bytes:
-    return _docker(*COMPOSE[1:], *arguments, timeout=timeout).stdout
+    return _docker(*compose(FILES)[1:], *arguments, timeout=timeout).stdout
 
 
 def _python(container: str, source: str, *args: str) -> bytes:
@@ -191,7 +192,15 @@ def _check_isolation(container: str, address: str) -> dict[str, Any]:
     metadata = json.dumps(info)
     environment = _agent(container, "/usr/bin/env").stdout.decode()
     _require(
-        all(token + "=" not in environment for token in (*TOKENS, "MODEL_API_KEY"))
+        all(
+            token + "=" not in environment
+            for token in (
+                *TOKENS,
+                "MODEL_API_KEY",
+                "OPENAI_API_KEY",
+                "OPENROUTER_API_KEY",
+            )
+        )
         and "ci-canary-" not in environment
         and "ci-canary-" not in metadata,
         "server_canary_in_sandbox",
@@ -409,6 +418,92 @@ with open("/work/quota.bin", "xb", buffering=0) as output:
     )
 
 
+def _check_pid_limit(container: str) -> dict[str, int]:
+    proof = _python(
+        container,
+        """
+import errno
+import json
+import subprocess
+from pathlib import Path
+
+cgroup = Path("/sys/fs/cgroup")
+limit = int((cgroup / "pids.max").read_text())
+assert 0 < int((cgroup / "pids.current").read_text()) < limit <= 64
+
+def refused():
+    counters = dict(row.split() for row in (cgroup / "pids.events").read_text().splitlines())
+    return int(counters["max"])
+
+initial_refusals = refused()
+children = []
+try:
+    for _ in range(limit):
+        try:
+            children.append(subprocess.Popen(["/bin/sleep", "8"]))
+        except OSError as error:
+            if error.errno != errno.EAGAIN:
+                raise
+            assert int((cgroup / "pids.current").read_text()) == limit
+            break
+    else:
+        raise RuntimeError("pids controller did not refuse a child")
+    refusals = refused() - initial_refusals
+    assert refusals > 0
+finally:
+    for child in children:
+        child.terminate()
+    for child in children:
+        child.wait(timeout=2)
+
+subprocess.run(["/bin/true"], timeout=2, check=True)
+print(json.dumps({"limit": limit, "refusals": refusals}))
+""",
+    )
+    return json.loads(proof)
+
+
+def _check_tmpfs_capacity(container: str) -> dict[str, int]:
+    proof = _python(
+        container,
+        """
+import errno
+import json
+import os
+import tempfile
+from pathlib import Path
+
+root = "/tmp"
+mounts = [row.split(" - ", 1) for row in Path("/proc/self/mountinfo").read_text().splitlines()]
+assert [end.split()[0] for start, end in mounts if start.split()[4] == root] == ["tmpfs"]
+stats = os.statvfs(root)
+available = stats.f_bavail * stats.f_frsize
+capacity = stats.f_blocks * stats.f_frsize
+assert 0 < available <= capacity <= 8_004_096
+
+data = b"x" * (64 * 1024)
+written = 0
+with tempfile.TemporaryFile(dir=root, buffering=0) as output:
+    for _ in range((available + len(data) - 1) // len(data) + 1):
+        try:
+            written += output.write(data)
+        except OSError as error:
+            if error.errno != errno.ENOSPC:
+                raise
+            break
+    else:
+        raise RuntimeError("tmpfs did not refuse a write")
+    assert written > 0 and os.statvfs(root).f_bavail == 0
+
+assert os.statvfs(root).f_bavail >= stats.f_bavail
+with tempfile.TemporaryFile(dir=root, buffering=0) as output:
+    assert output.write(b"x") == 1
+print(json.dumps({"capacity_bytes": capacity, "written_before_refusal_bytes": written}))
+""",
+    )
+    return json.loads(proof)
+
+
 def _check_boundaries(container: str, folder: Path, other: Path) -> None:
     for path in (
         "/work/.git/config",
@@ -460,6 +555,7 @@ async def _replay(
     ro_result = _terminal(ro_events, other, readonly["run_id"])
     ro.update(stage="verify_result", result=_result_metadata(ro_result))
     ro["events"] = [_trace_event(event) for event in ro_events]
+    ro["terminal_evidence_events"] = _terminal_evidence_events(ro_result)
     _require(
         ro_result["execution_status"] == "success"
         and ro_result["writers_stopped"] is True
@@ -495,6 +591,27 @@ def _terminal(events: list[dict], session: MountedSession, run_id: str) -> dict:
         "terminal_result_identity",
     )
     return results[0]
+
+
+def _terminal_evidence_events(result: dict) -> list[dict[str, str | int]] | None:
+    evidence = result.get("evidence")
+    events = evidence.get("events") if isinstance(evidence, dict) else None
+    if not isinstance(events, list):
+        return None
+    summaries = []
+    for event in events:
+        if (
+            not isinstance(event, dict)
+            or event.get("type") not in ("commandExecution", "fileChange")
+            or event.get("phase") not in ("started", "completed")
+        ):
+            continue
+        summary = {"type": event["type"], "phase": event["phase"]}
+        exit_code = event.get("exit_code")
+        if type(exit_code) is int and -(2**31) <= exit_code < 2**31:
+            summary["exit_code"] = exit_code
+        summaries.append(summary)
+    return summaries
 
 
 def _result_metadata(result: dict) -> dict:
@@ -731,6 +848,71 @@ async def _heartbeat(path: Path) -> None:
                 return
 
 
+async def _verify_timeout_cleanup(
+    session: MountedSession, project: str, container: str
+) -> None:
+    async with asyncio.timeout(45):
+        while (status := await session.status())["state"] != "closed":
+            await asyncio.sleep(0.25)
+    _require(
+        status["cleanup_status"] == "success", "timeout_session_cleanup_unconfirmed"
+    )
+    remaining = await asyncio.to_thread(_resources, project, session.session_id)
+    _require(remaining == ([], []), "timeout_session_resources_left")
+    original = await asyncio.to_thread(
+        _docker, "ps", "-aq", "--no-trunc", "--filter", f"id={container}"
+    )
+    _require(not original.stdout.strip(), "timeout_original_container_left")
+
+
+async def _continue_after_cancel(
+    session: MountedSession,
+    cancelled: dict,
+    folder: Path,
+    frozen_heartbeat: bytes,
+) -> tuple[dict, list[dict]]:
+    _require(
+        cancelled["continuation_ready"]
+        and cancelled["proxy_closed"]
+        and cancelled["harness_released"],
+        "cancel_barriers_unconfirmed",
+    )
+    started = await session.start_run(RESUME_PROMPT, timeout_s=90)
+    run_id = started["run_id"]
+    events = [event async for event in session.events(run_id, timeout=150)]
+    result = _terminal(events, session, run_id)
+    old_evidence, evidence = (
+        cancelled.get("evidence") or {},
+        result.get("evidence") or {},
+    )
+    tokens = result["tokens"]
+    _require(
+        result["execution_status"] == "success"
+        and result["collection_status"] == "complete"
+        and bool(old_evidence.get("thread_id"))
+        and evidence.get("thread_id") == old_evidence["thread_id"]
+        and bool(old_evidence.get("turn_id"))
+        and bool(evidence.get("turn_id"))
+        and evidence["turn_id"] != old_evidence["turn_id"]
+        and type(tokens.get("input")) is int
+        and tokens["input"] > 0
+        and type(tokens.get("output")) is int
+        and tokens["output"] > 0
+        and tokens["actual"] == tokens["input"] + tokens["output"],
+        "resumed_turn_unconfirmed",
+    )
+    _require(
+        (folder / "resume-proof.txt").read_bytes() == frozen_heartbeat
+        and (folder / "heartbeat.txt").read_bytes() == frozen_heartbeat,
+        "resumed_workspace_heartbeat_changed",
+    )
+    _require(
+        (await session.run_status(cancelled["run_id"]))["result"] == cancelled,
+        "cancelled_result_changed",
+    )
+    return result, events
+
+
 async def _fault(
     client: MountedClient,
     folder: Path,
@@ -753,6 +935,15 @@ async def _fault(
         expected = fault
         try:
             if fault == "cancelled":
+                resources = await asyncio.to_thread(
+                    _resources, project, session.session_id
+                )
+                try:
+                    await session.start_run(RESUME_PROMPT, timeout_s=90)
+                except ClientError as error:
+                    _require(error.http_status == 409, "early_second_turn_status")
+                else:
+                    raise ProbeError("second_turn_accepted_early")
                 await session.cancel_run(run_id)
             elif fault == "harness_crash":
                 await asyncio.to_thread(_compose, "kill", "-s", "SIGKILL", "harness")
@@ -780,28 +971,42 @@ async def _fault(
                     timeout=125,
                 )
         _require(result["execution_status"] == expected, f"{fault}_result")
-        if fault in {"timeout", "cancelled"}:
-            _require(result["writers_stopped"] is True, f"{fault}_writers_running")
-            frozen = heartbeat.read_bytes()
-            await asyncio.sleep(0.8)
-            _require(
-                heartbeat.read_bytes() == frozen, f"{fault}_heartbeat_still_running"
-            )
-            # A retained sandbox is valid after cancel. The fixed child command must be gone.
-            containers = await asyncio.to_thread(
-                _sandboxes, project, session.session_id, include_stopped=False
-            )
-            if containers:
-                processes = await asyncio.to_thread(_docker, "top", container)
-                _require(
-                    b"mounted-heartbeat-counter" not in processes.stdout,
-                    f"{fault}_process_left",
-                )
+        observed = report["faults"][fault] = {
+            "execution_status": result["execution_status"],
+            "collection_status": result["collection_status"],
+            "writers_stopped": result["writers_stopped"],
+            "duration_s": result["duration_s"],
+        }
         if fault == "timeout":
             _require(
                 time.monotonic() - started < deadline + 40,
                 "execution_timeout_unbounded",
             )
+        if fault in {"timeout", "cancelled"}:
+            _require(
+                result["collection_status"] == "complete"
+                and result["writers_stopped"] is True,
+                f"{fault}_writers_running",
+            )
+            frozen = heartbeat.read_bytes()
+            await asyncio.sleep(0.8)
+            _require(
+                heartbeat.read_bytes() == frozen, f"{fault}_heartbeat_still_running"
+            )
+        if fault == "timeout":
+            await _verify_timeout_cleanup(session, project, container)
+            observed["process_proof"] = "sandbox_removed_after_automatic_close"
+        if fault == "cancelled":
+            retained = await asyncio.to_thread(
+                _sandboxes, project, session.session_id, include_stopped=False
+            )
+            _require(retained == [container], "cancelled_sandbox_not_retained")
+            processes = await asyncio.to_thread(_docker, "top", container)
+            _require(
+                b"mounted-heartbeat-counter" not in processes.stdout,
+                "cancelled_process_left",
+            )
+            observed["process_proof"] = "retained_sandbox_without_writer"
         if fault == "ssh_disconnect":
             async with asyncio.timeout(45):
                 while not (status := await session.status())["errors"]:
@@ -823,21 +1028,43 @@ async def _fault(
                 _require(error.http_status == 409, "unsafe_session_reuse_status")
             else:
                 raise ProbeError("unsafe_session_reused")
-        report["faults"][fault] = {
-            "execution_status": result["execution_status"],
-            "collection_status": result["collection_status"],
-            "writers_stopped": result["writers_stopped"],
-            "duration_s": result["duration_s"],
-        }
-        if fault == "cancelled" and trace_dir is not None:
-            _save_trace(
-                trace_dir / "cancel.jsonl", events, result, scenario="client_cancel"
+        if fault == "cancelled":
+            if trace_dir is not None:
+                _save_trace(
+                    trace_dir / "cancel.jsonl", events, result, scenario="client_cancel"
+                )
+            resumed, resumed_events = await _continue_after_cancel(
+                session, result, folder, frozen
             )
+            _require(
+                await asyncio.to_thread(_resources, project, session.session_id)
+                == resources,
+                "resumed_workspace_resources_changed",
+            )
+            report["faults"][fault]["continued"] = {
+                "run_id": resumed["run_id"],
+                "trace_id": resumed["trace_id"],
+                "thread_id": resumed["evidence"]["thread_id"],
+                "cancelled_turn_id": result["evidence"]["turn_id"],
+                "resumed_turn_id": resumed["evidence"]["turn_id"],
+                "result": _result_metadata(resumed),
+            }
+            if trace_dir is not None:
+                _save_trace(
+                    trace_dir / "resume.jsonl",
+                    resumed_events,
+                    resumed,
+                    scenario="resume_after_cancel",
+                )
     if fault == "cancelled":
         await asyncio.to_thread(
             _check_persisted_trace, result, HOLD_PROMPT, "/work/heartbeat.txt"
         )
+        await asyncio.to_thread(
+            _check_persisted_trace, resumed, RESUME_PROMPT, "/work/resume-proof.txt"
+        )
         report["checks"].append("cancelled_session_trace")
+        report["checks"].append("continued_after_cancel")
 
 
 async def _verify_session_limit(
@@ -890,6 +1117,16 @@ async def _probe(
                 report["limits"] = {
                     "rw": await asyncio.to_thread(_check_isolation, container, address)
                 }
+                report["stage"] = "pids_limit_refusal"
+                report["limits"]["pids_enforcement"] = await asyncio.to_thread(
+                    _check_pid_limit, container
+                )
+                report["checks"].append("pids_limit_refusal")
+                report["stage"] = "tmpfs_capacity_refusal"
+                report["limits"]["tmpfs_enforcement"] = await asyncio.to_thread(
+                    _check_tmpfs_capacity, container
+                )
+                report["checks"].append("tmpfs_capacity_refusal")
                 report["stage"] = "mount_ro"
                 async with _mounted(client, ro, project, report, mode="ro") as (
                     other,

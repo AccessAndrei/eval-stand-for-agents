@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eval-stand.local/contracts/client-server-v1",
+  "title": "Клиент ↔ Gateway v1",
+  "anyOf": [
+    {"$ref": "mounted-v1#/$defs/session_open"},
+    {"$ref": "mounted-v1#/$defs/session_status"},
+    {"$ref": "mounted-v1#/$defs/session_tunnel"},
+    {"$ref": "mounted-v1#/$defs/session_tunnel_status"},
+    {"$ref": "mounted-v1#/$defs/control_request"},
+    {"$ref": "mounted-v1#/$defs/run_start"},
+    {"$ref": "mounted-v1#/$defs/run_status"},
+    {"$ref": "mounted-v1#/$defs/event"},
+    {"$ref": "mounted-v1#/$defs/history_unavailable"},
+    {
+      "$ref": "mounted-v1#/$defs/gateway_error",
+      "properties": {"error": {"not": {"const": "history_unavailable"}}}
+    }
+  ]
+}

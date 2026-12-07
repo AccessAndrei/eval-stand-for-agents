@@ -4,6 +4,7 @@ import asyncio
 
 from aiohttp import ClientError
 
+from contracts.validation import provider_token_limit
 from services.common.storage import StorageBudgetExceeded
 from services.gateway.clients import Client, RemoteError
 from services.gateway.session_trace import SessionTrace
@@ -46,18 +47,18 @@ class Runtime:
         result["errors"].append({"stage": stage, "code": code, "message": code})
 
     @staticmethod
-    def unknown_tokens(result: dict, reason: str) -> dict:
-        snapshot = result.get("provider_snapshot") or {}
-        mode = snapshot.get("budget_mode", "strict")
-        output = snapshot.get("output_limit", 30000)
+    def unknown_tokens(snapshot: dict, reason: str) -> dict:
+        mode = snapshot["budget_mode"]
+        output = snapshot["output_limit"]
+        limit = provider_token_limit(snapshot)
         return {
-            "limit": 30000,
+            "limit": limit,
             "mode": mode,
             "output_limit": output,
             "over_target": None,
             "actual": None,
             "unknown_reason": reason,
-            "reserved": output if mode == "observed_usage" else 30000,
+            "reserved": (output or 0) if mode == "observed_usage" else limit,
             "input": None,
             "output": None,
             "cached": None,

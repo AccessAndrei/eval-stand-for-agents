@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -11,21 +12,78 @@ import pytest
 from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 
+from services.llm_proxy import mock
 from services.llm_proxy.app import PROXY_KEY, Proxy, create_app
 from services.llm_proxy.budget import BudgetError, Ledger, RunBinding
-from services.llm_proxy.mock import MOCK_KEY, create_mock_app, encode_event
+from services.llm_proxy.mock import (
+    MOCK_KEY,
+    create_mock_app,
+    encode_event,
+    load_recording,
+)
 from services.llm_proxy.profiles import ProfileError, load_profiles, mock_input_tokens
 from services.llm_proxy.stream import SSEObserver
+
+ROUTE_RECORDING = Path(__file__).parent / "infra" / "mock-scripts" / "route.json"
 
 TOKEN = "test-management-token-not-a-secret-000000"
 AUTH = {"Authorization": "Bearer " + TOKEN}
 
 
+@pytest.mark.parametrize(
+    "problem", ["unset", "blank", "missing", "invalid", "unreadable"]
+)
+def test_mock_startup_rejects_missing_or_invalid_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    problem: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["mock"])
+    monkeypatch.delenv("MOCK_SCRIPT_PATH", raising=False)
+    if problem == "blank":
+        monkeypatch.setenv("MOCK_SCRIPT_PATH", "  ")
+    elif problem != "unset":
+        path = tmp_path / "replay.json"
+        monkeypatch.setenv("MOCK_SCRIPT_PATH", str(path))
+        if problem == "invalid":
+            path.write_text('{"version":0,"entries":[]}', encoding="utf-8")
+        if problem == "unreadable":
+
+            def unreadable(_: Path) -> None:
+                raise PermissionError
+
+            monkeypatch.setattr(mock, "load_recording", unreadable)
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("Mock must reject recording configuration before binding")
+
+    monkeypatch.setattr(mock.web, "run_app", forbidden)
+    with pytest.raises(SystemExit) as error:
+        mock.main()
+    assert error.value.code == 2
+    output = capsys.readouterr().err
+    assert "MOCK_SCRIPT_PATH" in output
+    assert "Traceback" not in output
+
+
+def test_mock_startup_uses_chosen_recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["mock"])
+    monkeypatch.setenv("MOCK_SCRIPT_PATH", str(ROUTE_RECORDING))
+    apps: list[web.Application] = []
+
+    def capture(app: web.Application, **kwargs: object) -> None:
+        apps.append(app)
+
+    monkeypatch.setattr(mock.web, "run_app", capture)
+    mock.main()
+    (app,) = apps
+    assert app[MOCK_KEY].script == load_recording(ROUTE_RECORDING)
+
+
 def profiles_file(tmp_path: Path, endpoint: str, output_limit: int = 2048) -> Path:
     profiles = json.loads(Path("config/profiles.json").read_text())
-    for name in ("mock", "mock-alt"):
-        profiles[name]["endpoint"] = endpoint
-        profiles[name]["output_limit"] = output_limit
+    profiles["mock"].update(endpoint=endpoint, output_limit=output_limit)
     path = tmp_path / "profiles.json"
     path.write_text(json.dumps(profiles))
     return path
@@ -33,6 +91,12 @@ def profiles_file(tmp_path: Path, endpoint: str, output_limit: int = 2048) -> Pa
 
 def binding(reference: str) -> RunBinding:
     return RunBinding("a" * 32, sha256(reference.encode()).hexdigest()[:32])
+
+
+def create_ledger(path: Path) -> Ledger:
+    profile = load_profiles(Path("config/profiles.json"))["mock"]
+    snapshot = replace(profile, output_limit=30_000).snapshot()
+    return Ledger.create(path, snapshot, binding(path.stem))
 
 
 async def open_run(
@@ -62,19 +126,21 @@ def test_profile_rejects_usage_without_bound_and_incomplete_configuration() -> N
         {"endpoint": 1},
         {"enabled": "true"},
         {"timeout_s": True},
+        {"timeout_s": 601},
     ):
         with pytest.raises(ProfileError):
             replace(profiles["mock"], **update).compatible()
 
 
 def test_ledger_cumulative_cap_and_unknown_usage_survive_reload(tmp_path: Path) -> None:
-    ledger = Ledger(tmp_path / "ledger.json", "mock")
-    assert ledger.inference_token is None
+    ledger = create_ledger(tmp_path / "ledger.json")
+    assert ledger.inference_token is not None
+    assert ledger.inference_token not in repr(ledger)
     assert "token" not in json.loads(ledger.path.read_text(encoding="utf-8"))
     request_id = ledger.reserve(8000, 2000)
     ledger.settle(request_id, {"input_tokens": 7000, "output_tokens": 1000})
     ledger.reserve(9000, 2000)
-    reloaded = Ledger(tmp_path / "ledger.json", "mock")
+    reloaded = Ledger.load(tmp_path / "ledger.json")
     assert reloaded.tokens() == {
         "limit": 30_000,
         "mode": "strict",
@@ -93,7 +159,7 @@ def test_ledger_cumulative_cap_and_unknown_usage_survive_reload(tmp_path: Path) 
 
 
 def test_provider_cannot_free_reservation_with_false_usage(tmp_path: Path) -> None:
-    ledger = Ledger(tmp_path / "ledger.json", "mock")
+    ledger = create_ledger(tmp_path / "ledger.json")
     request_id = ledger.reserve(10, 10)
     with pytest.raises(BudgetError, match="provider_budget_violation"):
         ledger.settle(request_id, {"input_tokens": 11, "output_tokens": 2})
@@ -120,68 +186,98 @@ def test_sse_utf8_packet_boundaries_and_bounded_events() -> None:
         observer.feed(payload)
 
 
-def test_responses_complete_native_tool_cycle_and_switch_profiles(
+@pytest.mark.parametrize(
+    "ending", [b"\n\n", b"\r\n\r\n", b"\r\r", b"\n\r\n", b"\r\n\n"]
+)
+def test_sse_frame_preserves_unicode_line_separator_with_mixed_line_endings(
+    ending: bytes,
+) -> None:
+    event = {
+        "type": "response.completed",
+        "response": {
+            "output": "one\u2028two",
+            "usage": {"input_tokens": 1, "output_tokens": 2},
+        },
+    }
+    payload = (
+        b"\xef\xbb\xbfdata: " + json.dumps(event, ensure_ascii=False).encode() + ending
+    )
+    observer = SSEObserver()
+    for byte in payload:
+        observer.feed(bytes([byte]))
+    assert observer.usage == {"input_tokens": 1, "output_tokens": 2}
+
+
+def test_sse_chunked_crlf_is_excluded_from_exact_payload_limit() -> None:
+    frame = b'data: {"type":"response.completed"}'
+    observer = SSEObserver(max_event_bytes=len(frame))
+    for chunk in (b": earlier\r\n\r", b"\n" + frame + b"\r", b"\n\r", b"\n"):
+        observer.feed(chunk)
+    assert observer.terminal == "response.completed"
+    assert not observer.buffer
+
+
+def test_responses_complete_native_tool_cycle(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        upstream = create_mock_app()
+        upstream = create_mock_app(load_recording(ROUTE_RECORDING))
         async with TestServer(upstream) as server:
             path = profiles_file(tmp_path, str(server.make_url("")))
             async with TestClient(
                 TestServer(create_app(path, tmp_path / "state", TOKEN))
             ) as client:
-                for index, name in enumerate(("mock", "mock-alt")):
-                    run_id = f"run-{index}"
-                    opened = await open_run(client, name, run_id)
-                    body: dict[str, Any] = {
-                        "model": opened["model"],
-                        "stream": True,
-                        "input": [],
-                    }
-                    headers = {"Authorization": "Bearer " + opened["inference_token"]}
-                    seen = []
-                    for expected in (
-                        "function_call",
-                        "custom_tool_call",
-                        "function_call",
-                        "message",
-                    ):
-                        response = await client.post(
-                            f"/v1/runs/{run_id}/responses",
-                            json=body,
-                            headers=headers,
+                run_id = "run-1"
+                opened = await open_run(client, run_id=run_id)
+                body: dict[str, Any] = {
+                    "model": opened["model"],
+                    "stream": True,
+                    "input": [],
+                }
+                headers = {"Authorization": "Bearer " + opened["inference_token"]}
+                seen = []
+                for expected in (
+                    "function_call",
+                    "custom_tool_call",
+                    "function_call",
+                    "message",
+                ):
+                    response = await client.post(
+                        f"/v1/runs/{run_id}/responses",
+                        json=body,
+                        headers=headers,
+                    )
+                    assert response.status == 200, await response.text()
+                    events = [
+                        json.loads(frame[6:])
+                        for frame in (await response.text()).strip().split("\n\n")
+                    ]
+                    item = events[-1]["response"]["output"][0]
+                    usage = events[-1]["response"]["usage"]
+                    # Codex 0.159.3 требует total_tokens при разборе completed.
+                    assert (
+                        usage["total_tokens"]
+                        == usage["input_tokens"] + usage["output_tokens"]
+                    )
+                    assert item["type"] == expected
+                    seen.append(item["id"])
+                    if expected != "message":
+                        body["input"].extend(
+                            [
+                                item,
+                                {
+                                    "type": expected + "_output",
+                                    "call_id": item["call_id"],
+                                    "output": "реальный результат инструмента в интеграционном тесте",
+                                },
+                            ]
                         )
-                        assert response.status == 200, await response.text()
-                        events = [
-                            json.loads(frame[6:])
-                            for frame in (await response.text()).strip().split("\n\n")
-                        ]
-                        item = events[-1]["response"]["output"][0]
-                        usage = events[-1]["response"]["usage"]
-                        # Codex 0.159.3 требует total_tokens при разборе completed.
-                        assert (
-                            usage["total_tokens"]
-                            == usage["input_tokens"] + usage["output_tokens"]
-                        )
-                        assert item["type"] == expected
-                        seen.append(item["id"])
-                        if expected != "message":
-                            body["input"].extend(
-                                [
-                                    item,
-                                    {
-                                        "type": expected + "_output",
-                                        "call_id": item["call_id"],
-                                        "output": "реальный результат инструмента в интеграционном тесте",
-                                    },
-                                ]
-                            )
-                    assert len(seen) == len(set(seen))
-                    closed = await client.post(f"/v1/runs/{run_id}/close", headers=AUTH)
-                    tokens = (await closed.json())["tokens"]
-                    assert 0 < tokens["actual"] < 30_000
-                    assert tokens["reserved"] == 0
-                assert upstream[MOCK_KEY].calls == 8
+                assert len(seen) == len(set(seen))
+                closed = await client.post(f"/v1/runs/{run_id}/close", headers=AUTH)
+                tokens = (await closed.json())["tokens"]
+                assert 0 < tokens["actual"] < 30_000
+                assert tokens["reserved"] == 0
+                assert upstream[MOCK_KEY].calls == 4
 
     asyncio.run(scenario())
 
@@ -190,7 +286,7 @@ def test_auth_preflight_conflict_idempotency_and_budget_before_upstream(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        upstream = create_mock_app()
+        upstream = create_mock_app(load_recording(ROUTE_RECORDING))
         async with TestServer(upstream) as server:
             path = profiles_file(tmp_path, str(server.make_url("")))
             async with TestClient(
@@ -220,7 +316,7 @@ def test_auth_preflight_conflict_idempotency_and_budget_before_upstream(
                 response = await client.post(
                     "/v1/runs/run-1",
                     headers=AUTH,
-                    json={**binding("run-1").public(), "provider_profile": "mock-alt"},
+                    json={**binding("run-1").public(), "provider_profile": "api"},
                 )
                 assert response.status == 409
                 assert (await client.get("/v1/runs/run-1")).status == 401
@@ -244,7 +340,9 @@ def test_mock_rejects_missing_tool_result_and_enforces_output_limit(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        async with TestClient(TestServer(create_mock_app())) as client:
+        async with TestClient(
+            TestServer(create_mock_app(load_recording(ROUTE_RECORDING)))
+        ) as client:
             body = {
                 "model": "mock-codex",
                 "stream": True,
@@ -271,12 +369,18 @@ def test_mock_rejects_missing_tool_result_and_enforces_output_limit(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("finish", ["missing_usage", "disconnect"])
+@pytest.mark.parametrize(
+    ("finish", "error"),
+    [
+        ("missing_usage", "upstream_usage_unconfirmed"),
+        ("disconnect", "transport_error"),
+    ],
+)
 def test_unknown_usage_is_held_and_transport_never_replayed(
-    tmp_path: Path, finish: str
+    tmp_path: Path, finish: str, error: str
 ) -> None:
     async def scenario() -> None:
-        upstream = create_mock_app()
+        upstream = create_mock_app(load_recording(ROUTE_RECORDING))
         calls = []
 
         async def response(request: web.Request) -> web.StreamResponse:
@@ -316,6 +420,7 @@ def test_unknown_usage_is_held_and_transport_never_replayed(
                 except ClientPayloadError:
                     assert finish == "disconnect"
                 status = await (await client.get("/v1/runs/run-1", headers=AUTH)).json()
+                assert status["error"] == error
                 assert status["tokens"]["actual"] is None
                 assert status["tokens"]["reserved"] == mock_input_tokens(body) + 2048
                 retry = await client.post(
@@ -329,7 +434,9 @@ def test_unknown_usage_is_held_and_transport_never_replayed(
 
 def test_restart_returns_closed_attempt_without_new_reserve(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async with TestServer(create_mock_app()) as upstream:
+        async with TestServer(
+            create_mock_app(load_recording(ROUTE_RECORDING))
+        ) as upstream:
             path = profiles_file(tmp_path, str(upstream.make_url("")))
             state = tmp_path / "state"
             async with TestClient(TestServer(create_app(path, state, TOKEN))) as client:
@@ -348,8 +455,14 @@ def test_profile_snapshot_survives_changed_configuration_after_restart(
 ) -> None:
     async def scenario() -> None:
         async with (
-            TestServer(create_mock_app()) as old_upstream,
-            TestServer(create_mock_app()) as new_upstream,
+            TestServer(
+                create_mock_app(load_recording(ROUTE_RECORDING))
+            ) as old_upstream,
+            TestServer(
+                create_mock_app(
+                    load_recording(ROUTE_RECORDING), models=("mock-codex-reloaded",)
+                )
+            ) as new_upstream,
         ):
             path = profiles_file(tmp_path, str(old_upstream.make_url("")))
             state = tmp_path / "state"
@@ -357,7 +470,7 @@ def test_profile_snapshot_survives_changed_configuration_after_restart(
                 first = await open_run(client)
             changed = json.loads(path.read_text())
             changed["mock"].update(
-                model="mock-codex-alt",
+                model="mock-codex-reloaded",
                 endpoint=str(new_upstream.make_url("")),
                 timeout_s=17,
                 output_limit=1024,
@@ -369,7 +482,7 @@ def test_profile_snapshot_survives_changed_configuration_after_restart(
                 assert previous["model"] == "mock-codex"
                 assert previous["provider_snapshot"] == first["provider_snapshot"]
                 fresh = await open_run(client, run_id="run-2")
-                assert fresh["model"] == "mock-codex-alt"
+                assert fresh["model"] == "mock-codex-reloaded"
                 assert fresh["provider_snapshot"]["endpoint"] == str(
                     new_upstream.make_url("")
                 )
@@ -379,69 +492,18 @@ def test_profile_snapshot_survives_changed_configuration_after_restart(
     asyncio.run(scenario())
 
 
-def test_unbound_ledger_is_inaccessible_but_keeps_reference_occupied(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "legacy.json"
-    old_token = "legacy-plaintext-token"
-    path.write_text(
-        json.dumps(
-            {
-                "profile": "mock",
-                "token": old_token,
-                "input": 7,
-                "output": 5,
-                "cached": 0,
-                "reservations": {},
-                "closed": False,
-                "error": None,
-                "requests": 1,
-            }
-        ),
-        encoding="utf-8",
-    )
-    profiles_path = Path("config/profiles.json")
-    snapshot = load_profiles(profiles_path)["mock"].snapshot()
-    identity = binding("bound")
-    Ledger(tmp_path / "bound.json", "mock", profile_snapshot=snapshot, binding=identity)
-
-    async def scenario() -> None:
-        app = create_app(profiles_path, tmp_path, TOKEN)
-        async with TestClient(TestServer(app)) as client:
-            url = "/v1/runs/legacy"
-            assert (await client.get(url, headers=AUTH)).status == 404
-            assert (await client.post(url + "/close", headers=AUTH)).status == 404
-            inference = await client.post(
-                url + "/responses", headers={"Authorization": "Bearer " + old_token}
-            )
-            assert inference.status == 401
-            reopened = await client.post(
-                url,
-                headers=AUTH,
-                json={**binding("legacy").public(), "provider_profile": "mock"},
-            )
-            assert reopened.status == 409
-            assert await reopened.text() == "run_conflict"
-            assert (await client.get("/health", headers=AUTH)).status == 200
-
-            bound = await client.get("/v1/runs/bound", headers=AUTH)
-            assert bound.status == 200
-            status = await bound.json()
-            assert all(status[key] == value for key, value in identity.public().items())
-            assert status["provider_snapshot"] == snapshot
-            assert status["closed"] is True
-            assert status["error"] == "interrupted"
-
-    asyncio.run(scenario())
-    persisted = json.loads(path.read_text(encoding="utf-8"))
-    assert "token" not in persisted
-    assert "profile_snapshot" not in persisted
-    assert (persisted["input"], persisted["output"]) == (7, 5)
+def test_proxy_refuses_obsolete_ledger_without_rewriting_it(tmp_path: Path) -> None:
+    path = tmp_path / "old.json"
+    old_record = '{"profile":"mock","token":"obsolete-token"}'
+    path.write_text(old_record, encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid_run_binding"):
+        create_app(Path("config/profiles.json"), tmp_path, TOKEN)
+    assert path.read_text(encoding="utf-8") == old_record
 
 
 def test_close_cancels_stream_holds_reserve_and_allows_next_run(tmp_path: Path) -> None:
     async def scenario() -> None:
-        mock = create_mock_app()[MOCK_KEY]
+        mock = create_mock_app(load_recording(ROUTE_RECORDING))[MOCK_KEY]
         started, finish = asyncio.Event(), asyncio.Event()
         calls = []
 
@@ -494,14 +556,21 @@ def test_finished_run_rejected_before_auth_or_upstream(
     tmp_path: Path, closed: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
-        app = create_app(Path("config/profiles.json"), tmp_path / "state", TOKEN)
+        app = create_app(
+            Path("config/profiles.json"),
+            tmp_path / "state",
+            TOKEN,
+            environ={
+                "MODEL_ID": "custom-model",
+                "MODEL_ENDPOINT": "https://provider.test/v1",
+            },
+        )
         proxy = app[PROXY_KEY]
         profile = proxy.profiles["api"]
-        ledger = Ledger(
+        ledger = Ledger.create(
             tmp_path / "state" / "finished.json",
-            "api",
-            profile_snapshot=profile.snapshot(),
-            binding=binding("finished"),
+            profile.snapshot(),
+            binding("finished"),
         )
         grant = ledger.inference_token
         assert grant is not None
@@ -537,11 +606,8 @@ def test_concurrent_requests_cannot_replace_active_upstream_task(
     async def scenario() -> None:
         proxy = Proxy(load_profiles(Path("config/profiles.json")), tmp_path, TOKEN)
         profile = proxy.profiles["mock"]
-        ledger = Ledger(
-            tmp_path / "run.json",
-            "mock",
-            profile_snapshot=profile.snapshot(),
-            binding=binding("run"),
+        ledger = Ledger.create(
+            tmp_path / "run.json", profile.snapshot(), binding("run")
         )
         proxy.ledgers["run"] = ledger
         both_ready, finish = asyncio.Event(), asyncio.Event()
@@ -585,12 +651,12 @@ def test_upstream_rejection_keeps_only_safe_diagnostics(tmp_path: Path) -> None:
 
     async def scenario() -> None:
         proxy = Proxy(load_profiles(Path("config/profiles.json")), tmp_path, TOKEN)
-        ledger = Ledger(tmp_path / "rejected.json", "mock")
+        ledger = create_ledger(tmp_path / "rejected.json")
         content = asyncio.StreamReader()
         content.feed_data(b'{"error":"Unsupported parameter: store; private-sentinel"}')
         content.feed_eof()
         await proxy.record_rejection(
-            SimpleNamespace(status=400, content=content), ledger
+            SimpleNamespace(status=400, content=content), ledger, {}
         )
         assert ledger.data["upstream_failure"] == {
             "http_status": 400,
@@ -605,7 +671,7 @@ def test_valid_sse_is_parsed_without_requiring_provider_media_type(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        mock = create_mock_app()[MOCK_KEY]
+        mock = create_mock_app(load_recording(ROUTE_RECORDING))[MOCK_KEY]
         upstream = web.Application()
         upstream.router.add_get("/budget-capabilities", mock.capabilities)
 

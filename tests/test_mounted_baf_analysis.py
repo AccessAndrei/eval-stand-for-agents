@@ -9,13 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from baf.runner.catalog import CatalogError, load_dataset
+from baf.runner.catalog import CatalogError, load_catalog_command_rules, load_dataset
 from contracts import ContractError
-from contracts.mounted_report import course_model_status, validate_course_model_evidence
-from contracts.tool_evidence import B5_COMMAND_KIND
+from contracts.mounted_report import (
+    course_model_status,
+    validate_course_model_evidence,
+    validate_mounted_report,
+)
 from scripts.analyze_baf import inventory, main, runs_from_report, summarize
 
 DATASET = Path("baf/control.yaml")
+B5_COMMAND_KIND = load_catalog_command_rules(DATASET.parent)["B5.1"].command_kind
 STARTED = "2026-11-20T10:00:00+00:00"
 FINISHED = "2026-11-20T10:01:00+00:00"
 COMMIT = "01fc69f4026735edfdf6789820549727a4867b11"
@@ -99,6 +103,7 @@ def attempt(task_id: str, ordinal: int, *, cleanup_failed: bool) -> dict:
                 "endpoint": "http://mock-provider:8090",
                 "protocol": "responses",
                 "auth": "none",
+                "api_key_env": None,
                 "timeout_s": 15,
                 "output_limit": 1024,
                 "budget_mechanism": "mock-utf8-quarter-v1",
@@ -108,6 +113,7 @@ def attempt(task_id: str, ordinal: int, *, cleanup_failed: bool) -> dict:
             "execution_status": "success",
             "collection_status": "complete",
             "writers_stopped": True,
+            "continuation_ready": not cleanup_failed,
             "evidence_status": "not_required",
             "evidence": None,
             "errors": [],
@@ -164,6 +170,28 @@ def report() -> dict:
             "reason": "Нет подтверждения допуска",
         },
     }
+
+
+def test_siwc_report_preserves_the_configured_limit(report: dict) -> None:
+    report["provider_profile"] = "chatgpt_plan"
+    results = [row["result"] for row in report["tasks"] if row["result"] is not None]
+    for result in results:
+        result["provider_profile"] = "chatgpt_plan"
+        result["provider_snapshot"].update(
+            name="chatgpt_plan",
+            endpoint="https://api.openai.com/v1",
+            auth="siwc",
+            budget_mode="observed_usage",
+            budget_mechanism="observed-usage-v1",
+            output_limit=None,
+            token_limit=50_000,
+        )
+        result["tokens"].update(limit=50_000, mode="observed_usage", output_limit=None)
+    validate_mounted_report(report)
+
+    results[0]["tokens"]["limit"] = 30_000
+    with pytest.raises(ContractError, match="Токенный предел не соответствует"):
+        validate_mounted_report(report)
 
 
 def test_inventory_preserves_canonical_and_execution_prompts() -> None:
@@ -352,8 +380,9 @@ def test_v1_rejects_attempt_after_cleanup_failure(report: dict) -> None:
 
 
 @pytest.mark.parametrize("successful_command", [True, False])
+@pytest.mark.parametrize("harness_attested", [False, True])
 def test_v1_requires_successful_command_for_passing_b5_verdict(
-    report: dict, successful_command: bool
+    report: dict, successful_command: bool, harness_attested: bool
 ) -> None:
     task = load_dataset(DATASET)[-1]
     row = attempt(task.id, 5, cleanup_failed=True)
@@ -381,6 +410,13 @@ def test_v1_requires_successful_command_for_passing_b5_verdict(
         if successful_command
         else [],
     }
+    if harness_attested:
+        result["harness_provenance"] = {
+            "name": "codex",
+            "version": "0.159.3",
+            "commit": "b" * 40,
+        }
+        del result["evidence"]["codex_version"]
     report.update(tasks=[row], evaluated=1, wrong_answers=0, technical_skips=0)
     if successful_command:
         assert runs_from_report(report, (task,))[0]["checker_status"] == "passed"
@@ -392,9 +428,8 @@ def test_v1_requires_successful_command_for_passing_b5_verdict(
         assert runs_from_report(report, (task,))[0]["checker_status"] == "failed"
 
 
-def test_current_analyzer_rejects_historical_v0_report() -> None:
-    path = Path("results/d72a5329d7aa4117bb41aa7995be74c9/report.json")
-    report = json.loads(path.read_text(encoding="utf-8"))
+def test_current_analyzer_rejects_v0_report(report: dict) -> None:
+    report["version"] = "v0"
     with pytest.raises(ContractError, match="схемы отчёта v1"):
         runs_from_report(report, load_dataset(DATASET))
 
@@ -462,7 +497,9 @@ def test_course_eligibility_uses_observed_version_and_comparable_rating(
     attempt_row = report["tasks"][0]
     result = attempt_row["result"]
     result.update(model="requested-model-alias", observed_model=observed_model)
-    result["provider_snapshot"].update(model="requested-model-alias", auth="api_key")
+    result["provider_snapshot"].update(
+        model="requested-model-alias", auth="api_key", api_key_env="MODEL_API_KEY"
+    )
     declared = {
         **COURSE_EVIDENCE,
         "intelligence_index": index,
@@ -491,7 +528,9 @@ def test_course_eligibility_requires_version_and_usage_in_same_live_attempt(
 ) -> None:
     live = attempt("B1.1", 1, cleanup_failed=False)
     live["result"].update(model=MODEL_VERSION)
-    live["result"]["provider_snapshot"].update(model=MODEL_VERSION, auth="api_key")
+    live["result"]["provider_snapshot"].update(
+        model=MODEL_VERSION, auth="api_key", api_key_env="MODEL_API_KEY"
+    )
     rows = [live]
     if observed_in_failed_attempt:
         failed = attempt("B2.1", 2, cleanup_failed=False)
@@ -501,7 +540,7 @@ def test_course_eligibility_requires_version_and_usage_in_same_live_attempt(
             execution_status="provider_error",
         )
         failed["result"]["provider_snapshot"].update(
-            model=MODEL_VERSION, auth="api_key"
+            model=MODEL_VERSION, auth="api_key", api_key_env="MODEL_API_KEY"
         )
         rows.append(failed)
 

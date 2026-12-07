@@ -1,0 +1,7 @@
+{
+  "B5.1": {
+    "command_kind": "b5_median",
+    "command": "/usr/local/bin/python3 -I -S /work/input/stats.py /work/input/data.csv",
+    "cwd": "/work"
+  }
+}

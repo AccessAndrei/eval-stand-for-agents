@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Mapping
+import re
+import time
+from collections.abc import Awaitable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +19,7 @@ from contracts import ContractError
 from contracts.validation import validate_provider_snapshot
 from services.common.http import valid_bearer
 from services.common.storage import atomic_json
-from services.llm_proxy.auth import ProviderAuthError, api_key
+from services.llm_proxy.auth import ProviderAuthError, provider_credential
 from services.llm_proxy.budget import BudgetError, Ledger, RunBinding, run_path
 from services.llm_proxy.profiles import (
     MOCK_BUDGET,
@@ -25,9 +28,60 @@ from services.llm_proxy.profiles import (
     load_profiles,
     mock_input_tokens,
 )
-from services.llm_proxy.stream import SSEObserver
+from services.llm_proxy.stream import SSEObserver, provider_error_code
 
 CLOSE_TIMEOUT = 10
+_PROVIDER_REQUEST_ID = re.compile(r"req_[A-Za-z0-9]{1,64}")
+_SIWC_UNSUPPORTED_FIELDS = {
+    "conversation",
+    "max_tool_calls",
+    "moderation",
+    "prompt",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+}
+_SIWC_OMIT_FIELDS = _SIWC_UNSUPPORTED_FIELDS | {
+    "background",
+    "max_output_tokens",
+    "metadata",
+    "multi_agent",
+    "previous_response_id",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "tools",
+    "user",
+}
+
+
+def _siwc_request(body: dict[str, Any]) -> dict[str, Any]:
+    """Перенести определения локальных инструментов в начало явной истории."""
+    if any(body.get(field) is not None for field in _SIWC_UNSUPPORTED_FIELDS) or any(
+        body.get(field) not in (None, False) for field in ("background", "multi_agent")
+    ):
+        raise ValueError("unsupported_siwc_parameter")
+    tools = body.get("tools", [])
+    if not isinstance(tools, list) or any(
+        not isinstance(tool, dict) or tool.get("type") not in ("function", "custom")
+        for tool in tools
+    ):
+        raise ValueError("unsupported_siwc_tool")
+    history = [
+        {**item, "role": "developer"}
+        if isinstance(item, dict) and item.get("role") == "system"
+        else item
+        for item in body["input"]
+    ]
+    if tools:
+        history.insert(
+            0, {"type": "additional_tools", "role": "developer", "tools": tools}
+        )
+    return {
+        **{key: value for key, value in body.items() if key not in _SIWC_OMIT_FIELDS},
+        "store": False,
+        "input": history,
+    }
 
 
 class Proxy:
@@ -50,17 +104,15 @@ class Proxy:
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         state_dir.chmod(0o700)
         for path in state_dir.glob("*.json"):
-            data = json.loads(path.read_text())
-            ledger = Ledger(path, data["profile"])
+            ledger = Ledger.load(path)
             if not ledger.data["closed"]:
                 ledger.fail("interrupted")
                 ledger.close()
             self._remember(path.stem, ledger)
 
     def _remember(self, reference: str, ledger: Ledger) -> None:
-        if ledger.binding is not None:
-            if self.bindings.setdefault(ledger.binding, reference) != reference:
-                raise ValueError("duplicate_run_binding")
+        if self.bindings.setdefault(ledger.binding, reference) != reference:
+            raise ValueError("duplicate_run_binding")
         self.ledgers[reference] = ledger
 
     def authorize(self, request: web.Request) -> None:
@@ -71,7 +123,7 @@ class Proxy:
         reference = request.match_info["proxy_ref"]
         run_path(self.state_dir, reference)
         ledger = self.ledgers.get(reference)
-        if ledger is None or ledger.binding is None:
+        if ledger is None:
             raise web.HTTPNotFound()
         return ledger
 
@@ -107,9 +159,9 @@ class Proxy:
                 raise ProfileError("token_bound_unverified")
         return profile
 
-    def check_profile(self, profile: Profile) -> None:
+    def check_profile(self, profile: Profile) -> str | None:
         profile.compatible()
-        api_key(profile, self.environ)
+        return provider_credential(profile, self.environ)
 
     async def health(self, request: web.Request) -> web.Response:
         self.authorize(request)
@@ -129,12 +181,11 @@ class Proxy:
         )
 
     def status(self, ledger: Ledger) -> dict[str, Any]:
-        assert ledger.binding is not None
-        snapshot = ledger.data.get("profile_snapshot")
+        snapshot = ledger.data["profile_snapshot"]
         return {
             **ledger.binding.public(),
             "provider_profile": ledger.data["profile"],
-            "model": snapshot["model"] if snapshot else None,
+            "model": snapshot["model"],
             "provider_snapshot": snapshot,
             "observed_model": ledger.data.get("observed_model"),
             "tokens": ledger.tokens(),
@@ -179,9 +230,7 @@ class Proxy:
             ledger = self._existing_run(path, name, binding)
             if ledger is None:
                 try:
-                    ledger = Ledger(
-                        path, name, profile_snapshot=profile.snapshot(), binding=binding
-                    )
+                    ledger = Ledger.create(path, profile.snapshot(), binding)
                 except OSError as error:
                     # После неясного исхода записи только перезапуск сверит журнал.
                     self.storage_failed = True
@@ -222,25 +271,26 @@ class Proxy:
                     task.cancel()
                 async with asyncio.timeout(CLOSE_TIMEOUT):
                     await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        return web.json_response(self.status(ledger))
+        return web.json_response(
+            {
+                **self.status(ledger),
+                "request_trace": ledger.data.get("request_trace", []),
+            }
+        )
 
     async def responses(self, request: web.Request) -> web.StreamResponse:
         reference = request.match_info["proxy_ref"]
         ledger = self.ledgers.get(reference)
-        if ledger is None or ledger.binding is None:
+        if ledger is None:
             raise web.HTTPUnauthorized()
-        if not ledger.matches_v1_grant(request.headers.get("Authorization", "")):
+        if not ledger.matches_grant(request.headers.get("Authorization", "")):
             raise web.HTTPUnauthorized()
         ledger.check_open()
         if reference in self.tasks:
             raise web.HTTPConflict(text="busy")
-        snapshot = ledger.data.get("profile_snapshot")
-        if not snapshot:
-            ledger.fail("profile_snapshot_missing")
-            raise ProfileError("profile_snapshot_missing")
-        profile = Profile(**snapshot)
+        profile = Profile(**ledger.data["profile_snapshot"])
         try:
-            self.check_profile(profile)
+            credential = self.check_profile(profile)
         except ProviderAuthError:
             ledger.fail("auth_error")
             raise
@@ -263,15 +313,24 @@ class Proxy:
                 else "invalid_responses_request"
             )
             raise ValueError("invalid_responses_request")
-        bounded = {**body, "max_output_tokens": profile.output_limit}
+        if profile.auth == "siwc":
+            try:
+                upstream_body = _siwc_request(body)
+            except ValueError:
+                ledger.fail("invalid_responses_request")
+                raise
+        else:
+            upstream_body = {**body, "max_output_tokens": profile.output_limit}
         request_id = (
-            ledger.reserve_observed(profile.output_limit)
+            ledger.reserve_observed()
             if profile.budget_mode == "observed_usage"
-            else ledger.reserve(mock_input_tokens(bounded), profile.output_limit)
+            else ledger.reserve(mock_input_tokens(upstream_body), profile.output_limit)
         )
         self.tasks[reference] = asyncio.current_task()
         try:
-            return await self.forward(request, profile, bounded, ledger, request_id)
+            return await self.forward(
+                request, profile, upstream_body, ledger, request_id, credential
+            )
         finally:
             if self.tasks.get(reference) is asyncio.current_task():
                 self.tasks.pop(reference, None)
@@ -283,25 +342,60 @@ class Proxy:
         body: dict[str, Any],
         ledger: Ledger,
         request_id: str,
+        credential: str | None,
     ) -> web.StreamResponse:
         observer, forwarded, ending = SSEObserver(), 0, bytearray()
         settled = False
         finished = False
+        started = time.monotonic()
+        started_at = datetime.now(UTC)
+        request_number = ledger.data["requests"]
+        request_outcome = "transport_error"
+        request_tokens = None
         downstream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        request_ids = {"client_request_id": request_id} if credential else {}
+
+        def record_request() -> None:
+            ledger.record_request_trace(
+                number=request_number,
+                started_at=started_at,
+                duration_s=time.monotonic() - started,
+                outcome=request_outcome,
+                tokens=request_tokens,
+            )
+
+        async def send_downstream(operation: Awaitable[object]) -> bool:
+            nonlocal request_outcome
+            try:
+                await operation
+            except ConnectionError:
+                if observer.sse_error:
+                    raise
+                request_outcome = "cancelled"
+                ledger.fail(request_outcome)
+                return False
+            return True
+
         try:
             upstream = await self.post_model(
-                profile, body, request.match_info["proxy_ref"]
+                profile, body, request.match_info["proxy_ref"], request_id, credential
             )
             async with upstream:
+                if request_ids:
+                    provider_id = upstream.headers.get("x-request-id", "")
+                    if _PROVIDER_REQUEST_ID.fullmatch(provider_id):
+                        request_ids["provider_request_id"] = provider_id
                 if upstream.status != 200:
-                    await self.record_rejection(upstream, ledger)
-                    ledger.fail(
+                    request_outcome = (
                         "auth_error"
                         if upstream.status in {401, 403}
                         else "provider_error"
                     )
+                    await self.record_rejection(upstream, ledger, request_ids)
+                    ledger.fail(request_outcome)
                     return web.json_response({"error": "provider_error"}, status=502)
-                await downstream.prepare(request)
+                if not await send_downstream(downstream.prepare(request)):
+                    return downstream
                 async for chunk in upstream.content.iter_chunked(16_384):
                     forwarded += len(chunk)
                     if forwarded > 8_388_608:
@@ -309,19 +403,35 @@ class Proxy:
                     observer.feed(chunk)
                     if observer.terminal:
                         ending.extend(chunk)
-                    else:
-                        await downstream.write(chunk)
+                    elif not await send_downstream(downstream.write(chunk)):
+                        return downstream
                 if observer.terminal is None or observer.buffer.strip():
                     raise ValueError("incomplete_response_stream")
+                if (
+                    observer.terminal != "response.completed"
+                    or observer.usage is None
+                    or observer.sse_error
+                ):
+                    ledger.data["upstream_failure"] = {
+                        **request_ids,
+                        **observer.failure_details(),
+                    }
                 if observer.usage is not None:
-                    ledger.settle(request_id, observer.usage)
+                    request_tokens = ledger.settle(request_id, observer.usage)
                     settled = True
-                if profile.auth == "api_key":
+                if credential:
                     ledger.observe_model(observer.model)
-                if observer.usage is None:
-                    ledger.fail("upstream_usage_unconfirmed")
                 if observer.terminal != "response.completed":
                     ledger.fail("provider_error")
+                elif observer.usage is None:
+                    ledger.fail("upstream_usage_unconfirmed")
+                if observer.terminal != "response.completed" or observer.sse_error:
+                    request_outcome = "provider_error"
+                elif not settled:
+                    request_outcome = "unknown"
+                else:
+                    request_outcome = "success"
+                record_request()
                 finished = True
             # Codex может начать следующий запрос сразу после completed;
             # запрос upstream и резерв финализируются до отправки этого события.
@@ -331,32 +441,54 @@ class Proxy:
             return downstream
         except asyncio.CancelledError:
             if not finished:
+                request_outcome = "cancelled"
                 ledger.fail("cancelled")
             raise
-        except ProviderAuthError:
-            ledger.fail("auth_error")
-            return web.json_response({"error": "auth_error"}, status=401)
         except (
             aiohttp.ClientError,
             asyncio.TimeoutError,
             ConnectionError,
             ValueError,
             BudgetError,
-        ):
+        ) as error:
+            deadline_exceeded = isinstance(error, TimeoutError)
+            if deadline_exceeded:
+                request_outcome = "timeout"
+            elif isinstance(error, BudgetError):
+                request_outcome = "provider_error"
             if not finished and not settled:
-                ledger.fail("transport_error")
+                failure = {**request_ids, **observer.failure_details()}
+                if failure:
+                    ledger.data["upstream_failure"] = failure
+                ledger.fail(
+                    "upstream_generation_timeout"
+                    if deadline_exceeded
+                    and downstream.prepared
+                    and observer.terminal is None
+                    and not observer.sse_error
+                    else "transport_error"
+                )
             if not downstream.prepared:
                 return web.json_response({"error": "transport_error"}, status=502)
             # Резерв сохранён; транспорт обрывается без повторного upstream.
             if request.transport is not None:
                 request.transport.close()
             return downstream
+        finally:
+            if not finished:
+                record_request()
 
     async def record_rejection(
-        self, response: aiohttp.ClientResponse, ledger: Ledger
+        self,
+        response: aiohttp.ClientResponse,
+        ledger: Ledger,
+        request_ids: Mapping[str, str],
     ) -> None:
         """Сохранять только статус и известные имена параметров, без текста ответа."""
-        raw = await response.content.read(65_536)
+        try:
+            raw = await response.content.readexactly(65_536)
+        except asyncio.IncompleteReadError as error:
+            raw = error.partial
         text = raw.decode("utf-8", errors="replace").lower()
         parameters = (
             "model",
@@ -376,19 +508,35 @@ class Proxy:
             "safety_identifier",
             "truncation",
         )
-        ledger.data["upstream_failure"] = {
+        failure: dict[str, Any] = {
+            **request_ids,
             "http_status": response.status,
             "mentioned_parameters": [key for key in parameters if key in text],
         }
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError):
+            payload = None
+        detail = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(detail, dict) and (
+            code := provider_error_code(detail.get("code"))
+        ):
+            failure["reason"] = code
+        ledger.data["upstream_failure"] = failure
         ledger.save()
 
     async def post_model(
-        self, profile: Profile, body: dict, run_id: str
+        self,
+        profile: Profile,
+        body: dict[str, Any],
+        run_id: str,
+        request_id: str,
+        credential: str | None,
     ) -> aiohttp.ClientResponse:
         headers = {"X-Eval-Run-Id": run_id}
-        key = api_key(profile, self.environ)
-        if key is not None:
-            headers["Authorization"] = "Bearer " + key
+        if credential is not None:
+            headers["Authorization"] = "Bearer " + credential
+            headers["X-Client-Request-Id"] = request_id
         return await self.session.post(
             profile.endpoint.rstrip("/") + "/responses",
             json=body,

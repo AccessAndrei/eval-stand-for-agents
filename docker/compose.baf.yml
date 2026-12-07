@@ -1,0 +1,11 @@
+# Проверка доказательств команд включается только для оценочных прогонов.
+services:
+  gateway:
+    environment:
+      TOOL_EVIDENCE_RULES_PATH: /app/config/command-evidence.json
+    volumes:
+      - type: bind
+        source: ./baf/command-evidence.json
+        target: /app/config/command-evidence.json
+        read_only: true
+        bind: {create_host_path: false}

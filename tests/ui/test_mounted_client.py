@@ -28,6 +28,7 @@ from asyncssh.sftp import (
 from client import __main__ as headless
 from client import session as mounted
 from client.session import ClientError, MountedClient
+from contracts.mounted import validate_mounted
 from services.workspace_broker.server import Broker
 from services.workspace_broker.server import create_app as create_broker_app
 
@@ -65,11 +66,14 @@ class Gateway:
     async def handle(self, request: web.Request) -> web.Response:
         self.calls.append(f"{request.method} {request.path}")
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
-            return web.json_response({"error": "should-never-be-echoed"}, status=401)
+            return web.json_response(
+                {"version": "v1", "error": "should-never-be-echoed"}, status=401
+            )
         proof = request.headers["X-Session-Proof"]
         assert len(proof) == 64 and int(proof, 16)
         if request.path == "/v1/sessions":
             body = await request.json()
+            assert body["version"] == "v1"
             self.opens.append((proof, body))
             if self.drop_next_open:
                 self.drop_next_open = False
@@ -99,6 +103,11 @@ class Gateway:
                     "execution_status": "cancelled",
                     "collection_status": self.collection_status,
                     "writers_stopped": True,
+                    "continuation_ready": False,
+                    "evidence_status": "not_required",
+                    "errors": [],
+                    "tokens": {},
+                    "provenance": {},
                     "last_seq": 1,
                 }
                 self.stream_released.set()
@@ -108,7 +117,7 @@ class Gateway:
                         **session,
                         "state": "failed",
                         "cleanup_status": "failed",
-                        "errors": [{"code": "cleanup_unconfirmed"}],
+                        "errors": [{"stage": "cleanup", "code": "cleanup_unconfirmed"}],
                     },
                     status=502,
                 )
@@ -119,6 +128,7 @@ class Gateway:
             )
         if path[-1] == "tunnel":
             keys = await request.json()
+            assert keys.pop("version") == "v1"
             self.registrations.append(keys)
             registration = (
                 await self.broker.put(SLOT, {**keys, "mode": self.opens[-1][1]["mode"]})
@@ -132,6 +142,7 @@ class Gateway:
             return web.json_response(
                 {
                     **registration,
+                    "version": "v1",
                     "ssh_port": self.ssh_port,
                 }
             )
@@ -141,7 +152,7 @@ class Gateway:
                     while not self.broker.ready(SLOT):
                         await asyncio.sleep(0.01)
             self.ready = True
-            assert await request.json() == {}
+            assert await request.json() == {"version": "v1"}
             return web.json_response({**session, "state": "pending_mount"})
         if len(path) == 4:
             assert self.ready
@@ -153,7 +164,7 @@ class Gateway:
                 {**run, "run_id": body["run_id"], "state": "running"}
             )
         if path[-1] == "cancel":
-            assert await request.json() == {}
+            assert await request.json() == {"version": "v1"}
             self.cancellations.append(path[-2])
             return web.json_response({**run, "run_id": path[-2], "state": "running"})
         if path[-1] == "events":
@@ -165,6 +176,7 @@ class Gateway:
             if self.history_unavailable:
                 return web.json_response(
                     {
+                        "version": "v1",
                         "error": "history_unavailable",
                         "earliest_seq": 2,
                         "run_status": {**run, "run_id": path[-2], "state": "running"},
@@ -193,6 +205,7 @@ class Gateway:
                         else "success",
                         "collection_status": self.collection_status,
                         "writers_stopped": True,
+                        "continuation_ready": True,
                         "evidence_status": "not_required",
                         "errors": [],
                         "tokens": {},
@@ -205,7 +218,9 @@ class Gateway:
                 replay = replay[:1]
                 self.drop_stream = False
             text = "".join(
-                json.dumps(event) + "\n" for event in replay if event["seq"] > cursor
+                json.dumps({"version": "v1", **event}) + "\n"
+                for event in replay
+                if event["seq"] > cursor
             )
             if partial:
                 text += '{"seq": 2'
@@ -232,6 +247,7 @@ def patch_export(
     folder: Path,
     mode: str = "rw",
     partial_write: bool = False,
+    ssh_host: str = "127.0.0.1",
 ) -> None:
     class Connection:
         def close(self) -> None:
@@ -251,7 +267,7 @@ def patch_export(
         async def connect(
             self, host: str, port: int, key: asyncssh.SSHKey, *, timeout: float
         ) -> Connection:
-            assert (host, port) == ("127.0.0.1", gateway.ssh_port)
+            assert (host, port) == (ssh_host, gateway.ssh_port)
             assert public_key(key) == gateway.export_key
             assert timeout > 0
             assert gateway.registrations[-1] == {
@@ -289,6 +305,7 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
             assert (await session.mount())["state"] == "ready"
             assert gateway.opens[0] == gateway.opens[1]
             assert gateway.opens[0][1] == {
+                "version": "v1",
                 "session_id": session.session_id,
                 "profile": "mock",
                 "mode": "rw",
@@ -322,12 +339,33 @@ def test_mount_run_reconnect_and_close_share_the_same_session(
             assert gateway.cursors == [0, 1]
             assert gateway.turns == [
                 {
+                    "version": "v1",
                     "run_id": RUN,
                     "prompt": "обработай файл",
                     "timeout_s": 5,
                     "task_id": "B5.1",
                 }
             ]
+
+            gateway.terminal = {
+                "version": "v0",
+                "session_id": session.session_id,
+                "run_id": RUN,
+                "execution_status": "success",
+                "collection_status": "complete",
+                "writers_stopped": True,
+                "continuation_ready": True,
+                "evidence_status": "not_required",
+                "errors": [],
+                "tokens": {},
+                "provenance": {},
+            }
+            with pytest.raises(ClientError, match="invalid_run_response"):
+                await session.run_status(RUN)
+            gateway.terminal.update(version="v1", run_id="f" * 32)
+            with pytest.raises(ClientError, match="invalid_run_response"):
+                await session.run_status(RUN)
+            gateway.terminal = None
 
             gateway.collection_status = "invalid"
             with pytest.raises(ClientError, match="invalid_event"):
@@ -365,13 +403,145 @@ def test_wrong_token_fails_before_tunnel_registration(tmp_path: Path) -> None:
             with pytest.raises(
                 ClientError, match="authorization: unauthorized"
             ) as error:
-                await client.open_session(tmp_path, profile="mock")
+                await client.session(tmp_path, profile="mock").mount()
             assert error.value.http_status == 401
             assert "should-never-be-echoed" not in str(error.value)
 
     asyncio.run(scenario())
     assert calls == ["POST /v1/sessions"]
     assert gateway.registrations == []
+
+
+def test_headless_accepts_explicit_turn_timeout() -> None:
+    arguments = headless._arguments().parse_args(
+        [
+            "--gateway",
+            "http://127.0.0.1:8080",
+            "--directory",
+            ".",
+            "--profile",
+            "mock",
+            "--prompt",
+            "Prompt",
+            "--timeout-s",
+            "75",
+        ]
+    )
+    assert arguments.timeout_s == 75
+
+
+def test_headless_connects_to_separate_ssh_broker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    gateway = Gateway(calls)
+    patch_export(
+        monkeypatch, calls, gateway, folder=tmp_path, ssh_host="broker.example"
+    )
+
+    async def scenario() -> None:
+        async with TestServer(gateway.app) as server:
+            arguments = headless._arguments().parse_args(
+                [
+                    "--gateway",
+                    str(server.make_url("/")),
+                    "--directory",
+                    str(tmp_path),
+                    "--profile",
+                    "mock",
+                    "--prompt",
+                    "Prompt",
+                    "--ssh-host",
+                    "broker.example",
+                ]
+            )
+            async with asyncio.timeout(4):
+                assert await headless._main(arguments, TOKEN) == 0
+
+    asyncio.run(scenario())
+    assert "ssh_ready" in calls
+
+
+@pytest.mark.parametrize("host", ["", "bad host", "user@host", "host/path"])
+def test_invalid_ssh_broker_address_is_rejected(host: str) -> None:
+    with pytest.raises(ValueError, match="Недопустимый адрес SSH-брокера"):
+        MountedClient("http://gateway.example", TOKEN, ssh_host=host)
+
+
+def test_open_session_mounts_before_returning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    gateway = Gateway(calls)
+    patch_export(monkeypatch, calls, gateway, folder=tmp_path)
+
+    async def scenario() -> None:
+        async with (
+            TestServer(gateway.app) as server,
+            MountedClient(str(server.make_url("/")), TOKEN) as client,
+        ):
+            session = await client.open_session(tmp_path, profile="mock")
+            assert gateway.ready
+            assert (await session.status())["state"] == "ready"
+            assert (await session.close()).ok
+
+    asyncio.run(scenario())
+    assert "ssh_ready" in calls
+    assert "export_drain" in calls
+
+
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_open_session_cleans_up_after_mount_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fail_cleanup: bool
+) -> None:
+    calls: list[str] = []
+    gateway = Gateway(calls)
+    gateway.drop_next_open = True
+    gateway.fail_cleanup = fail_cleanup
+    patch_export(monkeypatch, calls, gateway, folder=tmp_path)
+
+    async def scenario() -> None:
+        async with (
+            TestServer(gateway.app) as server,
+            MountedClient(str(server.make_url("/")), TOKEN) as client,
+        ):
+            with pytest.raises(ClientError, match="gateway_transport_error") as error:
+                await client.open_session(tmp_path, profile="mock")
+            notes = getattr(error.value, "__notes__", [])
+            assert bool(notes) is fail_cleanup
+            assert not client._sessions
+
+    asyncio.run(scenario())
+    assert any(call.startswith("DELETE /v1/sessions/") for call in calls)
+    assert "export_drain" in calls
+
+
+def test_open_session_cleans_up_after_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    gateway = Gateway(calls)
+    patch_export(monkeypatch, calls, gateway, folder=tmp_path)
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+
+        async def pending_mount(_session: mounted.MountedSession) -> dict[str, Any]:
+            started.set()
+            await asyncio.Event().wait()
+            return {}
+
+        monkeypatch.setattr(mounted.MountedSession, "mount", pending_mount)
+        async with MountedClient("http://gateway.example", TOKEN) as client:
+            task = asyncio.create_task(client.open_session(tmp_path, profile="mock"))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not client._sessions
+
+    asyncio.run(scenario())
+    assert "export_drain" in calls
 
 
 @pytest.mark.parametrize(
@@ -426,6 +596,8 @@ def test_headless_reports_run_outcome_collection_and_session_cleanup(
         expected_events[1:1] = ["message", "tool"]
     assert [event["type"] for event in printed] == expected_events
     assert len(gateway.turns) == 1
+    assert gateway.turns[0]["timeout_s"] == 180
+    validate_mounted("event", printed[-2])
     recorded = printed[-2]["result"]
     assert recorded["run_id"] == gateway.turns[0]["run_id"]
     assert recorded["execution_status"] == ("cancelled" if interrupt else "success")
@@ -476,8 +648,10 @@ def test_reverse_broker_relays_sftp_only_with_registered_key(
             MountedClient(str(server.make_url("/")), TOKEN, timeout=5) as client,
         ):
             if handshake == "wrong_key":
+                session = client.session(work, profile="mock")
                 with pytest.raises(ClientError, match="ssh_tunnel_failed"):
-                    await client.open_session(work, profile="mock")
+                    await session.mount()
+                assert (await session.close()).ok
                 assert not any(call.endswith("/mount") for call in gateway.calls)
                 assert (
                     len([call for call in gateway.calls if call.startswith("DELETE")])
@@ -571,7 +745,8 @@ def test_failed_server_cleanup_does_not_hide_local_export_revocation(
             TestServer(gateway.app) as server,
             MountedClient(str(server.make_url("/")), TOKEN) as client,
         ):
-            session = await client.open_session(tmp_path, profile="mock", mode="ro")
+            session = client.session(tmp_path, profile="mock", mode="ro")
+            await session.mount()
             assert gateway.opens[0][1]["mode"] == "ro"
             gateway.fail_cleanup = True
             report = await session.close()

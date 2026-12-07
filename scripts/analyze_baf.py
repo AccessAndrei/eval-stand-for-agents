@@ -13,7 +13,7 @@ from typing import Any
 import yaml
 
 from baf.runner.catalog import Task, load_dataset
-from baf.runner.evidence import mounted_b5_evidence, validate_evidence
+from baf.runner.evidence import mounted_command_evidence, validate_command_evidence
 from baf.runner.mounted_batch import CONTINUE_EXECUTION
 from contracts.mounted_report import validate_mounted_report
 from contracts.validation import ContractError
@@ -80,11 +80,13 @@ def _check_mounted_verdict(task: Task, entry: Row, result: Row) -> None:
         return
     if result["execution_status"] not in CONTINUE_EXECUTION:
         raise ContractError("Проверка указана при инфраструктурном исходе")
-    if task.evidence_required:
+    rule = task.command_evidence_rule
+    if rule is not None:
         if entry["evidence_status"] != "complete":
             raise ContractError("Проверка задачи требует полного доказательства")
-        proof = validate_evidence(
-            mounted_b5_evidence(result, task.input_manifest),
+        proof = validate_command_evidence(
+            mounted_command_evidence(result, task.input_manifest, rule, archived=True),
+            rule,
             run_id=entry["run_id"],
             input_manifest=task.input_manifest,
         )
