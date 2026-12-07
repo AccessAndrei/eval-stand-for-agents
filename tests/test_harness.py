@@ -5,13 +5,64 @@ import shlex
 import sys
 import tomllib
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from contracts.tool_evidence import B5_COMMAND, B5_COMMAND_KIND, B5_CWD
+from contracts.tool_evidence import CommandEvidenceRule
 from services.harness.adapter import Adapter
-from services.harness.rpc import RpcError
+from services.harness.rpc import Rpc, RpcError
 from services.harness.settings import bind_recovery_owner, configure
+
+COMMAND_RULE = CommandEvidenceRule(
+    "checked_command", "/usr/local/bin/python3 -I /work/check_output.py", "/work"
+)
+
+
+def test_rpc_deadline_covers_backpressured_send() -> None:
+    async def scenario() -> None:
+        writer = Mock(spec=asyncio.StreamWriter)
+        rpc = Rpc(asyncio.StreamReader(), writer, AsyncMock())
+        pending: list[asyncio.Future] = []
+
+        async def stalled_drain() -> None:
+            pending.extend(rpc.pending.values())
+            await asyncio.Event().wait()
+
+        writer.drain.side_effect = stalled_drain
+
+        async def expect_rpc_timeout() -> None:
+            with pytest.raises(TimeoutError):
+                await rpc.call("initialize", {}, timeout=0.01)
+
+        await asyncio.wait_for(expect_rpc_timeout(), timeout=1)
+        assert len(pending) == 1 and pending[0].cancelled()
+        assert rpc.pending == {}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("malformed", [b"[]\n", b'{"id":[1]}\n', b'{"id":1}\n'])
+def test_malformed_rpc_frame_fails_pending_request(malformed: bytes) -> None:
+    async def scenario() -> None:
+        reader = asyncio.StreamReader()
+        writer = Mock(spec=asyncio.StreamWriter)
+        written = asyncio.Event()
+
+        async def drain() -> None:
+            written.set()
+
+        writer.drain.side_effect = drain
+        rpc = Rpc(reader, writer, AsyncMock())
+        pending = asyncio.create_task(rpc.call("initialize", {}))
+        await written.wait()
+        reader.feed_data(malformed)
+        with pytest.raises(RpcError):
+            await rpc.read()
+        with pytest.raises(RpcError):
+            await asyncio.wait_for(pending, 0.1)
+
+    asyncio.run(scenario())
 
 
 def test_settings_exclude_personal_and_local_environment(tmp_path: Path) -> None:
@@ -36,6 +87,12 @@ def test_settings_exclude_personal_and_local_environment(tmp_path: Path) -> None
         "inherit": "none",
         "set": {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent"},
     }
+    assert config["web_search"] == "disabled"
+    assert all(
+        config["features"][feature] is False
+        for feature in ("goals", "apps", "plugins", "skill_mcp_dependency_install")
+    )
+    assert config["tools"]["experimental_request_user_input"] == {"enabled": False}
     assert "MANAGER_TOKEN" not in env
     assert "inference-test" not in json.dumps(config)
     assert (home / "config.toml").stat().st_mode & 0o777 == 0o600
@@ -46,6 +103,8 @@ def test_settings_exclude_personal_and_local_environment(tmp_path: Path) -> None
     assert relay["CODEX_HOME"] == str(home)
     assert relay["EVAL_STAND_ATTEMPT_OWNER"] == "a" * 64
     assert (home / "environments.toml").stat().st_mode & 0o777 == 0o600
+    config = tomllib.loads((home / "config.toml").read_text())
+    assert config["model_providers"]["stand"]["stream_idle_timeout_ms"] == 610_000
 
 
 def test_spawn_failure_releases_empty_slot(tmp_path: Path) -> None:
@@ -56,19 +115,16 @@ def test_spawn_failure_releases_empty_slot(tmp_path: Path) -> None:
     assert result["evidence_complete"] is False
 
 
-def test_cancel_during_version_check_never_starts_app_server(
+def test_cancel_before_attempt_never_starts_app_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter = Adapter()
-
-    async def version(env: dict) -> None:
-        await adapter.cancel()
+    asyncio.run(adapter.cancel())
 
     async def forbidden_spawn(*args, **kwargs) -> None:
         raise AssertionError("app-server started after cancellation")
 
-    monkeypatch.setattr(adapter, "check_version", version)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
     result = asyncio.run(adapter.run("task", "mock-codex", tmp_path, {}, 10))
     assert result["execution_status"] == "cancelled"
@@ -100,14 +156,11 @@ def test_cancel_before_resumed_turn_preserves_committed_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     adapter = Adapter(resume_thread_id="thread-a")
-
-    async def version(env: dict) -> None:
-        await adapter.cancel()
+    asyncio.run(adapter.cancel())
 
     async def forbidden_spawn(*args, **kwargs) -> None:
         raise AssertionError("app-server started after cancellation")
 
-    monkeypatch.setattr(adapter, "check_version", version)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
     result = asyncio.run(adapter.run("next", "mock", tmp_path, {}, 10))
     assert result["thread_id"] == "thread-a"
@@ -137,7 +190,18 @@ def native_completion(thread: str, turn: str, status: str) -> dict:
     }
 
 
-def test_resume_keeps_only_current_turn_events_before_and_after_ack() -> None:
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [
+        ("mock", "medium"),
+        ("deepseek/deepseek-v4.1-flash-1017", "max"),
+        ("gpt-6.1-terra", "max"),
+        ("gpt-6-luna", "max"),
+    ],
+)
+def test_resume_keeps_only_current_turn_events_before_and_after_ack(
+    model: str, effort: str
+) -> None:
     adapter = Adapter(resume_thread_id="thread-a")
     requests: list[tuple[str, dict]] = []
 
@@ -160,7 +224,7 @@ def test_resume_keeps_only_current_turn_events_before_and_after_ack() -> None:
 
     async def scenario() -> None:
         adapter.rpc = Rpc()
-        await adapter._initialize("resume", "mock")
+        await adapter._initialize("resume", model)
         assert not adapter.finished.is_set()
         await adapter.on_event(native_completion("thread-a", "turn-a", "failed"))
         await adapter.on_event(native_message("thread-other", "turn-b", "foreign"))
@@ -169,11 +233,12 @@ def test_resume_keeps_only_current_turn_events_before_and_after_ack() -> None:
         await adapter.on_event(native_message("thread-a", "turn-b", "after-terminal"))
 
     asyncio.run(scenario())
+    assert dict(requests)["turn/start"]["effort"] == effort
     assert requests[1] == (
         "thread/resume",
         {
             "threadId": "thread-a",
-            "model": "mock",
+            "model": model,
             "modelProvider": "stand",
             "approvalPolicy": "never",
             "cwd": "/work",
@@ -214,10 +279,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-
-if sys.argv[1:] == ["--version"]:
-    print("codex-cli 0.159.3")
-    raise SystemExit
 
 assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
 child = subprocess.Popen(
@@ -436,7 +497,6 @@ def test_mounted_adapter_preserves_structural_evidence_and_separate_message() ->
         }
         await adapter.on_event(message)
         await adapter.on_event(message)
-        adapter.record_diagnostic()
 
     asyncio.run(scenario())
     snapshot = adapter.snapshot()
@@ -459,33 +519,48 @@ def test_mounted_adapter_preserves_structural_evidence_and_separate_message() ->
 
 
 @pytest.mark.parametrize(
-    ("command", "cwd", "source", "matches"),
+    ("command", "cwd", "source", "configured", "matches"),
     [
-        (B5_COMMAND, B5_CWD, "agent", True),
+        (COMMAND_RULE.command, COMMAND_RULE.cwd, "agent", True, True),
         (
-            shlex.join(["/usr/bin/bash", "-lc", B5_COMMAND]),
-            B5_CWD,
+            shlex.join(["/usr/bin/bash", "-lc", COMMAND_RULE.command]),
+            COMMAND_RULE.cwd,
             "unifiedExecStartup",
+            True,
             True,
         ),
         (
-            shlex.join(["/usr/bin/bash", "-lc", B5_COMMAND + "; echo 11"]),
-            B5_CWD,
+            shlex.join(["/usr/bin/bash", "-lc", COMMAND_RULE.command + "; echo 11"]),
+            COMMAND_RULE.cwd,
             "agent",
+            True,
             False,
         ),
-        (shlex.join(["/bin/bash", "-lc", B5_COMMAND]), B5_CWD, "agent", False),
-        (B5_COMMAND.replace(" -I", "\n-I"), B5_CWD, "agent", False),
-        (B5_COMMAND + "'", B5_CWD, "agent", False),
-        (B5_COMMAND, "/work/subdir", "agent", False),
-        (B5_COMMAND, B5_CWD, "userShell", False),
-        (B5_COMMAND, B5_CWD, "private-source-text", False),
+        (
+            shlex.join(["/bin/bash", "-lc", COMMAND_RULE.command]),
+            COMMAND_RULE.cwd,
+            "agent",
+            True,
+            False,
+        ),
+        (
+            COMMAND_RULE.command.replace(" -I", "\n-I"),
+            COMMAND_RULE.cwd,
+            "agent",
+            True,
+            False,
+        ),
+        (COMMAND_RULE.command + "'", COMMAND_RULE.cwd, "agent", True, False),
+        (COMMAND_RULE.command, "/work/subdir", "agent", True, False),
+        (COMMAND_RULE.command, COMMAND_RULE.cwd, "userShell", True, False),
+        (COMMAND_RULE.command, COMMAND_RULE.cwd, "private-source-text", True, False),
+        (COMMAND_RULE.command, COMMAND_RULE.cwd, "agent", False, False),
     ],
 )
-def test_mounted_b5_marker_follows_exact_native_invocation(
-    command: str, cwd: str, source: str, matches: bool
+def test_configured_marker_follows_exact_native_invocation(
+    command: str, cwd: str, source: str, configured: bool, matches: bool
 ) -> None:
-    adapter = Adapter()
+    adapter = Adapter(command_evidence_rule=COMMAND_RULE if configured else None)
     adapter.thread_id, adapter.turn_id = "thread-1", "turn-1"
 
     async def scenario() -> None:
@@ -516,24 +591,34 @@ def test_mounted_b5_marker_follows_exact_native_invocation(
         assert "command" not in event and "cwd" not in event
         if matches:
             assert (
-                event["command_kind"] == B5_COMMAND_KIND and event["source"] == source
+                event["command_kind"] == COMMAND_RULE.command_kind
+                and event["source"] == source
             )
         else:
             assert "command_kind" not in event and "source" not in event
     assert "exit_code" not in first and second["exit_code"] == 7
     snapshot = json.dumps(adapter.snapshot())
-    assert "stats.py" not in snapshot
+    assert "check_output.py" not in snapshot
     assert (
         "private-source-text" not in snapshot and "private-output-text" not in snapshot
     )
 
 
 @pytest.mark.parametrize(
-    "model", ["mock-codex", "mock-codex-alt", "arbitrary-provider-model"]
+    ("model", "effort"),
+    [
+        ("mock-codex", "medium"),
+        ("mock-codex-alt", "medium"),
+        ("arbitrary-provider-model", "medium"),
+        ("deepseek/deepseek-v4.1-flash-1017", "max"),
+        ("gpt-6.1-terra", "max"),
+        ("gpt-6-luna", "max"),
+    ],
 )
 def test_catalog_keeps_requested_slug_and_direct_native_tools(
     tmp_path: Path,
     model: str,
+    effort: str,
 ) -> None:
     home = tmp_path / "mock"
     configure(
@@ -549,9 +634,15 @@ def test_catalog_keeps_requested_slug_and_direct_native_tools(
         model=model,
     )
     catalog = json.loads((home / "models.json").read_text())["models"]
+    settings = tomllib.loads((home / "config.toml").read_text())
+    assert settings["model_reasoning_effort"] == effort
     assert [item["slug"] for item in catalog] == [model]
     assert catalog[0]["tool_mode"] == "direct"
     assert catalog[0]["use_responses_lite"] is False
     assert catalog[0]["node_repl_disabled"] is True
     assert catalog[0]["apply_patch_tool_type"] == "freeform"
     assert catalog[0]["shell_type"] == "unified_exec"
+    assert catalog[0]["default_reasoning_level"] == effort
+    assert [level["effort"] for level in catalog[0]["supported_reasoning_levels"]] == [
+        effort
+    ]

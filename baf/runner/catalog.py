@@ -8,8 +8,8 @@ from typing import Any
 import yaml
 
 from contracts import ContractError
-from contracts.mounted import validate_mounted
-from contracts.tool_evidence import B5_COMMAND, B5_CWD, B5_SOURCES
+from contracts.mounted import VERSION, validate_mounted
+from contracts.tool_evidence import CommandEvidenceRule, load_command_evidence_rules
 from contracts.validation import validate_task_id
 
 from .mounted_files import (
@@ -21,6 +21,8 @@ from .mounted_files import (
 
 MAX_FIXTURE_BYTES = 1_000_000
 MAX_FIXTURE_FILES = MAX_WORKTREE_FILES
+COMMAND_EVIDENCE_FILE = "command-evidence.json"
+PROTECTED_PATH = "input"
 
 
 @dataclass(frozen=True)
@@ -39,13 +41,17 @@ class Task:
     messages: tuple[str, ...]
     timeout_s: int
     fixture_files: tuple[FixtureFile, ...]
-    evidence_required: bool = False
+    command_evidence_rule: CommandEvidenceRule | None = None
     fixture_directories: tuple[str, ...] = ()
     answer_file: str = ""
 
     @property
     def checker_path(self) -> Path:
         return self.directory / "check.py"
+
+    @property
+    def evidence_required(self) -> bool:
+        return self.command_evidence_rule is not None
 
     @property
     def input_manifest(self) -> dict[str, str]:
@@ -152,33 +158,36 @@ def _fixture(
     )
 
 
-def _validate_evidence(data: dict, task_id: str) -> bool:
+def load_catalog_command_rules(root: Path) -> dict[str, CommandEvidenceRule]:
+    try:
+        return load_command_evidence_rules(_contained_path(root, COMMAND_EVIDENCE_FILE))
+    except (ContractError, OSError, ValueError) as error:
+        raise CatalogError(
+            "Не удалось прочитать правила доказательства команд"
+        ) from error
+
+
+def _validate_evidence(
+    data: dict, files: tuple[FixtureFile, ...], rule: CommandEvidenceRule | None
+) -> None:
     evidence = data.get("evidence")
-    if task_id != "B5.1":
-        if evidence is not None or data.get("read_only_files"):
+    protected_root = tuple(
+        file for file in files if file.path.startswith(PROTECTED_PATH + "/")
+    )
+    protected = tuple(file for file in files if file.read_only)
+    if rule is None:
+        if evidence is not None or protected:
             raise CatalogError("Неожиданный контракт доказательства")
-        return False
-    expected = {
-        "version": "v0",
-        "codex_version": "0.159.3",
-        "native_item_type": "commandExecution",
-        "cwd": B5_CWD,
-        "command": B5_COMMAND,
-        "interpreter": "/usr/local/bin/python3",
-        "native_shell_argv": ["/usr/bin/bash", "-lc"],
-        "allowed_sources": list(B5_SOURCES),
-        "required_events": ["started", "completed"],
-        "required_ids": ["run_id", "thread_id", "turn_id", "item_id"],
-    }
-    if evidence != expected or set(data.get("read_only_files", [])) != {
-        "input/stats.py",
-        "input/data.csv",
-    }:
-        raise CatalogError("Контракт доказательства B5.1 не соответствует v0")
-    return True
+    elif evidence != "commandExecution" or not protected or protected != protected_root:
+        raise CatalogError("Доказательство команды требует защищённых файлов в input/")
 
 
-def _load_task(root: Path, task_id: str, relative_directory: object) -> Task:
+def _load_task(
+    root: Path,
+    task_id: str,
+    relative_directory: object,
+    rule: CommandEvidenceRule | None,
+) -> Task:
     directory = _contained_path(root, relative_directory)
     data = _load_yaml(_contained_path(directory, "task.yaml"))
     baf = data.get("baf")
@@ -202,6 +211,12 @@ def _load_task(root: Path, task_id: str, relative_directory: object) -> Task:
         raise CatalogError("У задачи отсутствует доверенный check.py")
     answer_file = _relative_path(data.get("answer_file"))
     fixture_files, fixture_directories = _fixture(directory, data)
+    _validate_evidence(data, fixture_files, rule)
+    if rule is not None:
+        messages = [
+            message.replace("{cwd}", rule.cwd).replace("{command}", rule.command)
+            for message in messages
+        ]
     return Task(
         id=task_id,
         baf=baf,
@@ -209,7 +224,7 @@ def _load_task(root: Path, task_id: str, relative_directory: object) -> Task:
         messages=tuple(messages),
         timeout_s=timeout,
         fixture_files=fixture_files,
-        evidence_required=_validate_evidence(data, task_id),
+        command_evidence_rule=rule,
         fixture_directories=fixture_directories,
         answer_file=answer_file,
     )
@@ -224,7 +239,9 @@ def validate_mounted_task(task: Task, *, check_answer_path: bool) -> None:
                 f"Задача {task.id} задаёт недоступный путь ответа"
             ) from error
     try:
-        validate_mounted("run_start", task.mounted_request("0" * 32))
+        validate_mounted(
+            "run_start", {"version": VERSION, **task.mounted_request("0" * 32)}
+        )
     except ContractError as error:
         raise CatalogError(
             f"Задача {task.id} не соответствует схеме запуска v1"
@@ -252,8 +269,10 @@ def load_dataset(path: Path) -> tuple[Task, ...]:
         if task_id in directories:
             raise CatalogError("Идентификаторы задач в датасете повторяются")
         directories[task_id] = entry["directory"]
+    rules_path = _contained_path(path.parent, COMMAND_EVIDENCE_FILE)
+    rules = load_catalog_command_rules(path.parent) if rules_path.exists() else {}
     tasks = tuple(
-        _load_task(path.parent, task_id, directory)
+        _load_task(path.parent, task_id, directory, rules.get(task_id))
         for task_id, directory in directories.items()
     )
     for task in tasks:

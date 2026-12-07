@@ -8,25 +8,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3 libcap2 libasound2 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-FROM python-base AS dependencies
+FROM python-base AS dependency-build
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
-ENV UV_PYTHON_DOWNLOADS=never UV_PROJECT_ENVIRONMENT=/opt/venv UV_NO_CACHE=1 UV_LINK_MODE=copy
+ENV UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1 UV_LINK_MODE=copy
+
+FROM dependency-build AS dependencies
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 RUN uv sync --frozen --no-dev --no-install-project --python /usr/local/bin/python3
 
-FROM python-base AS runtime
+FROM python-base AS runtime-base
 ARG SERVICE_UID=1000
 ARG SERVICE_GID=1000
 WORKDIR /app
-COPY --from=dependencies /opt/venv /opt/venv
 COPY services /app/services
 COPY contracts /app/contracts
-COPY config /app/config
+COPY config/profiles.json /app/config/profiles.json
 COPY scripts/healthcheck.py /app/scripts/healthcheck.py
 ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin PYTHONPATH=/app
 RUN mkdir -p /state && chown ${SERVICE_UID}:${SERVICE_GID} /state
 USER ${SERVICE_UID}:${SERVICE_GID}
+
+FROM runtime-base AS runtime
+COPY --from=dependencies /opt/venv /opt/venv
 
 FROM runtime AS gateway
 CMD ["python", "-m", "services.gateway.server"]
@@ -48,7 +53,8 @@ CMD ["python", "-m", "services.workspace_broker.server"]
 
 FROM runtime AS harness
 COPY --from=codex-source /usr/local/bin/codex /usr/local/bin/codex
-COPY --from=codex-source /usr/local/share/codex-build /usr/local/share/codex-build
+COPY config/codex-requirements.toml /etc/codex/requirements.toml
+COPY config/codex-models.json /app/config/codex-models.json
 CMD ["python", "-m", "services.harness.server"]
 
 # Отдельная корневая ФС управляемого Docker-плагина.
@@ -71,9 +77,7 @@ COPY --chmod=0644 services/workspace_driver/config.json /opt/eval-stand-workspac
 RUN chown 0:0 /state
 CMD ["python", "-m", "services.sandbox_manager.server"]
 
-# В среду агента не копируются сервисы, чекеры, конфигурация или credentials.
 FROM python-base AS sandbox
 COPY --from=codex-source /usr/local/bin/codex /usr/local/bin/codex
-COPY --from=codex-source /usr/local/share/codex-build /usr/local/share/codex-build
 USER 1000:1000
-CMD ["/usr/local/bin/codex", "--version"]
+RUN --network=none /usr/local/bin/codex exec-server --help >/dev/null

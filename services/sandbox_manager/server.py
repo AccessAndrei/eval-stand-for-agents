@@ -7,9 +7,12 @@ from pathlib import Path
 
 from aiohttp import web
 
-from services.common.http import authenticated
+from contracts.mounted import VERSION
+from services.common import MOUNTED_SESSION_SLOTS
+from services.common.http import authenticated, read_json
 
 from .capacity import DOCKER_MIN_FREE_BYTES
+from .config import DEFAULT_SANDBOX_NANO_CPUS, Limits
 from .docker import DockerError, DockerStorageError
 from .manager import Manager, ManagerError
 from .provenance import publish_provenance
@@ -27,15 +30,15 @@ async def manager_errors(
         return await handler(request)
     except ManagerError as error:
         return web.json_response(
-            {"version": "v1", "error": error.code}, status=error.http_status
+            {"version": VERSION, "error": error.code}, status=error.http_status
         )
     except (DockerStorageError, OSError):
         return web.json_response(
-            {"version": "v1", "error": "storage_budget_exceeded"}, status=507
+            {"version": VERSION, "error": "storage_budget_exceeded"}, status=507
         )
     except DockerError:
         return web.json_response(
-            {"version": "v1", "error": "docker_unavailable"}, status=502
+            {"version": VERSION, "error": "docker_unavailable"}, status=502
         )
 
 
@@ -52,7 +55,7 @@ async def health(request: web.Request) -> web.Response:
         raise ManagerError("sandbox_image_missing", 503)
     if not await manager.workspace_driver.ready():
         raise ManagerError("workspace_driver_unavailable", 503)
-    return web.json_response({"status": "ready"})
+    return web.json_response({"version": VERSION, "status": "ready"})
 
 
 async def admission(request: web.Request) -> web.Response:
@@ -62,12 +65,12 @@ async def admission(request: web.Request) -> web.Response:
         if request.method == "POST"
         else manager.return_mounted_admission
     )
-    return web.json_response(await operation(await request.json()))
+    return web.json_response(await operation(await read_json(request)))
 
 
 async def provision_mounted(request: web.Request) -> web.Response:
     return web.json_response(
-        await request.app[MANAGER].provision_mounted(await request.json())
+        await request.app[MANAGER].provision_mounted(await read_json(request))
     )
 
 
@@ -82,7 +85,7 @@ async def lookup_mounted(request: web.Request) -> web.Response:
 async def fence_mounted_release(request: web.Request) -> web.Response:
     return web.json_response(
         await request.app[MANAGER].fence_mounted_release(
-            await request.json(), request.match_info["session_id"]
+            await read_json(request), request.match_info["session_id"]
         )
     )
 
@@ -95,14 +98,8 @@ async def mounted_operation(request: web.Request) -> web.Response:
         "release": manager.release_mounted,
     }[request.match_info["operation"]]
     return web.json_response(
-        await method(await request.json(), request.match_info["handle"])
+        await method(await read_json(request), request.match_info["handle"])
     )
-
-
-async def cleanup(request: web.Request) -> web.Response:
-    manager = request.app[MANAGER]
-    await manager.shutdown()
-    return web.json_response({"status": "stopped"})
 
 
 def create_app(
@@ -111,14 +108,13 @@ def create_app(
     *,
     tunnel_port: int | None = 8082,
     provenance: tuple[str, Path] | None = None,
-    verify_engine_cpu: bool = False,
 ) -> web.Application:
     app = web.Application(
-        middlewares=[authenticated(token), manager_errors], client_max_size=2_500_000
+        middlewares=[authenticated(token, version=VERSION), manager_errors],
+        client_max_size=2_500_000,
     )
     app[MANAGER] = manager
     app.router.add_get("/health", health)
-    app.router.add_post("/v1/shutdown", cleanup)
     app.router.add_post("/v1/environments", provision_mounted)
     app.router.add_post("/v1/environments/admit", admission)
     app.router.add_delete("/v1/environments/admit", admission)
@@ -130,13 +126,7 @@ def create_app(
         "/v1/environments/{handle}/{operation:runs|collect|release}", mounted_operation
     )
 
-    async def lifecycle(application: web.Application) -> AsyncIterator[None]:
-        if verify_engine_cpu:
-            reply = await manager.docker.command(
-                ["info", "--format", "{{.NCPU}}"], limit=128
-            )
-            if reply.stdout.strip() != b"1":
-                raise ManagerError("docker_single_cpu_required", 503)
+    async def lifecycle(_application: web.Application) -> AsyncIterator[None]:
         server = None
         try:
             if provenance is not None:
@@ -168,6 +158,14 @@ def manager_from_environment() -> Manager:
             os.environ.get("DOCKER_MIN_FREE_BYTES", str(DOCKER_MIN_FREE_BYTES))
         ),
         ipc_volume=os.environ["WORKSPACE_IPC_VOLUME"],
+        session_slots=os.environ.get(
+            "MOUNTED_SESSION_SLOTS", str(MOUNTED_SESSION_SLOTS)
+        ),
+        limits=Limits(
+            nano_cpus=int(
+                os.environ.get("SANDBOX_NANO_CPUS", str(DEFAULT_SANDBOX_NANO_CPUS))
+            ),
+        ),
     )
 
 
@@ -180,7 +178,6 @@ def main() -> None:
             manager_from_environment(),
             os.environ["MANAGER_TOKEN"],
             provenance=provenance,
-            verify_engine_cpu=True,
         ),
         port=8081,
         access_log=None,

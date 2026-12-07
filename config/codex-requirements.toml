@@ -1,0 +1,2 @@
+# Пустой allowlist штатного Codex запрещает внешние MCP-серверы.
+[mcp_servers]

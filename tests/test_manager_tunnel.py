@@ -74,7 +74,7 @@ def test_pipe_preserves_utf8_split_bytes_and_applies_backpressure() -> None:
     async def scenario() -> None:
         reader = asyncio.StreamReader()
         writer = Writer()
-        task = asyncio.create_task(_pipe(reader, writer))
+        task = asyncio.create_task(_pipe(reader, writer, "client_to_docker"))
         data = "абв".encode()
         reader.feed_data(data[:1])
         await asyncio.sleep(0)

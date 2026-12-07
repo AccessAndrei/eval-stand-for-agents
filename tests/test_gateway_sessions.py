@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from aiohttp import ServerDisconnectedError, web
+from aiohttp import ClientSession, ServerDisconnectedError, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from contracts.mounted import validate_mounted
+from services.common.storage import encode
+from services.gateway import server as gateway_server
 from services.gateway import sessions as gateway_sessions
-from services.gateway.clients import RemoteError
+from services.gateway.clients import Client, RemoteError
+from services.gateway.mounted_runs import MountedRuns
 from services.gateway.runtime import Runtime
 from services.gateway.server import create_app
 from services.gateway.session_trace import RESERVE_PREFIX, SessionTrace
@@ -39,9 +42,9 @@ def key(value: int) -> str:
     return "ssh-ed25519 " + encoded.decode()
 
 
-OPEN_A = {"session_id": SESSION_A, "profile": "mock", "mode": "rw"}
-OPEN_B = {"session_id": SESSION_B, "profile": "mock", "mode": "ro"}
-SSH_KEYS = {"export_host_public_key": key(2)}
+OPEN_A = {"version": "v1", "session_id": SESSION_A, "profile": "mock", "mode": "rw"}
+OPEN_B = {"version": "v1", "session_id": SESSION_B, "profile": "mock", "mode": "ro"}
+SSH_KEYS = {"version": "v1", "export_host_public_key": key(2)}
 BROKER_KEYS = {"export_client_key": key(4)}
 
 
@@ -110,12 +113,12 @@ class Dependencies:
                 self.admissions.add(session_id)
                 if self.lose_admit_response:
                     raise TimeoutError
-                return {"status": "reserved"}
+                return {"version": "v1", "status": "reserved"}
             assert saved["workspace_ref"] not in self.slots
             if self.block_return_admission:
                 await asyncio.Event().wait()
             self.admissions.discard(session_id)
-            return {"status": "released"}
+            return {"version": "v1", "status": "released"}
         if path.startswith("/v1/slots/"):
             ref = path.rsplit("/", 1)[-1]
             if method == "PUT":
@@ -212,9 +215,15 @@ class Dependencies:
                 "tokens": {},
             }
         if path.endswith("/runs"):
+            assert body is not None and body["version"] == "v1"
             if path == "/v1/runs":
                 self.native_started.set()
-            return {}
+                return {
+                    "version": "v1",
+                    "run_id": body["request"]["run_id"],
+                    "accepted": True,
+                }
+            return {key: value for key, value in body.items() if key != "timeout_s"}
         if path.endswith("/collect"):
             assert body is not None
             return {
@@ -226,12 +235,13 @@ class Dependencies:
             }
         if path.startswith("/v1/sessions/"):
             if method == "DELETE":
-                return {"cleanup_status": "success"}
+                return {"version": "v1", "cleanup_status": "success"}
             if method == "POST":
+                assert body == {"version": "v1"}
                 self.cancelled = True
-                return {}
-            run_id = path.rsplit("/", 1)[-1]
+            run_id = path.removesuffix("/cancel").rsplit("/", 1)[-1]
             return {
+                "version": "v1",
                 "session_id": SESSION_A,
                 "run_id": run_id,
                 "done": self.cancelled,
@@ -243,11 +253,193 @@ class Dependencies:
         raise AssertionError((method, path))
 
 
-def app(dependencies: Dependencies, limit: int = 8_000_000) -> web.Application:
+def app(
+    dependencies: Dependencies,
+    limit: int = 8_000_000,
+    *,
+    outbound_clients: tuple[Client, ...] = (),
+) -> web.Application:
     store = RunStore(dependencies.root, limit)
     runtime = Runtime(store, dependencies, dependencies, dependencies, PROJECT, {})
     mounted = MountedSessions(runtime, dependencies, 2222)
-    return create_app(runtime, TOKEN, mounted=mounted)
+    return create_app(
+        runtime, TOKEN, mounted=mounted, outbound_clients=outbound_clients
+    )
+
+
+def test_internal_client_does_not_follow_redirect_or_accept_non_object() -> None:
+    calls = []
+
+    async def command(request: web.Request) -> web.Response:
+        calls.append(request.path)
+        if request.path == "/command":
+            raise web.HTTPTemporaryRedirect("/unexpected")
+        return web.json_response([])
+
+    async def scenario() -> None:
+        application = web.Application()
+        application.router.add_post("/{operation}", command)
+        async with TestServer(application) as server, ClientSession() as session:
+            client = Client(str(server.make_url("/")), TOKEN, PROJECT, session=session)
+            with pytest.raises(RemoteError, match="redirect_rejected"):
+                await client.request("POST", "/command")
+            with pytest.raises(RemoteError, match="invalid_remote_reply"):
+                await client.request("POST", "/bad-reply")
+
+    asyncio.run(scenario())
+    assert calls == ["/command", "/bad-reply"]
+
+
+def test_gateway_reuses_transport_without_sharing_cookies_or_auth(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        traces = []
+        release_slow = asyncio.Event()
+
+        async def service(request: web.Request) -> web.Response:
+            traces.append(
+                (
+                    request.transport,
+                    request.headers.get("Authorization"),
+                    request.headers.get("Cookie"),
+                )
+            )
+            if request.path == "/slow":
+                await release_slow.wait()
+            response = web.json_response({"status": "ready"})
+            response.set_cookie("upstream", "canary")
+            return response
+
+        upstream = web.Application()
+        upstream.router.add_get("/{operation}", service)
+        async with TestServer(upstream) as origin:
+            address = str(origin.make_url("/").with_host("localhost"))
+            first = Client(address, TOKEN, PROJECT)
+            second = Client(address, PROOF_A, PROJECT)
+            gateway = app(Dependencies(tmp_path), outbound_clients=(first, second))
+
+            async def still_open(_: web.Application) -> None:
+                assert first.session is not None and not first.session.closed
+
+            gateway.on_shutdown.append(still_open)
+            runner = web.AppRunner(gateway)
+            await runner.setup()
+            try:
+                assert first.session is second.session and first.session is not None
+                assert await first.request("GET", "/status") == {"status": "ready"}
+                assert await second.request("GET", "/status") == {"status": "ready"}
+                assert traces[0][0] is traces[1][0]
+                assert [trace[1:] for trace in traces] == [
+                    (f"Bearer {TOKEN}", None),
+                    (f"Bearer {PROOF_A}", None),
+                ]
+                with pytest.raises(TimeoutError):
+                    await second.request("GET", "/slow", timeout=0.05)
+            finally:
+                release_slow.set()
+                await runner.cleanup()
+            assert first.session.closed
+
+    asyncio.run(scenario())
+
+
+def test_gateway_closes_transport_if_recovery_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        client = Client("http://unused.invalid", TOKEN, PROJECT)
+
+        async def fail(_: MountedRuns, application: web.Application) -> None:
+            assert client.session is not None and not client.session.closed
+            raise RuntimeError("recovery_failed")
+
+        monkeypatch.setattr(MountedRuns, "recover", fail)
+        gateway = app(Dependencies(tmp_path), outbound_clients=(client,))
+        runner = web.AppRunner(gateway, handle_signals=False)
+        with pytest.raises(RuntimeError, match="recovery_failed"):
+            await runner.setup()
+        assert client.session is not None and client.session.closed
+
+    asyncio.run(scenario())
+
+
+def test_gateway_rejects_malformed_configured_evidence_rules_before_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rule_path = tmp_path / "rules.json"
+    rule_path.write_text('{"probe.rule":{"command_kind":"probe_marker"}}')
+    monkeypatch.setenv("TOOL_EVIDENCE_RULES_PATH", str(rule_path))
+    monkeypatch.delenv("PROJECT_ID", raising=False)
+    with pytest.raises(ValueError):
+        gateway_server.main()
+
+
+def test_gateway_rejects_missing_and_unknown_wire_versions(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        dependencies = Dependencies(tmp_path)
+        headers = auth(PROOF_A)
+        async with TestClient(TestServer(app(dependencies))) as client:
+            denied = await client.post("/v1/sessions", json=OPEN_A)
+            assert denied.status == 401
+            assert await denied.json() == {"version": "v1", "error": "unauthorized"}
+            wrong_encoding = await client.post(
+                "/v1/sessions",
+                data=json.dumps(OPEN_A).encode(),
+                headers={
+                    **headers,
+                    "Content-Type": "application/json; charset=unknown-codec",
+                },
+            )
+            assert wrong_encoding.status == 400
+            assert await wrong_encoding.json() == {
+                "version": "v1",
+                "error": "invalid_request",
+            }
+
+            path = f"/v1/sessions/{SESSION_A}"
+            run_id = "c" * 32
+            requests = (
+                ("/v1/sessions", OPEN_A),
+                (path + "/tunnel", SSH_KEYS),
+                (path + "/mount", {"version": "v1"}),
+                (
+                    path + "/runs",
+                    {"version": "v1", "run_id": run_id, "prompt": "Hi", "timeout_s": 1},
+                ),
+                (path + f"/runs/{run_id}/cancel", {"version": "v1"}),
+            )
+            for endpoint, body in requests:
+                without_version = {
+                    key: value for key, value in body.items() if key != "version"
+                }
+                calls = dependencies.calls.copy()
+                for bad in (without_version, {**body, "version": "v0"}):
+                    rejected = await client.post(endpoint, json=bad, headers=headers)
+                    assert rejected.status == 400
+                    assert await rejected.json() == {
+                        "version": "v1",
+                        "error": "invalid_request",
+                    }
+                assert dependencies.calls == calls
+                if endpoint == "/v1/sessions":
+                    opened = await client.post(endpoint, json=body, headers=headers)
+                    assert opened.status == 201
+
+            for method in ("GET", "DELETE"):
+                rejected = await client.request(
+                    method, path, json={"version": "v0"}, headers=headers
+                )
+                assert rejected.status == 400
+                assert await rejected.json() == {
+                    "version": "v1",
+                    "error": "unexpected_request_body",
+                }
+            assert (await (await client.get(path, headers=headers)).json())[
+                "state"
+            ] == "pending_mount"
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("eventually_ready", [True, False])
@@ -282,14 +474,16 @@ def test_mount_waits_for_broker_sftp_to_be_ready(
         async with TestClient(TestServer(app(dependencies))) as client:
             opened = await client.post(
                 "/v1/sessions",
-                json={"session_id": SESSION_A, "profile": "mock", "mode": "rw"},
+                json=OPEN_A,
                 headers=headers,
             )
             assert opened.status == 201
             assert (
                 await client.post(path + "/tunnel", json=SSH_KEYS, headers=headers)
             ).ok
-            mounted = await client.post(path + "/mount", json={}, headers=headers)
+            mounted = await client.post(
+                path + "/mount", json={"version": "v1"}, headers=headers
+            )
             assert dependencies.checks >= 2
             if eventually_ready:
                 assert (
@@ -347,7 +541,13 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
                 await client.post("/v1/sessions", json=OPEN_A, headers=auth(PROOF_A))
             saved = dependencies.saved(SESSION_A)
             assert saved["owner_digest"] == hashlib.sha256(PROOF_A.encode()).hexdigest()
-            assert saved["fingerprint"] and saved["state"] == "pending_mount"
+            old_fields = {
+                key: value for key, value in OPEN_A.items() if key != "version"
+            }
+            assert (
+                saved["fingerprint"] == hashlib.sha256(encode(old_fields)).hexdigest()
+            )
+            assert saved["state"] == "pending_mount"
             assert saved["profile_snapshot"] == dependencies.profile_snapshot
             assert not dependencies.slots and not dependencies.mounts
 
@@ -399,7 +599,7 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             )
             assert dependencies.calls == calls
 
-            keys_b = {"export_host_public_key": key(5)}
+            keys_b = {"version": "v1", "export_host_public_key": key(5)}
             ready_b = await client.post(
                 path_b + "/tunnel",
                 json=keys_b,
@@ -408,7 +608,10 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             assert ready_b.status == 200
             ref_b = next(iter(dependencies.slots))
             assert ref_b != saved["workspace_ref"]
-            assert dependencies.slots[ref_b] == {**keys_b, "mode": "ro"}
+            assert dependencies.slots[ref_b] == {
+                "export_host_public_key": keys_b["export_host_public_key"],
+                "mode": "ro",
+            }
             opened_a = await client.post(
                 path_a + "/tunnel", json=SSH_KEYS, headers=auth(PROOF_A)
             )
@@ -416,11 +619,12 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             tunnel_status = await opened_a.json()
             validate_mounted("session_tunnel_status", tunnel_status)
             assert tunnel_status == {
+                "version": "v1",
                 **BROKER_KEYS,
                 "ssh_port": 2222,
             }
             assert dependencies.slots[saved["workspace_ref"]] == {
-                **SSH_KEYS,
+                "export_host_public_key": SSH_KEYS["export_host_public_key"],
                 "mode": "rw",
             }
             calls = dependencies.calls.copy()
@@ -431,7 +635,9 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             assert (await rejected_key.json())["error"] == "tunnel_conflict"
             assert dependencies.calls == calls
             dependencies.lost_manager_response = True
-            lost = await client.post(path_a + "/mount", json={}, headers=auth(PROOF_A))
+            lost = await client.post(
+                path_a + "/mount", json={"version": "v1"}, headers=auth(PROOF_A)
+            )
             assert lost.status == 502
 
         dependencies.profile_snapshot = {
@@ -446,7 +652,7 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
                 repeated.status == 200 and (await repeated.json())["state"] == "ready"
             )
             still_ready = await client.post(
-                path_a + "/mount", json={}, headers=auth(PROOF_A)
+                path_a + "/mount", json={"version": "v1"}, headers=auth(PROOF_A)
             )
             assert (
                 still_ready.status == 200
@@ -464,7 +670,7 @@ def test_ownership_and_same_mount_after_lost_open_and_manager_response(
             assert len(dependencies.slots) == 2
 
             mounted_b = await client.post(
-                path_b + "/mount", json={}, headers=auth(PROOF_B)
+                path_b + "/mount", json={"version": "v1"}, headers=auth(PROOF_B)
             )
             assert (
                 mounted_b.status == 200 and (await mounted_b.json())["state"] == "ready"
@@ -520,7 +726,9 @@ def test_unconfirmed_release_does_not_revoke_broker_slot(tmp_path: Path) -> None
                 await client.post(path + "/tunnel", json=SSH_KEYS, headers=headers)
             ).status == 200
             assert (
-                await client.post(path + "/mount", json={}, headers=headers)
+                await client.post(
+                    path + "/mount", json={"version": "v1"}, headers=headers
+                )
             ).status == 200
             dependencies.mounts[SESSION_A]["state"] = "failed"
             status = await client.get(path, headers=headers)
@@ -544,7 +752,9 @@ def test_unconfirmed_release_does_not_revoke_broker_slot(tmp_path: Path) -> None
             assert trace_reserve.stat().st_size < trace_remaining
             assert len(dependencies.slots) == 1
             assert (
-                await client.post(path + "/mount", json={}, headers=headers)
+                await client.post(
+                    path + "/mount", json={"version": "v1"}, headers=headers
+                )
             ).status == 409
             dependencies.block_release = False
             closed = await client.delete(path, headers=headers)
@@ -663,7 +873,9 @@ def test_close_fences_delayed_provision_before_revoking_tunnel(tmp_path: Path) -
                 await client.post(path + "/tunnel", json=SSH_KEYS, headers=headers)
             ).status == 200
             assert (
-                await client.post(path + "/mount", json={}, headers=headers)
+                await client.post(
+                    path + "/mount", json={"version": "v1"}, headers=headers
+                )
             ).status == 502
             assert not dependencies.mounts
             closed = await client.delete(path, headers=headers)
@@ -723,13 +935,16 @@ def test_active_close_and_tunnel_loss_keep_run_and_cleanup_outcomes_separate(
                     await client.post(path + "/tunnel", json=SSH_KEYS, headers=headers)
                 ).status == 200
                 assert (
-                    await client.post(path + "/mount", json={}, headers=headers)
+                    await client.post(
+                        path + "/mount", json={"version": "v1"}, headers=headers
+                    )
                 ).status == 200
                 accepted = await client.post(
                     path + "/runs",
                     json={
                         "run_id": run_id,
                         "prompt": "prompt-private",
+                        "version": "v1",
                         "timeout_s": 20,
                     },
                     headers=headers,
@@ -739,6 +954,7 @@ def test_active_close_and_tunnel_loss_keep_run_and_cleanup_outcomes_separate(
                 async with client.get(events_path, headers=headers) as stream:
                     message = json.loads(await stream.content.readline())
                     assert message == {
+                        "version": "v1",
                         "type": "message",
                         "seq": 1,
                         "text": "chat-text-private",
@@ -784,6 +1000,7 @@ def test_active_close_and_tunnel_loss_keep_run_and_cleanup_outcomes_separate(
                 gap = await client.get(events_path, headers=headers)
                 assert gap.status == 409
                 history = await gap.json()
+                validate_mounted("history_unavailable", history)
                 assert history["earliest_seq"] == 2
                 assert history["run_status"]["result"] == result
                 assert dependencies.calls.count(("POST", "/v1/runs")) == 1
@@ -792,6 +1009,36 @@ def test_active_close_and_tunnel_loss_keep_run_and_cleanup_outcomes_separate(
                     assert not {"chat-text-private", "prompt-private"} & set(
                         path.read_text().split('"')
                     )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("deadline", [None, "2026-12-05", False, 0, float("inf")])
+def test_session_with_invalid_preparation_deadline_is_refused_without_rewriting(
+    tmp_path: Path,
+    deadline: object,
+) -> None:
+    async def scenario() -> None:
+        dependencies = Dependencies(tmp_path)
+        headers = auth(PROOF_A)
+        async with TestClient(TestServer(app(dependencies))) as client:
+            opened = await client.post("/v1/sessions", json=OPEN_A, headers=headers)
+            assert opened.status == 201
+            path = tmp_path / ".mounted-sessions" / f"{SESSION_A}.json"
+            data = json.loads(path.read_text())
+            data["prepare_deadline"] = deadline
+            previous = json.dumps(data).encode()
+            path.write_bytes(previous)
+            calls = dependencies.calls.copy()
+
+            response = await client.get(f"/v1/sessions/{SESSION_A}", headers=headers)
+            assert response.status == 503
+            assert await response.json() == {
+                "version": "v1",
+                "error": "invalid_mounted_session",
+            }
+            assert path.read_bytes() == previous
+            assert dependencies.calls == calls
 
     asyncio.run(scenario())
 

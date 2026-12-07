@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from services.llm_proxy.budget import BudgetError, Ledger
+from contracts.validation import ContractError, validate_provider_snapshot
+from services.gateway.runtime import Runtime
+from services.llm_proxy.budget import BudgetError, Ledger, RunBinding
 from services.llm_proxy.profiles import ProfileError, load_profiles
 
 
@@ -14,7 +16,9 @@ def observed(tmp_path: Path) -> Ledger:
         Path("config/profiles.json"),
         {"MODEL_ID": "custom-model", "MODEL_ENDPOINT": "https://provider.example/v1"},
     )["api"]
-    return Ledger(tmp_path / "api.json", "api", profile_snapshot=profile.snapshot())
+    return Ledger.create(
+        tmp_path / "api.json", profile.snapshot(), RunBinding("a" * 32, "b" * 32)
+    )
 
 
 def test_last_observed_request_may_overshoot_without_changing_execution(
@@ -73,7 +77,7 @@ def test_unknown_observed_usage_blocks_after_restart_without_fake_input_bound(
     settled = ledger.reserve_observed()
     ledger.settle(settled, {"input_tokens": 100, "output_tokens": 10})
     pending = ledger.reserve_observed()
-    restarted = Ledger(tmp_path / "api.json", "api")
+    restarted = Ledger.load(tmp_path / "api.json")
     assert restarted.data["reservations"][pending] == [None, 2048]
     tokens = restarted.tokens()
     assert tokens["actual"] is None
@@ -113,7 +117,16 @@ def test_invalid_usage_does_not_release_unknown_observed_request(
 
 
 def test_modes_cannot_silently_use_each_others_reservations(tmp_path: Path) -> None:
-    strict = Ledger(tmp_path / "mock.json", "mock")
+    profile = load_profiles(Path("config/profiles.json"))["mock"]
+    snapshot = profile.snapshot()
+    assert "token_limit" not in snapshot
+    with pytest.raises(ProfileError, match="invalid_token_limit"):
+        replace(profile, token_limit=50_000).compatible()
+    with pytest.raises(ContractError):
+        validate_provider_snapshot({**snapshot, "token_limit": 50_000}, "mock")
+    strict = Ledger.create(
+        tmp_path / "mock.json", profile.snapshot(), RunBinding("a" * 32, "c" * 32)
+    )
     with pytest.raises(ValueError, match="strict_budget_requires_input_bound"):
         strict.reserve_observed()
     live = observed(tmp_path)
@@ -129,10 +142,12 @@ def test_profile_snapshot_retains_mode_and_output_limit_after_reload(
         {"MODEL_ID": "custom-model", "MODEL_ENDPOINT": "https://provider.example/v1"},
     )["api"]
     snapshot = profile.snapshot()
-    ledger = Ledger(tmp_path / "api.json", "api", profile_snapshot=snapshot)
+    ledger = Ledger.create(
+        tmp_path / "api.json", snapshot, RunBinding("a" * 32, "b" * 32)
+    )
     snapshot["budget_mode"] = "strict"
     snapshot["output_limit"] = 1
-    restarted = Ledger(tmp_path / "api.json", "api", profile_snapshot=snapshot)
+    restarted = Ledger.load(tmp_path / "api.json")
     assert restarted.data["profile_snapshot"] == ledger.data["profile_snapshot"]
     assert restarted.tokens()["mode"] == "observed_usage"
     assert restarted.tokens()["output_limit"] == 2048
@@ -153,3 +168,57 @@ def test_api_profile_accepts_arbitrary_model_endpoint_and_output_limit() -> None
     for change in ({"auth": "chatgpt"}, {"budget_mode": "strict"}):
         with pytest.raises(ProfileError):
             replace(profile, **change).compatible()
+
+
+def test_siwc_unbounded_request_blocks_replay_and_reports_unknown_usage(
+    tmp_path: Path,
+) -> None:
+    profile = load_profiles(Path("config/profiles.json"), {"MODEL_ID": "gpt-6-luna"})[
+        "chatgpt_plan"
+    ]
+    profile.compatible()
+    with pytest.raises(ProfileError, match="invalid_siwc_profile"):
+        replace(profile, endpoint="https://unrelated.example/v1").compatible()
+
+    binding = RunBinding("a" * 32, "b" * 32)
+    ledger = Ledger.create(tmp_path / "siwc.json", profile.snapshot(), binding)
+    pending = ledger.reserve_observed()
+    assert ledger.data["reservations"][pending] == [None, None]
+    restarted = Ledger.load(ledger.path)
+    unknown = restarted.tokens()
+    assert unknown["limit"] == 50_000
+    assert unknown["reserved"] == 0
+    assert unknown["actual"] is None
+    gateway = Runtime.unknown_tokens(profile.snapshot(), "token_accounting_unavailable")
+    assert gateway["limit"] == unknown["limit"]
+    assert gateway["output_limit"] is None
+    assert gateway["reserved"] == 0
+    with pytest.raises(BudgetError, match="upstream_usage_unconfirmed"):
+        restarted.reserve_observed()
+
+
+@pytest.mark.parametrize("final_total", [50_000, 50_500])
+def test_siwc_stops_next_request_at_configured_target(
+    tmp_path: Path, final_total: int
+) -> None:
+    profile = load_profiles(Path("config/profiles.json"), {"MODEL_ID": "gpt-6-luna"})[
+        "chatgpt_plan"
+    ]
+    snapshot = profile.snapshot()
+    assert snapshot["token_limit"] == 50_000
+    ledger = Ledger.create(
+        tmp_path / "siwc.json", snapshot, RunBinding("a" * 32, "b" * 32)
+    )
+    pending = ledger.reserve_observed()
+    ledger.settle(pending, {"input_tokens": 27_000, "output_tokens": 3500})
+    assert ledger.tokens()["actual"] == 30_500
+    assert ledger.tokens()["over_target"] is False
+
+    pending = ledger.reserve_observed()
+    ledger.settle(pending, {"input_tokens": final_total - 31_000, "output_tokens": 500})
+    assert ledger.tokens()["actual"] == final_total
+    assert ledger.tokens()["over_target"] is (final_total > 50_000)
+    assert ledger.data["error"] is None
+    with pytest.raises(BudgetError, match="budget_exceeded"):
+        ledger.reserve_observed()
+    assert ledger.data["requests"] == 2

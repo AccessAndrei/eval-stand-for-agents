@@ -12,11 +12,12 @@
     "session_open": {
       "type": "object",
       "properties": {
+        "version": {"$ref": "#/$defs/version"},
         "session_id": {"$ref": "#/$defs/id"},
         "profile": {"$ref": "#/$defs/profile"},
         "mode": {"$ref": "#/$defs/mode"}
       },
-      "required": ["session_id", "profile", "mode"],
+      "required": ["version", "session_id", "profile", "mode"],
       "additionalProperties": false
     },
     "session_status": {
@@ -45,21 +46,28 @@
     "session_tunnel": {
       "type": "object",
       "properties": {
+        "version": {"$ref": "#/$defs/version"},
         "export_host_public_key": {"$ref": "#/$defs/ssh_public_key"}
       },
-      "required": ["export_host_public_key"],
+      "required": ["version", "export_host_public_key"],
       "additionalProperties": false
     },
     "session_tunnel_status": {
       "type": "object",
       "properties": {
+        "version": {"$ref": "#/$defs/version"},
         "ssh_port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "export_client_key": {"$ref": "#/$defs/ssh_public_key"}
       },
-      "required": ["ssh_port", "export_client_key"],
+      "required": ["version", "ssh_port", "export_client_key"],
       "additionalProperties": false
     },
-    "session_mount": {"type": "object", "maxProperties": 0},
+    "control_request": {
+      "type": "object",
+      "properties": {"version": {"$ref": "#/$defs/version"}},
+      "required": ["version"],
+      "additionalProperties": false
+    },
     "task_id": {
       "type": ["string", "null"],
       "minLength": 1,
@@ -70,12 +78,13 @@
     "run_start": {
       "type": "object",
       "properties": {
+        "version": {"$ref": "#/$defs/version"},
         "run_id": {"$ref": "#/$defs/id"},
         "prompt": {"type": "string", "minLength": 1, "maxLength": 12000},
         "timeout_s": {"type": "integer", "minimum": 1, "maximum": 600},
         "task_id": {"$ref": "#/$defs/task_id"}
       },
-      "required": ["run_id", "prompt", "timeout_s"],
+      "required": ["version", "run_id", "prompt", "timeout_s"],
       "additionalProperties": false
     },
     "run_identity": {
@@ -106,11 +115,12 @@
     "history_unavailable": {
       "type": "object",
       "properties": {
+        "version": {"$ref": "#/$defs/version"},
         "error": {"const": "history_unavailable"},
         "earliest_seq": {"type": "integer", "minimum": 1},
         "run_status": {"$ref": "#/$defs/run_status"}
       },
-      "required": ["error", "earliest_seq", "run_status"]
+      "required": ["version", "error", "earliest_seq", "run_status"]
     },
     "gateway_error": {
       "type": "object",
@@ -119,7 +129,7 @@
         "version": {"$ref": "#/$defs/version"},
         "error": {"type": "string", "minLength": 1}
       },
-      "required": ["error"]
+      "required": ["version", "error"]
     },
     "executor_message": {
       "type": "object",
@@ -154,6 +164,28 @@
                     "tty": {"type": "boolean"}
                   },
                   "required": ["processId", "argv", "cwd"]
+                }
+              }
+            },
+            {
+              "properties": {
+                "method": {"const": "process/write"},
+                "params": {
+                  "properties": {
+                    "processId": {"type": "string"},
+                    "chunk": {"type": "string", "contentEncoding": "base64"},
+                    "writeId": {"type": "string", "minLength": 1}
+                  },
+                  "required": ["processId", "chunk", "writeId"]
+                }
+              }
+            },
+            {
+              "properties": {
+                "method": {"const": "process/terminate"},
+                "params": {
+                  "properties": {"processId": {"type": "string"}},
+                  "required": ["processId"]
                 }
               }
             },
@@ -264,6 +296,32 @@
       "required": ["version", "project_id", "session_id", "workspace_ref", "mode"],
       "additionalProperties": false
     },
+    "manager_admission_status": {
+      "type": "object",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "status": {"enum": ["reserved", "released"]}
+      },
+      "required": ["version", "status"],
+      "additionalProperties": false
+    },
+    "manager_environment_status": {
+      "type": "object",
+      "properties": {
+        "version": {"$ref": "#/$defs/version"},
+        "session_id": {"$ref": "#/$defs/id"},
+        "run_id": {"$ref": "#/$defs/id"},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "handle": {"type": "string", "minLength": 48, "maxLength": 48, "pattern": "^[0-9a-f]{48}$"},
+        "fingerprint": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+        "state": {"enum": ["provisioning", "ready", "executing", "quiescing", "collected", "failed", "released", "recovering"]},
+        "collection_status": {"enum": ["not_started", "complete", "incomplete"]},
+        "cleanup_status": {"enum": ["not_started", "success", "failed"]},
+        "errors": {"type": "array", "items": {"type": "object"}}
+      },
+      "required": ["version", "session_id", "project_id", "handle", "fingerprint", "state", "collection_status", "cleanup_status", "errors"],
+      "additionalProperties": false
+    },
     "manager_release": {
       "type": "object",
       "properties": {
@@ -281,17 +339,18 @@
         {
           "type": "object",
           "properties": {
+            "project_id": {"type": "string", "minLength": 1, "maxLength": 64},
             "collection_status": {"enum": ["complete", "incomplete"]},
             "writers_stopped": {"type": "boolean"},
             "execution_started": {"type": "boolean"},
             "errors": {"type": "array"}
           },
-          "required": ["collection_status", "writers_stopped", "execution_started", "errors"]
+          "required": ["project_id", "collection_status", "writers_stopped", "execution_started", "errors"]
         }
       ]
     },
     "observed_model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"},
-    "run_result": {
+    "run_result_fields": {
       "description": "Терминальный итог одного turn после финализации с отдельным исходом сбора метаданных.",
       "allOf": [
         {"$ref": "#/$defs/run_identity"},
@@ -309,19 +368,31 @@
             "evidence_status": {"enum": ["not_required", "complete", "incomplete"]},
             "errors": {"type": "array", "maxItems": 16},
             "tokens": {"type": "object"},
-            "provenance": {"type": "object"}
+            "provenance": {"type": "object"},
+            "harness_provenance": {"type": "object"}
           },
-          "required": ["execution_status", "collection_status", "writers_stopped", "evidence_status", "errors", "tokens", "provenance"]
+          "required": ["execution_status", "collection_status", "writers_stopped", "continuation_ready", "evidence_status", "errors", "tokens", "provenance"]
+        }
+      ]
+    },
+    "run_result": {
+      "allOf": [
+        {"$ref": "#/$defs/run_result_fields"},
+        {
+          "properties": {
+            "evidence": {"not": {"type": "object", "required": ["codex_version"]}}
+          }
         }
       ]
     },
     "event": {
       "type": "object",
       "properties": {
+        "version": {"$ref": "#/$defs/version"},
         "seq": {"type": "integer", "minimum": 1},
         "type": {"enum": ["message", "tool", "result"]}
       },
-      "required": ["seq", "type"],
+      "required": ["version", "seq", "type"],
       "allOf": [
         {
           "if": {"properties": {"type": {"const": "message"}}},

@@ -13,7 +13,8 @@ from pathlib import Path
 import yaml
 from jsonschema import Draft202012Validator
 
-from baf.runner.evidence import validate_evidence
+from baf.runner.evidence import validate_command_evidence
+from contracts.tool_evidence import CommandEvidenceRule
 
 
 def _text(workdir: Path, name: str) -> str | None:
@@ -184,12 +185,20 @@ def check_edit(workdir: Path, task_dir: Path) -> dict:
     )
 
 
-def check_tool(workdir: Path, task_dir: Path, evidence: object, run_id: str) -> dict:
+def check_tool(
+    workdir: Path,
+    task_dir: Path,
+    evidence: object,
+    run_id: str,
+    rule: CommandEvidenceRule,
+) -> dict:
     manifest = {
         name: sha256((task_dir / "fixture" / name).read_bytes()).hexdigest()
         for name in ("input/stats.py", "input/data.csv")
     }
-    proof = validate_evidence(evidence, run_id=run_id, input_manifest=manifest)
+    proof = validate_command_evidence(
+        evidence, rule, run_id=run_id, input_manifest=manifest
+    )
     if not proof.complete:
         return {
             "pass": None,

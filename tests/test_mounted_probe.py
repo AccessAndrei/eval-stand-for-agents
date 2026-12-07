@@ -2,11 +2,61 @@
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from tests.infra import mounted_probe
+
+
+@pytest.mark.parametrize(
+    "labelled,original,returncode,error",
+    [
+        (([], []), b"", 0, None),
+        ((["replacement"], []), b"", 0, "timeout_session_resources_left"),
+        (([], ["workspace"]), b"", 0, "timeout_session_resources_left"),
+        (([], []), b"original-stopped\n", 0, "timeout_original_container_left"),
+        (([], []), b"", 1, "docker_ps_failed"),
+    ],
+)
+def test_timeout_cleanup_proves_original_and_labelled_resources_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    labelled: tuple[list[str], list[str]],
+    original: bytes,
+    returncode: int,
+    error: str | None,
+) -> None:
+    container_id = "a" * 64
+
+    class Session:
+        session_id = "test-session"
+
+        async def status(self) -> dict[str, str]:
+            return {"state": "closed", "cleanup_status": "success"}
+
+    def docker(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        assert command == [
+            "docker",
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            f"id={container_id}",
+        ]
+        return subprocess.CompletedProcess(command, returncode, original, b"")
+
+    monkeypatch.setattr(mounted_probe, "_resources", lambda *_args: labelled)
+    monkeypatch.setattr(subprocess, "run", docker)
+    if error is None:
+        asyncio.run(
+            mounted_probe._verify_timeout_cleanup(Session(), "test", container_id)
+        )
+    else:
+        with pytest.raises(mounted_probe.ProbeError, match=f"^{error}$"):
+            asyncio.run(
+                mounted_probe._verify_timeout_cleanup(Session(), "test", container_id)
+            )
 
 
 def test_mount_failure_remains_visible_when_cleanup_also_fails(

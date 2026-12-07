@@ -8,23 +8,32 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
 from baf.runner import mounted_batch
-from baf.runner.catalog import CatalogError, FixtureFile, Task, load_dataset
+from baf.runner.catalog import (
+    CatalogError,
+    FixtureFile,
+    Task,
+    load_catalog_command_rules,
+    load_dataset,
+)
 from baf.runner.mounted_batch import (
     RUN_RESERVE_BYTES,
     report_reserve_bytes,
     run_mounted_batch,
 )
 from client.session import ClientError, CloseReport
-from contracts.tool_evidence import B5_COMMAND, B5_COMMAND_KIND
+from contracts import ContractError
+from contracts.mounted_report import validate_mounted_report
 from services.common.storage import Storage
 
 FIXTURE = b"\xff\x00"
 CONTROL_DATASET = Path(__file__).resolve().parents[1] / "baf" / "control.yaml"
+B5_RULE = load_catalog_command_rules(CONTROL_DATASET.parent)["B5.1"]
 CHECKER = """
 import json
 import sys
@@ -77,11 +86,11 @@ def b5_evidence(
         "item_id": "item-1",
         "type": "commandExecution",
         "source": "agent",
-        "command": B5_COMMAND,
+        "command": B5_RULE.command,
         "raw_output": "вывод команды из транспортного ответа",
     }
     if marked:
-        command["command_kind"] = B5_COMMAND_KIND
+        command["command_kind"] = B5_RULE.command_kind
     events = [{**command, "phase": "started"}]
     if completed:
         events.append({**command, "phase": "completed", "exit_code": exit_code})
@@ -90,7 +99,6 @@ def b5_evidence(
         "version": "v1",
         "session_id": "f" * 32 if session_mismatch else session_id,
         "run_id": run_id,
-        "codex_version": "0.159.3",
         "events": events,
     }
 
@@ -174,6 +182,14 @@ class Session:
             if proof is not None
             else {}
         )
+        if self.plan.get("legacy_proof"):
+            evidence["evidence"]["codex_version"] = "0.159.3"
+        else:
+            evidence["harness_provenance"] = {
+                "name": "codex",
+                "version": "0.159.3",
+                "commit": "01fc69f4026735edfdf6789820549727a4867b11",
+            }
         yield {
             "seq": 3,
             "type": "result",
@@ -186,11 +202,49 @@ class Session:
                 "execution_status": "success",
                 "collection_status": "complete",
                 "writers_stopped": True,
+                "continuation_ready": True,
                 "evidence_status": "not_required",
                 **evidence,
                 "errors": [],
-                "tokens": {"status": "known", "usage": 123},
-                "provenance": {"codex_version": "0.159.3"},
+                "trace_id": run_id,
+                "model": "mock-codex",
+                "provider_snapshot": {
+                    "name": self.options["profile"],
+                    "model": "mock-codex",
+                    "endpoint": "http://mock-provider:8090",
+                    "protocol": "responses",
+                    "auth": "none",
+                    "api_key_env": None,
+                    "timeout_s": 15,
+                    "output_limit": 1024,
+                    "budget_mechanism": "mock-utf8-quarter-v1",
+                    "budget_mode": "strict",
+                    "enabled": True,
+                },
+                "evidence": evidence.get("evidence"),
+                "started_at": mounted_batch.now(),
+                "finished_at": mounted_batch.now(),
+                "duration_s": 1,
+                "last_seq": 3,
+                "tokens": {
+                    "limit": 30000,
+                    "mode": "strict",
+                    "output_limit": 1024,
+                    "over_target": False,
+                    "reserved": 0,
+                    "actual": 123,
+                    "input": 100,
+                    "output": 23,
+                    "cached": 0,
+                    "unknown_reason": None,
+                },
+                "provenance": {
+                    "codex_version": "0.159.3",
+                    "commit": "01fc69f4026735edfdf6789820549727a4867b11",
+                    "image_digest": "sha256:" + "a" * 64,
+                    "architecture": "arm64",
+                    "origin": "source_build",
+                },
                 **self.plan.get("result_overrides", {}),
             },
         }
@@ -321,6 +375,7 @@ def test_operator_interrupt_closes_active_run_and_saves_partial_report(
                     "provider_profile": "mock",
                     "execution_status": "cancelled",
                     "writers_stopped": True,
+                    "continuation_ready": False,
                     "collection_status": "complete",
                     "evidence_status": "not_required",
                     "errors": [],
@@ -367,6 +422,376 @@ def test_operator_interrupt_closes_active_run_and_saves_partial_report(
             assert trace["events"][-1] == {"seq": 3, "type": "result"}
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("failure", ["provider", "cleanup", "model"])
+def test_parallel_batch_drains_existing_peer_without_admitting_next_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    async def scenario() -> None:
+        peer_started = asyncio.Event()
+        first_closing = asyncio.Event()
+        peer_closed = asyncio.Event()
+        release = asyncio.Event()
+        original_events, original_close = Session.events, Session.close
+
+        async def events(
+            session: Session, run_id: str, *, timeout: float
+        ) -> AsyncIterator[dict]:
+            if session.plan.get("first"):
+                await peer_started.wait()
+            else:
+                peer_started.set()
+                await first_closing.wait()
+            async for event in original_events(session, run_id, timeout=timeout):
+                yield event
+
+        async def close(session: Session) -> CloseReport:
+            if session.plan.get("first"):
+                first_closing.set()
+                if failure in {"provider", "model"}:
+                    await release.wait()
+            report = await original_close(session)
+            if not session.plan.get("first"):
+                peer_closed.set()
+            return report
+
+        monkeypatch.setattr(Session, "events", events)
+        monkeypatch.setattr(Session, "close", close)
+        first_plan: dict[str, Any] = {"first": True}
+        peer_plan: dict[str, Any] = {}
+        if failure == "provider":
+            first_plan["result_overrides"] = {
+                "execution_status": "provider_error",
+                "continuation_ready": False,
+                "errors": [
+                    {"stage": "provider", "code": "provider_error", "message": "quota"}
+                ],
+            }
+        elif failure == "model":
+            first_plan["result_overrides"] = {"observed_model": "first-model"}
+            peer_plan["result_overrides"] = {"observed_model": "different-model"}
+        else:
+            first_plan["close"] = CloseReport(
+                {"cleanup_status": "failed"},
+                ClientError("cleanup", "cleanup_unconfirmed"),
+                True,
+                True,
+            )
+        client = Client(first_plan, peer_plan)
+        tasks = tuple(task(tmp_path, f"B{index}.9") for index in (1, 2, 3))
+        batch = asyncio.create_task(
+            run_mounted_batch(
+                client,
+                profile="mock",
+                results=tmp_path / "results",
+                tasks=tasks,
+                jobs=2,
+            )
+        )
+        await peer_closed.wait()
+        # Если допуск закрывается только после cleanup первой попытки, тут появится третья.
+        await asyncio.sleep(0)
+        assert len(client.sessions) == 2
+        release.set()
+        path, report = await batch
+        assert report == json.loads(path.read_bytes())
+        assert report["jobs"] == report["stopped_after"] == 2
+        first, peer, pending = report["tasks"]
+        assert [row["task_id"] for row in report["tasks"]] == [
+            entry.id for entry in tasks
+        ]
+        assert (
+            first["run_id"] != peer["run_id"]
+            and first["session_id"] != peer["session_id"]
+        )
+        assert first["trace_path"] and peer["trace_path"]
+        assert (
+            peer["checker_status"] == "passed" and peer["cleanup_status"] == "success"
+        )
+        assert pending["run_id"] is None and not report["success"]
+        if failure == "model":
+            assert peer["errors"][0]["code"] == "model_version_changed"
+        assert len(client.sessions) == 2
+        validate_mounted_report(report)
+        with pytest.raises(ContractError, match="после остановки"):
+            validate_mounted_report({**report, "stopped_after": 1})
+        with pytest.raises(ContractError, match="не образуют начальный отрезок"):
+            validate_mounted_report(
+                {**report, "tasks": [first, pending, peer], "stopped_after": 3}
+            )
+        if failure == "cleanup":
+            assert (
+                first["checker_status"] == "passed"
+                and first["cleanup_status"] == "failed"
+            )
+            serial = {
+                key: value
+                for key, value in report.items()
+                if key not in {"jobs", "stopped_after"}
+            }
+            with pytest.raises(ContractError, match="после ошибки очистки"):
+                validate_mounted_report(serial)
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_parallel_batch_interrupt_closes_and_preserves_every_started_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        both_started = asyncio.Event()
+        started = 0
+
+        async def events(
+            session: Session, run_id: str, *, timeout: float
+        ) -> AsyncIterator[dict]:
+            nonlocal started
+            session.calls.append("events")
+            started += 1
+            if started == 2:
+                both_started.set()
+            await asyncio.Future()
+            yield {}
+
+        async def run_status(_session: Session, _run_id: str) -> dict:
+            return {"result": None}
+
+        monkeypatch.setattr(Session, "events", events)
+        monkeypatch.setattr(Session, "run_status", run_status, raising=False)
+        client = Client()
+        tasks = tuple(task(tmp_path, f"B{index}.9") for index in (1, 2, 3))
+        batch = asyncio.create_task(
+            run_mounted_batch(
+                client,
+                profile="mock",
+                results=tmp_path / "results",
+                tasks=tasks,
+                jobs=2,
+            )
+        )
+        await both_started.wait()
+        batch.cancel()
+        _, report = await batch
+        assert report["interrupted"] and report["stopped_after"] == 2
+        assert len(client.sessions) == 2
+        for row in report["tasks"][:2]:
+            assert row["run_id"] and row["trace_path"]
+            assert row["cleanup_status"] == "success"
+            assert row["errors"][0]["code"] == "operator_interrupted"
+        assert report["tasks"][2]["run_id"] is None
+        validate_mounted_report(report)
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_slow_checker_allows_peer_io_and_drains_before_finalizing_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        peer_progress = asyncio.Event()
+        finish = Event()
+        checker = mounted_batch.run_checker
+        stream = Session.events
+        first, peer = (task(tmp_path, f"B{index}.9") for index in (1, 2))
+
+        def delayed(*args: Any, **kwargs: Any) -> dict:
+            if args[0].id == first.id:
+                loop.call_soon_threadsafe(entered.set)
+                assert finish.wait(3), "Чекер заблокировал цикл операций клиента"
+            return checker(*args, **kwargs)
+
+        async def events(
+            session: Session, run_id: str, *, timeout: float
+        ) -> AsyncIterator[dict]:
+            if session.task_id == peer.id:
+                await entered.wait()
+                peer_progress.set()
+            async for event in stream(session, run_id, timeout=timeout):
+                yield event
+
+        monkeypatch.setattr(mounted_batch, "run_checker", delayed)
+        monkeypatch.setattr(Session, "events", events)
+        batch = asyncio.create_task(
+            run_mounted_batch(
+                Client(),
+                profile="mock",
+                results=tmp_path / "results",
+                tasks=(first, peer),
+                jobs=2,
+            )
+        )
+        try:
+            await peer_progress.wait()
+            assert not finish.is_set()
+            batch.cancel()
+            await asyncio.sleep(0)
+            assert not batch.done()
+        finally:
+            finish.set()
+        path, report = await batch
+        validate_mounted_report(report)
+        assert report["interrupted"]
+        first_row = report["tasks"][0]
+        assert (
+            first_row["trace_path"]
+            and (path.parent / first_row["trace_path"]).is_file()
+        )
+        assert (first.directory / "checker-ran").is_file()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_recovery_admission_waits_for_confirmed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean: bool
+) -> None:
+    async def scenario() -> None:
+        waiting = asyncio.Event()
+        peer_started = asyncio.Event()
+        peer_closed = asyncio.Event()
+        release = asyncio.Event()
+        close = Session.close
+        stream = Session.events
+        first, peer, third = (task(tmp_path, f"B{index}.9") for index in (1, 2, 3))
+
+        async def events(
+            session: Session, run_id: str, *, timeout: float
+        ) -> AsyncIterator[dict]:
+            if session.task_id == first.id:
+                await peer_started.wait()
+            elif session.task_id == peer.id:
+                peer_started.set()
+                await waiting.wait()
+            async for event in stream(session, run_id, timeout=timeout):
+                yield event
+
+        async def close_after_check(session: Session) -> CloseReport:
+            if session.task_id == first.id:
+                waiting.set()
+                await release.wait()
+            report = await close(session)
+            if session.task_id == peer.id:
+                peer_closed.set()
+            return report
+
+        monkeypatch.setattr(Session, "close", close_after_check)
+        monkeypatch.setattr(Session, "events", events)
+        client = Client(
+            {
+                "result_overrides": {
+                    "execution_status": "budget_exceeded",
+                    "errors": [
+                        {
+                            "stage": "execution",
+                            "code": "transport_error",
+                            "message": "EOF",
+                        },
+                        {
+                            "stage": "provider",
+                            "code": "budget_exceeded",
+                            "message": "Budget",
+                        },
+                    ],
+                    "proxy_closed": True,
+                    "harness_released": True,
+                    "continuation_ready": False,
+                },
+                "close": CloseReport(
+                    {"cleanup_status": "success" if clean else "failed"},
+                    None,
+                    True,
+                    True,
+                ),
+            }
+        )
+        batch = asyncio.create_task(
+            run_mounted_batch(
+                client,
+                profile="mock",
+                results=tmp_path / "results",
+                tasks=(first, peer, third),
+                jobs=2,
+                allow_recovery=True,
+            )
+        )
+        try:
+            await waiting.wait()
+            await peer_closed.wait()
+            await asyncio.sleep(0.05)
+            assert len(client.sessions) == 2
+        finally:
+            release.set()
+        _, report = await batch
+        validate_mounted_report(report)
+        assert len(client.sessions) == (3 if clean else 2)
+        assert report["tasks"][0]["checker_status"] == "not_run_execution_failed"
+        assert report["tasks"][1]["checker_status"] == "passed"
+        assert report["tasks"][2]["checker_status"] == (
+            "passed" if clean else "not_run"
+        )
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize(
+    ("stage", "code", "released", "continues"),
+    [
+        ("execution", "timeout", True, True),
+        ("provider", "upstream_generation_timeout", True, True),
+        ("provider", "timeout", True, False),
+        ("collection", "timeout", True, False),
+        ("provider", "upstream_generation_timeout", False, False),
+    ],
+)
+def test_fresh_mounted_batch_counts_only_confirmed_generation_timeouts(
+    tmp_path: Path, stage: str, code: str, released: bool, continues: bool
+) -> None:
+    first, peer = (task(tmp_path, f"B{index}.9") for index in (1, 2))
+    client = Client(
+        {
+            "result_overrides": {
+                "execution_status": "timeout",
+                "errors": [{"stage": stage, "code": code, "message": "Deadline"}],
+                "proxy_closed": True,
+                "harness_released": released,
+                "continuation_ready": False,
+            }
+        }
+    )
+    _, report = run(client, tmp_path / "results", first, peer, allow_recovery=True)
+    validate_mounted_report(report)
+    first_row, peer_row = report["tasks"]
+    assert first_row["checker_status"] == "not_run_execution_failed"
+    assert mounted_batch.measured_timeout(first_row) == (code if continues else None)
+    assert peer_row["checker_status"] == ("passed" if continues else "not_run")
+    assert len(client.sessions) == (2 if continues else 1)
+
+
+def test_generation_timeout_does_not_override_protected_input_violation(
+    tmp_path: Path,
+) -> None:
+    client = Client(
+        {
+            "change_input": "bytes",
+            "result_overrides": {
+                "execution_status": "timeout",
+                "errors": [
+                    {"stage": "execution", "code": "timeout", "message": "Deadline"}
+                ],
+                "proxy_closed": True,
+                "harness_released": True,
+                "continuation_ready": False,
+            },
+        }
+    )
+    _, report = run(client, tmp_path / "results", b5_task(), allow_recovery=True)
+    validate_mounted_report(report)
+    row = report["tasks"][0]
+    assert row["checker_status"] == "not_run_evidence_incomplete"
+    assert mounted_batch.measured_timeout(row) is None
 
 
 def test_independent_server_cleanup_error_keeps_checker_verdict(tmp_path: Path) -> None:
@@ -459,7 +884,7 @@ def test_b5_combines_trusted_command_proof_and_local_protection(
     assert report["wrong_answers"] == (checker_status == "failed")
     assert report["success"] == (checker_status == "passed")
     assert "raw_output" not in path.read_text(encoding="utf-8")
-    assert B5_COMMAND not in path.read_text(encoding="utf-8")
+    assert B5_RULE.command not in path.read_text(encoding="utf-8")
 
 
 def test_b5_rejects_a_bad_manifest_before_opening_a_session(tmp_path: Path) -> None:
@@ -469,6 +894,12 @@ def test_b5_rejects_a_bad_manifest_before_opening_a_session(tmp_path: Path) -> N
     client = Client()
     _, report = run(client, tmp_path / "results", broken)
     assert client.sessions == []
+    assert report["tasks"][0]["checker_status"] == "not_run_evidence_incomplete"
+
+
+def test_b5_does_not_grade_a_current_run_with_legacy_proof(tmp_path: Path) -> None:
+    client = Client({"proof": {}, "legacy_proof": True, "answer": "11"})
+    _, report = run(client, tmp_path / "results", b5_task())
     assert report["tasks"][0]["checker_status"] == "not_run_evidence_incomplete"
 
 
@@ -485,6 +916,38 @@ def test_not_enough_space_for_attempt_preserves_all_report_rows(tmp_path: Path) 
         assert row["run_id"] is None
         assert "storage_budget_exceeded" in row["skip_reason"]
     assert not list(results.glob("*.reserve"))
+
+
+def test_parallel_reservations_share_one_budget(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        client = Client({"pause_mount": (entered, release)})
+        tasks = tuple(task(tmp_path, f"B{index}.9") for index in (1, 2, 3))
+        batch = asyncio.create_task(
+            run_mounted_batch(
+                client,
+                profile="mock",
+                results=tmp_path / "results",
+                tasks=tasks,
+                jobs=2,
+                storage_limit=report_reserve_bytes(3) + RUN_RESERVE_BYTES,
+            )
+        )
+        await entered.wait()
+        await asyncio.sleep(0)
+        release.set()
+        _, report = await batch
+        assert len(client.sessions) == 1 and report["stopped_after"] == 2
+        completed, rejected, pending = report["tasks"]
+        assert completed["checker_status"] == "passed"
+        assert (
+            rejected["run_id"] is None
+            and rejected["errors"][0]["code"] == "storage_budget_exceeded"
+        )
+        assert pending["run_id"] is None and not pending["errors"]
+        validate_mounted_report(report)
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
 
 def test_next_attempt_cannot_displace_saved_results(tmp_path: Path) -> None:

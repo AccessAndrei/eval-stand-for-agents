@@ -3,7 +3,6 @@
 import shutil
 from pathlib import Path
 
-from services.common import MOUNTED_SESSION_SLOTS as MOUNTED_SESSION_SLOTS
 from services.common.storage import Storage, StorageBudgetExceeded, sync_directory
 
 DOCKER_MIN_FREE_BYTES = 32_000_000

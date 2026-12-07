@@ -1,5 +1,7 @@
 """Жизненный цикл активных turn и восстановление контекста сессий."""
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import json
@@ -11,13 +13,21 @@ from pathlib import Path
 from aiohttp import web
 
 from contracts import ContractError
+from contracts.mounted import VERSION as WIRE_VERSION
 from contracts.mounted import validate_mounted
+from contracts.tool_evidence import CommandEvidenceRule, parse_command_evidence_rule
 from contracts.validation import is_storage_id
-from services.common import MOUNTED_SESSION_SLOTS
-from services.common.http import authenticated
+from services.common import MOUNTED_SESSION_SLOTS, mounted_session_slots
+from services.common.http import authenticated, read_json
 from services.harness.adapter import Adapter
 from services.harness.recovery import HarnessRecovery, RecoveryError
-from services.harness.settings import OWNER_ENV, bind_recovery_owner, configure
+from services.harness.settings import (
+    COMMIT,
+    OWNER_ENV,
+    bind_recovery_owner,
+    configure,
+    verify_codex_version,
+)
 
 
 @dataclass
@@ -26,15 +36,25 @@ class MountedChat:
     thread_id: str | None = None
 
 
-def mounted_launch(data: dict) -> tuple[str, str]:
+def mounted_launch(data: dict) -> tuple[str, str, CommandEvidenceRule | None]:
     if (
         not isinstance(data, dict)
         or data.keys()
-        != {"request", "project_id", "handle", "proxy_url", "inference_token", "model"}
+        != {
+            "version",
+            "request",
+            "project_id",
+            "handle",
+            "proxy_url",
+            "inference_token",
+            "model",
+            "command_evidence_rule",
+        }
+        or data["version"] != WIRE_VERSION
         or any(
             not isinstance(value, str) or not value
             for key, value in data.items()
-            if key != "request"
+            if key not in {"request", "command_evidence_rule"}
         )
     ):
         raise web.HTTPBadRequest(text="invalid_mounted_launch")
@@ -59,14 +79,22 @@ def mounted_launch(data: dict) -> tuple[str, str]:
             },
         )
         validate_mounted(
-            "run_start", {key: launch[key] for key in ("run_id", "prompt", "timeout_s")}
+            "run_start",
+            {key: launch[key] for key in ("version", "run_id", "prompt", "timeout_s")},
         )
-    except ContractError as error:
+        raw_rule = data["command_evidence_rule"]
+        rule = None if raw_rule is None else parse_command_evidence_rule(raw_rule)
+    except ValueError as error:
         raise web.HTTPBadRequest(text="invalid_mounted_launch") from error
     if not is_storage_id(data["project_id"]):
         raise web.HTTPBadRequest(text="invalid_mounted_launch")
-    encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
-    return launch["session_id"], hashlib.sha256(encoded).hexdigest()
+    fingerprint_fields = {key: value for key, value in data.items() if key != "version"}
+    if rule is None:
+        del fingerprint_fields["command_evidence_rule"]
+    encoded = json.dumps(
+        fingerprint_fields, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return launch["session_id"], hashlib.sha256(encoded).hexdigest(), rule
 
 
 def create_app(
@@ -76,9 +104,15 @@ def create_app(
     manager_token: str,
     *,
     mounted_state: Path = Path("/tmp/eval-stand-mounted-codex"),
+    session_slots: int | str = MOUNTED_SESSION_SLOTS,
 ) -> web.Application:
+    slot_limit = mounted_session_slots(session_slots)
+    harness_provenance = {"name": "codex", "commit": COMMIT}
     state = state.absolute()
-    app = web.Application(middlewares=[authenticated(token)], client_max_size=2_500_000)
+    app = web.Application(
+        middlewares=[authenticated(token, version=WIRE_VERSION)],
+        client_max_size=2_500_000,
+    )
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     recovery = HarnessRecovery(state, mounted_state=mounted_state)
     active: dict[str, tuple[Adapter, asyncio.Task[None], str]] = {}
@@ -92,13 +126,13 @@ def create_app(
 
     async def startup(application: web.Application) -> None:
         nonlocal ready
-        restored = await recovery.reconcile(controls_only=True)
+        restored = await recovery.reconcile()
         for run_id, status in restored.items():
             if not status["released"]:
                 unreleased[run_id] = None
-            if "session_id" in status:
-                # После перезапуска контекст чата недоступен.
-                fenced_sessions.add(status["session_id"])
+            # После перезапуска контекст чата недоступен.
+            fenced_sessions.add(status["session_id"])
+        harness_provenance["version"] = await verify_codex_version()
         ready = True
 
     async def run_attempt(
@@ -110,6 +144,7 @@ def create_app(
         chat: MountedChat,
     ) -> None:
         run_id = launch["run_id"]
+        observed_harness = {}
         try:
             try:
                 result = await adapter.run(
@@ -117,7 +152,6 @@ def create_app(
                 )
             except Exception:
                 await adapter.cancel()
-                adapter.record_diagnostic()
                 result = {
                     **adapter.snapshot(),
                     "execution_status": "transport_error",
@@ -127,7 +161,9 @@ def create_app(
                 recent_messages[launch["session_id"], run_id] = messages
                 if len(recent_messages) > 16:
                     recent_messages.popitem(last=False)
-            result = await recovery.complete(run_id, result)
+            if result.get("turn_id"):
+                observed_harness["harness_provenance"] = harness_provenance
+            result = await recovery.complete(run_id, {**result, **observed_harness})
         except (RecoveryError, OSError, ValueError):
             result = {
                 **adapter.snapshot(),
@@ -135,9 +171,12 @@ def create_app(
                 "released": False,
                 "evidence_complete": False,
                 "cleanup_error": "harness_cleanup_unconfirmed",
+                **observed_harness,
             }
             result.pop("messages", None)
-        result.update(version="v1", run_id=run_id, session_id=launch["session_id"])
+        result.update(
+            version=WIRE_VERSION, run_id=run_id, session_id=launch["session_id"]
+        )
         async with lock:
             if result["released"] and result.get("continuation_safe") is True:
                 chat.thread_id = result["thread_id"]
@@ -149,9 +188,10 @@ def create_app(
 
     async def health(request: web.Request) -> web.Response:
         usable = ready and not unreleased
-        busy = not usable or len(active) >= MOUNTED_SESSION_SLOTS
+        busy = not usable or len(active) >= slot_limit
         return web.json_response(
             {
+                "version": WIRE_VERSION,
                 "status": "ready" if usable else "blocked",
                 "ready": usable and not busy,
                 "busy": busy,
@@ -160,8 +200,8 @@ def create_app(
         )
 
     async def launch(request: web.Request) -> web.Response:
-        data = await request.json()
-        session_id, fingerprint = mounted_launch(data)
+        data = await read_json(request)
+        session_id, fingerprint, rule = mounted_launch(data)
         launch = data["request"]
         run_id = launch["run_id"]
         async with lock:
@@ -172,29 +212,35 @@ def create_app(
                     fingerprint,
                 ):
                     raise web.HTTPConflict(text="run_conflict")
-                return web.json_response({"run_id": run_id, "accepted": True})
+                return web.json_response(
+                    {"version": WIRE_VERSION, "run_id": run_id, "accepted": True}
+                )
             if (
                 not ready
                 or unreleased
-                or len(active) >= MOUNTED_SESSION_SLOTS
+                or len(active) >= slot_limit
                 or run_id in active
                 or any(session_id == scope for _, _, scope in active.values())
             ):
                 raise web.HTTPConflict(text="busy")
             if session_id in fenced_sessions or recovery.session_closed(session_id):
                 return web.json_response(
-                    {"error": "harness_context_unavailable"}, status=409
+                    {"version": WIRE_VERSION, "error": "harness_context_unavailable"},
+                    status=409,
                 )
             chat = chats.get(session_id)
             binding = (data["project_id"], data["handle"], data["model"])
             if chat is not None and chat.binding != binding:
                 return web.json_response(
-                    {"error": "harness_context_unavailable"}, status=409
+                    {"version": WIRE_VERSION, "error": "harness_context_unavailable"},
+                    status=409,
                 )
             registered = False
             try:
                 home, nonce = recovery.begin_attempt(run_id, session_id, fingerprint)
                 registered = True
+                secrets = (token, manager_token, data["inference_token"], nonce)
+                thread_id = chat.thread_id if chat is not None else None
                 env = configure(
                     home,
                     manager_url=manager_url,
@@ -209,6 +255,11 @@ def create_app(
                     reuse_home=chat is not None,
                 )
                 bind_recovery_owner(home, nonce)
+                adapter = Adapter(
+                    secrets=secrets,
+                    resume_thread_id=thread_id,
+                    command_evidence_rule=rule,
+                )
             except (RecoveryError, OSError, ValueError) as error:
                 unreleased[run_id] = None
                 fenced_sessions.add(session_id)
@@ -224,16 +275,13 @@ def create_app(
             env[OWNER_ENV] = nonce
             if chat is None:
                 chat = chats[session_id] = MountedChat(binding)
-            adapter = Adapter(
-                os.environ.get("CODEX_BINARY", "/usr/local/bin/codex"),
-                (token, manager_token, data["inference_token"], nonce),
-                resume_thread_id=chat.thread_id,
-            )
             task = asyncio.create_task(
                 run_attempt(adapter, launch, data["model"], home, env, chat)
             )
             active[run_id] = (adapter, task, session_id)
-        return web.json_response({"run_id": run_id, "accepted": True}, status=202)
+        return web.json_response(
+            {"version": WIRE_VERSION, "run_id": run_id, "accepted": True}, status=202
+        )
 
     def _receipt(run_id: str) -> dict | None:
         try:
@@ -264,7 +312,7 @@ def create_app(
                 **adapter.snapshot(),
                 "done": False,
                 "released": False,
-                "version": "v1",
+                "version": WIRE_VERSION,
                 "run_id": run_id,
                 "session_id": session_id,
                 "cleanup_error": None,
@@ -282,6 +330,8 @@ def create_app(
         return web.json_response(snapshot)
 
     async def cancel(request: web.Request) -> web.Response:
+        if await read_json(request) != {"version": WIRE_VERSION}:
+            raise web.HTTPBadRequest(text="invalid_mounted_cancel")
         scoped_session = session_scope(request)
         run_id = request.match_info["run_id"]
         pair = active.get(run_id)
@@ -302,9 +352,11 @@ def create_app(
             try:
                 recovery.close_session(session_id)
             except (RecoveryError, OSError):
-                return web.json_response({"error": "cleanup_failed"}, status=503)
+                return web.json_response(
+                    {"version": WIRE_VERSION, "error": "cleanup_failed"}, status=503
+                )
             fenced_sessions.discard(session_id)
-        return web.json_response({"cleanup_status": "success"})
+        return web.json_response({"version": WIRE_VERSION, "cleanup_status": "success"})
 
     async def shutdown(application: web.Application) -> None:
         nonlocal ready
@@ -338,6 +390,9 @@ if __name__ == "__main__":
             Path(os.environ.get("HARNESS_STATE", "/state")),
             os.environ["MANAGER_TUNNEL_URL"],
             os.environ["MANAGER_TOKEN"],
+            session_slots=os.environ.get(
+                "MOUNTED_SESSION_SLOTS", str(MOUNTED_SESSION_SLOTS)
+            ),
         ),
         port=8083,
         access_log=None,

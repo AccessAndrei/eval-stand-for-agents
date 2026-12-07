@@ -18,6 +18,10 @@ from pathlib import Path
 import asyncssh
 from aiohttp import web
 
+from services.common import (
+    WORKSPACE_SSH_KEEPALIVE_INTERVAL_S,
+    WORKSPACE_SSH_KEEPALIVE_MISSES,
+)
 from services.common.http import authenticated
 from services.common.storage import atomic_json, sync_directory
 
@@ -302,6 +306,15 @@ class ReverseClient(asyncssh.SSHClient):
             self.slot.owner = None
 
     def connection_lost(self, exc: Exception | None) -> None:
+        if self.slot is not None and not self.slot.revoked and self.sftp_ready:
+            LOGGER.warning(
+                "workspace_ssh_lost ref=%s error_type=%s disconnect_code=%s keepalive_timeout=%s",
+                self.slot.ref,
+                type(exc).__name__ if exc is not None else "eof",
+                exc.code if isinstance(exc, asyncssh.DisconnectError) else None,
+                isinstance(exc, asyncssh.ConnectionLost)
+                and exc.reason == "Server not responding to keepalive",
+            )
         if self.lifecycle is None:
             self.release()
 
@@ -346,12 +359,17 @@ class ReverseClient(asyncssh.SSHClient):
                     return
                 listener.close()
                 reader, writer = peer.result()
-                await bridge(reader, writer, ssh_in, ssh_out, sftp_closed)
+                end = await bridge(reader, writer, ssh_in, ssh_out, sftp_closed)
+                LOGGER.info("workspace_sftp_closed ref=%s source=%s", slot.ref, end)
             finally:
                 sftp_closed.cancel()
                 await asyncio.gather(sftp_closed, return_exceptions=True)
         except (OSError, TimeoutError, asyncssh.Error) as error:
-            LOGGER.warning("Ошибка SFTP для %s: %s", slot.ref, error)
+            LOGGER.warning(
+                "workspace_sftp_failed ref=%s error_type=%s",
+                slot.ref,
+                type(error).__name__,
+            )
         finally:
             self.sftp_ready = False
             self.abort()
@@ -384,7 +402,7 @@ async def bridge(
     ssh_in: asyncssh.SSHWriter[bytes],
     ssh_out: asyncssh.SSHReader[bytes],
     sftp_closed: asyncio.Task[None],
-) -> None:
+) -> str:
     transfers = (
         asyncio.create_task(pipe_stream(reader, ssh_in)),
         asyncio.create_task(pipe_stream(ssh_out, writer)),
@@ -395,6 +413,9 @@ async def bridge(
         )
         for task in done:
             task.result()
+        if sftp_closed in done or transfers[1] in done:
+            return "sftp_peer"
+        return "sshfs_peer"
     finally:
         for task in transfers:
             task.cancel()
@@ -427,8 +448,8 @@ def create_app(
             password_auth=False,
             disable_trivial_auth=True,
             login_timeout=8,
-            keepalive_interval=3,
-            keepalive_count_max=2,
+            keepalive_interval=WORKSPACE_SSH_KEEPALIVE_INTERVAL_S,
+            keepalive_count_max=WORKSPACE_SSH_KEEPALIVE_MISSES,
         )
         try:
             yield

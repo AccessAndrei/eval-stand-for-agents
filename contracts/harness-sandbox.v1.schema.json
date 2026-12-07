@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eval-stand.local/contracts/harness-sandbox-v1",
+  "title": "Харнес ↔ сандбокс v1",
+  "anyOf": [
+    {"$ref": "mounted-v1#/$defs/manager_provision"},
+    {"$ref": "mounted-v1#/$defs/manager_admission_status"},
+    {"$ref": "mounted-v1#/$defs/manager_environment_status"},
+    {"$ref": "mounted-v1#/$defs/manager_turn", "unevaluatedProperties": false},
+    {"$ref": "mounted-v1#/$defs/manager_collection"},
+    {"$ref": "mounted-v1#/$defs/manager_release"},
+    {"$ref": "mounted-v1#/$defs/executor_tool_request"},
+    {"$ref": "mounted-v1#/$defs/executor_reply"},
+    {"$ref": "mounted-v1#/$defs/executor_process_event"},
+    {"$ref": "mounted-v1#/$defs/run_result"},
+    {"$ref": "mounted-v1#/$defs/gateway_error"}
+  ]
+}

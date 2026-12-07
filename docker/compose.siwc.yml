@@ -1,0 +1,12 @@
+services:
+  llm-proxy:
+    environment:
+      MODEL_ID: ${MODEL_ID:-}
+      SIWC_TOKEN_FILE: /run/siwc/access/access_token
+    volumes:
+      - type: bind
+        source: ./.auth/siwc/access
+        target: /run/siwc/access
+        read_only: true
+        bind:
+          create_host_path: false

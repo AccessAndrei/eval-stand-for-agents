@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 MOCK_BUDGET = "mock-utf8-quarter-v1"
 OBSERVED_BUDGET = "observed-usage-v1"
+SIWC_ENDPOINT = "https://api.openai.com/v1"
 
 
 class ProfileError(ValueError):
@@ -41,11 +42,12 @@ class Profile:
     protocol: str
     auth: str
     timeout_s: float
-    output_limit: int
+    output_limit: int | None
     budget_mechanism: str | None
     enabled: bool = True
     budget_mode: str = "strict"
     api_key_env: str | None = None
+    token_limit: int | None = None
 
     def compatible(self) -> None:
         """Проверить статическую конфигурацию; ключ читает только proxy."""
@@ -86,25 +88,44 @@ class Profile:
         if (
             type(self.timeout_s) not in {int, float}
             or not math.isfinite(self.timeout_s)
-            or not 0 < self.timeout_s <= 180
+            or not 0 < self.timeout_s <= 600
         ):
             raise ProfileError("invalid_timeout")
-        if type(self.output_limit) is not int or not 1 <= self.output_limit <= 30_000:
+        if self.auth == "siwc":
+            if self.endpoint != SIWC_ENDPOINT or self.api_key_env is not None:
+                raise ProfileError("invalid_siwc_profile")
+            if self.output_limit is not None:
+                raise ProfileError("invalid_output_limit")
+        elif type(self.output_limit) is not int or not 1 <= self.output_limit <= 30_000:
             raise ProfileError("invalid_output_limit")
+        if self.token_limit is not None and (
+            self.budget_mode != "observed_usage"
+            or type(self.token_limit) is not int
+            or self.token_limit <= 0
+        ):
+            raise ProfileError("invalid_token_limit")
         if self.budget_mode == "strict":
             if self.budget_mechanism != MOCK_BUDGET or self.auth != "none":
                 raise ProfileError("token_bound_unverified")
         elif self.budget_mode == "observed_usage":
-            if self.auth != "api_key" or self.budget_mechanism != OBSERVED_BUDGET:
+            if (
+                self.auth not in {"api_key", "siwc"}
+                or self.budget_mechanism != OBSERVED_BUDGET
+            ):
                 raise ProfileError("observed_profile_unverified")
-            if not isinstance(self.api_key_env, str) or not self.api_key_env:
+            if self.auth == "api_key" and (
+                not isinstance(self.api_key_env, str) or not self.api_key_env
+            ):
                 raise ProfileError("api_key_env_required")
         else:
             raise ProfileError("invalid_budget_mode")
 
     def snapshot(self) -> dict[str, Any]:
         """Только неизменяемые параметры; credentials в Profile не хранятся."""
-        return asdict(self)
+        snapshot = asdict(self)
+        if self.token_limit is None:
+            del snapshot["token_limit"]
+        return snapshot
 
 
 def load_profiles(

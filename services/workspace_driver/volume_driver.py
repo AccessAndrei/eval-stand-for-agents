@@ -47,6 +47,7 @@ class MountProcesses:
     sshfs: subprocess.Popen[bytes]
     probe: subprocess.Popen[bytes] | None = None
     ready: bool = False
+    loss_reported: bool = False
 
     def stop(self) -> None:
         _stop(self.sshfs)
@@ -165,12 +166,27 @@ class WorkspaceDriver:
     def _describe(self, volume: Volume) -> dict[str, Any]:
         target = self._mounts / volume.name
         active = mounted(target)
+        ready = active and self._ready(volume)
+        processes = self._processes.get(volume.name)
+        if (
+            processes is not None
+            and processes.ready
+            and not ready
+            and not processes.loss_reported
+        ):
+            processes.loss_reported = True
+            LOG.warning(
+                "workspace_mount_lost volume=%s mounted=%s sshfs_exit=%s",
+                volume.name,
+                active,
+                processes.sshfs.poll(),
+            )
         return {
             "Name": volume.name,
             "Mountpoint": str(target),
             "Status": {
                 "Mounted": active,
-                "Ready": active and self._ready(volume),
+                "Ready": ready,
                 "Mode": volume.mode,
             },
         }

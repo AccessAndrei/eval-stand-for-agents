@@ -1,14 +1,76 @@
 """Чистые настройки экземпляра, закреплённая удалённая среда."""
 
+import asyncio
 import json
 import os
 import sys
 from pathlib import Path
 
+from services.common.processes import read_bounded, stop_group
+
+CODEX_EXECUTABLE = "/usr/local/bin/codex"
+CODEX_VERSION_TIMEOUT_S = 10
 VERSION = "0.159.3"
 COMMIT = "01fc69f4026735edfdf6789820549727a4867b11"
 OWNER_ENV = "EVAL_STAND_ATTEMPT_OWNER"
 ROUTING_FILES = ("config.toml", "environments.toml", "models.json")
+
+
+def _load_model_efforts() -> dict[str, str]:
+    path = Path(__file__).resolve().parents[2] / "config/codex-models.json"
+    efforts = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(efforts, dict) or any(
+        not model.strip()
+        or effort
+        not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+        for model, effort in efforts.items()
+    ):
+        raise ValueError(f"Недопустимый уровень reasoning в {path}")
+    return efforts
+
+
+_MODEL_EFFORTS = _load_model_efforts()
+
+
+def reasoning_effort(model: str) -> str:
+    return _MODEL_EFFORTS.get(model, "medium")
+
+
+async def verify_codex_version() -> str:
+    process: asyncio.subprocess.Process | None = None
+    reader: asyncio.Task[tuple[bytes, bool]] | None = None
+    try:
+        async with asyncio.timeout(CODEX_VERSION_TIMEOUT_S):
+            process = await asyncio.create_subprocess_exec(
+                CODEX_EXECUTABLE,
+                "--version",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            )
+            assert process.stdout
+            reader = asyncio.create_task(read_bounded(process.stdout, 1024))
+            await process.wait()
+            output, truncated = await reader
+    finally:
+        if process is not None:
+            try:
+                if not await stop_group(process):
+                    raise RuntimeError("codex_version_probe_cleanup_unconfirmed")
+            finally:
+                if reader is not None:
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+    assert process is not None
+    version_line = output.strip()
+    if (
+        process.returncode != 0
+        or truncated
+        or version_line != f"codex-cli {VERSION}".encode()
+    ):
+        raise ValueError("unsupported_codex_version")
+    return version_line.removeprefix(b"codex-cli ").decode("ascii")
 
 
 def _write_setting(path: Path, data: str) -> None:
@@ -58,6 +120,7 @@ def configure(
     _write_setting(home / "environments.toml", "\n".join(env_toml) + "\n")
     config = [
         f"model = {quote(model)}",
+        f"model_reasoning_effort = {quote(reasoning_effort(model))}",
         'model_provider = "stand"',
         'approval_policy = "never"',
         'web_search = "disabled"',
@@ -75,10 +138,17 @@ def configure(
         "supports_websockets = false",
         "request_max_retries = 0",
         "stream_max_retries = 0",
+        "stream_idle_timeout_ms = 610000",
         "[features]",
         "unified_exec = true",
         "multi_agent = false",
         "hooks = false",
+        "goals = false",
+        "apps = false",
+        "plugins = false",
+        "skill_mcp_dependency_install = false",
+        "[tools.experimental_request_user_input]",
+        "enabled = false",
     ]
     catalog = home / "models.json"
     _write_setting(catalog, json.dumps({"models": [sandbox_model(model)]}))
@@ -98,11 +168,15 @@ def sandbox_model(model: str) -> dict:
     Model id остаётся исходным; поля выбора инструментов — API Codex 0.159.3.
     Системная инструкция относится к стенду, а не к desktop-среде upstream.
     """
+    effort = reasoning_effort(model)
     return {
         "slug": model,
         "display_name": model,
         "description": None,
-        "supported_reasoning_levels": [],
+        "default_reasoning_level": effort,
+        "supported_reasoning_levels": [
+            {"effort": effort, "description": f"{effort.capitalize()} reasoning effort"}
+        ],
         "shell_type": "unified_exec",
         "tool_mode": "direct",
         "use_responses_lite": False,

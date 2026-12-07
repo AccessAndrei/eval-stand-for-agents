@@ -3,6 +3,7 @@
 import asyncio
 import json
 from copy import deepcopy
+from decimal import Decimal
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from services.common import http as common_http
 from services.sandbox_manager import manager as manager_module
+from services.sandbox_manager import server as manager_server
 from services.sandbox_manager.docker import DockerError, DockerReply
 from services.sandbox_manager.manager import Manager, ManagerError
 from services.sandbox_manager.provenance import (
@@ -158,24 +161,6 @@ def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Manager:
     )
 
 
-@run_async
-async def test_shutdown_v1_requires_authentication_and_stops_admission(
-    manager: Manager,
-) -> None:
-    token = "management-test-token-not-secret-0000"
-    authorization = {"Authorization": f"Bearer {token}"}
-    async with TestClient(
-        TestServer(create_app(manager, token, tunnel_port=None))
-    ) as client:
-        assert (await client.post("/v1/shutdown")).status == 401
-        assert (await client.post("/v0/shutdown", headers=authorization)).status == 404
-        assert not manager.closing
-        response = await client.post("/v1/shutdown", headers=authorization)
-        assert response.status == 200
-        assert await response.json() == {"status": "stopped"}
-        assert manager.closing
-
-
 @pytest.fixture
 def mounted_request() -> dict:
     return {
@@ -188,10 +173,83 @@ def mounted_request() -> dict:
 
 
 @run_async
-async def test_manager_finalizer_cleans_before_waiting_for_connect_clients(
+async def test_admission_http_versions_requests_replies_and_errors(
+    manager: Manager, mounted_request: dict
+) -> None:
+    token = "management-test-token-not-secret-0000"
+    headers = {"Authorization": f"Bearer {token}"}
+    path = "/v1/environments/admit"
+    async with TestClient(
+        TestServer(create_app(manager, token, tunnel_port=None))
+    ) as client:
+        denied = await client.post(path, json=mounted_request)
+        assert denied.status == 401
+        assert await denied.json() == {"version": "v1", "error": "unauthorized"}
+        malformed = await client.post(path, headers=headers, data="{")
+        assert malformed.status == 400
+        assert await malformed.json() == {"version": "v1", "error": "invalid_request"}
+        invalid_charset = await client.post(
+            path,
+            headers={**headers, "Content-Type": "application/json; charset=unknown"},
+            data=json.dumps(mounted_request).encode("utf-8"),
+        )
+        assert invalid_charset.status == 400
+        assert await invalid_charset.json() == {
+            "version": "v1",
+            "error": "invalid_request",
+        }
+        missing_version = {
+            key: value for key, value in mounted_request.items() if key != "version"
+        }
+        for body in (missing_version, {**mounted_request, "version": "v0"}):
+            rejected = await client.post(path, headers=headers, json=body)
+            assert rejected.status == 400
+            assert await rejected.json() == {
+                "version": "v1",
+                "error": "invalid_workspace_request",
+            }
+        assert not manager._path(mounted_request["session_id"]).exists()
+        returned = await client.delete(path, headers=headers, json=mounted_request)
+        assert returned.status == 200
+        assert await returned.json() == {"version": "v1", "status": "released"}
+        admitted = await client.post(path, headers=headers, json=mounted_request)
+        assert admitted.status == 200
+        assert await admitted.json() == {"version": "v1", "status": "reserved"}
+
+
+@run_async
+async def test_admission_body_deadline_precedes_manager_operation(
+    manager: Manager, mounted_request: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stalled_body(request: web.Request) -> None:
+        await asyncio.Event().wait()
+
+    token = "management-test-token-not-secret-0000"
+    monkeypatch.setattr(common_http, "REQUEST_BODY_TIMEOUT", 0.01)
+    monkeypatch.setattr(web.Request, "json", stalled_body)
+    async with TestClient(
+        TestServer(create_app(manager, token, tunnel_port=None))
+    ) as client:
+        async with asyncio.timeout(1):
+            response = await client.post(
+                "/v1/environments/admit",
+                headers={"Authorization": f"Bearer {token}"},
+                json=mounted_request,
+            )
+        assert response.status == 408
+        assert await response.json() == {
+            "version": "v1",
+            "error": "request_body_timeout",
+        }
+        assert not manager._path(mounted_request["session_id"]).exists()
+
+
+@run_async
+async def test_manager_starts_on_multicore_engine_and_cleans_before_waiting_for_connect(
     manager: Manager, mounted_request: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     listener_closed = asyncio.Event()
+    command = manager.docker.command
 
     class Tunnel:
         def close(self) -> None:
@@ -205,8 +263,21 @@ async def test_manager_finalizer_cleans_before_waiting_for_connect_clients(
     async def serve_tunnel(*args: object) -> Tunnel:
         return Tunnel()
 
-    monkeypatch.setattr("services.sandbox_manager.server.serve_tunnel", serve_tunnel)
-    runner = web.AppRunner(create_app(manager, "manager-token-for-finalizer"))
+    async def engine_command(args: list[str], **kwargs: Any) -> DockerReply:
+        if args == ["info", "--format", "{{.NCPU}}"]:
+            return DockerReply(b"8\n", b"", 0)
+        return await command(args, **kwargs)
+
+    apps: list[web.Application] = []
+    monkeypatch.setattr(manager.docker, "command", engine_command)
+    monkeypatch.setattr(manager_server, "serve_tunnel", serve_tunnel)
+    monkeypatch.setattr(manager_server, "manager_from_environment", lambda: manager)
+    monkeypatch.setattr(web, "run_app", lambda app, **_: apps.append(app))
+    monkeypatch.setenv("MANAGER_TOKEN", "manager-token-for-finalizer")
+    monkeypatch.delenv("RUNTIME_PROVENANCE_FILE", raising=False)
+    manager_server.main()
+    [app] = apps
+    runner = web.AppRunner(app)
     await runner.setup()
     opened = await manager.provision_mounted(mounted_request)
     manager._path(opened["session_id"]).unlink()
@@ -266,6 +337,79 @@ async def test_mounted_journal_with_previous_version_still_reopens(
     assert await manager.lookup_mounted(session_id, "test") == opened
 
 
+@pytest.mark.parametrize(
+    ("configured", "slots", "nano_cpus"),
+    [(False, 2, 120_000_000), (True, 4, 500_000_000), (True, 1, 1_000_000_000)],
+)
+@run_async
+async def test_runtime_capacity_reaches_sandbox_and_manager_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mounted_request: dict,
+    configured: bool,
+    slots: int,
+    nano_cpus: int,
+) -> None:
+    monkeypatch.setenv("MANAGER_STATE", str(tmp_path))
+    monkeypatch.setenv("PROJECT_ID", mounted_request["project_id"])
+    monkeypatch.setenv("WORKSPACE_IPC_VOLUME", "test-workspace-ipc")
+    monkeypatch.delenv("MOUNTED_SESSION_SLOTS", raising=False)
+    monkeypatch.delenv("SANDBOX_NANO_CPUS", raising=False)
+    if configured:
+        monkeypatch.setenv("MOUNTED_SESSION_SLOTS", str(slots))
+        monkeypatch.setenv("SANDBOX_NANO_CPUS", str(nano_cpus))
+    docker = FakeDocker()
+    monkeypatch.setattr(manager_module, "Docker", lambda: docker)
+    monkeypatch.setattr(manager_module, "WorkspaceDriver", FakeWorkspaceDriver)
+    manager = manager_server.manager_from_environment()
+    requests = [
+        {
+            **mounted_request,
+            "session_id": f"{slot:032x}",
+            "workspace_ref": f"{slot + 9:032x}",
+        }
+        for slot in range(slots + 1)
+    ]
+    await asyncio.gather(*(manager.admit_mounted(request) for request in requests[:-1]))
+    with pytest.raises(ManagerError, match="busy"):
+        await manager.admit_mounted(requests[-1])
+    ready = await manager.provision_mounted(requests[0])
+    assert ready["state"] == "ready"
+    [create] = [command for command in docker.calls if command[0] == "create"]
+    assert Decimal(create[create.index("--cpus") + 1]) * 1_000_000_000 == nano_cpus
+    assert create[create.index("--memory") + 1] == "320000000"
+    assert create[create.index("--pids-limit") + 1] == "64"
+    collector = manager.limits.collector_args()
+    assert collector[collector.index("--cpus") + 1] == "0.10"
+    await manager.shutdown()
+    assert not docker.containers and not docker.volumes
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MOUNTED_SESSION_SLOTS", "0"),
+        ("MOUNTED_SESSION_SLOTS", "5"),
+        ("MOUNTED_SESSION_SLOTS", "many"),
+        ("SANDBOX_NANO_CPUS", "119990000"),
+        ("SANDBOX_NANO_CPUS", "120000001"),
+        ("SANDBOX_NANO_CPUS", "1010000000"),
+        ("SANDBOX_NANO_CPUS", "0.5"),
+    ],
+)
+def test_manager_refuses_invalid_capacity_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv("MANAGER_STATE", str(tmp_path / "manager"))
+    monkeypatch.setenv("WORKSPACE_IPC_VOLUME", "test-workspace-ipc")
+    monkeypatch.delenv("MOUNTED_SESSION_SLOTS", raising=False)
+    monkeypatch.delenv("SANDBOX_NANO_CPUS", raising=False)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError):
+        manager_server.manager_from_environment()
+    assert not (tmp_path / "manager").exists()
+
+
 @run_async
 async def test_parallel_mounted_sessions_hold_slot_through_ssh_cleanup(
     manager: Manager, mounted_request: dict
@@ -276,7 +420,7 @@ async def test_parallel_mounted_sessions_hold_slot_through_ssh_cleanup(
         await asyncio.gather(
             manager.admit_mounted(mounted_request), manager.admit_mounted(second)
         )
-        == [{"status": "reserved"}] * 2
+        == [{"version": "v1", "status": "reserved"}] * 2
     )
     assert manager.docker.calls == []
     opened, another = await asyncio.gather(
@@ -301,9 +445,13 @@ async def test_parallel_mounted_sessions_hold_slot_through_ssh_cleanup(
     with pytest.raises(ManagerError, match="busy"):
         await manager.admit_mounted(third)
     assert await manager.return_mounted_admission(mounted_request) == {
-        "status": "released"
+        "version": "v1",
+        "status": "released",
     }
-    assert await manager.admit_mounted(third) == {"status": "reserved"}
+    assert await manager.admit_mounted(third) == {
+        "version": "v1",
+        "status": "reserved",
+    }
     assert (
         await manager.lookup_mounted(second["session_id"], second["project_id"])
         == another
@@ -328,13 +476,17 @@ async def test_storage_refusal_preserves_accepted_session_and_cleanup_reserve(
     run = {**request, "run_id": "c" * 32, "timeout_s": 15}
     await manager.reserve_mounted_run(run, opened["handle"])
     manager.capacity.minimum_free = 10**18
-    assert await manager.admit_mounted(mounted_request) == {"status": "reserved"}
+    assert await manager.admit_mounted(mounted_request) == {
+        "version": "v1",
+        "status": "reserved",
+    }
     status = await manager.reserve_mounted_run(run, opened["handle"])
     assert status["run_id"] == run["run_id"]
     released = await manager.release_mounted(request, opened["handle"])
     assert released["cleanup_status"] == "success"
     assert await manager.return_mounted_admission(mounted_request) == {
-        "status": "released"
+        "version": "v1",
+        "status": "released",
     }
     assert not list(manager.capacity.storage.root.glob("*.reserve"))
     assert manager._path(opened["session_id"]).exists()
@@ -526,10 +678,82 @@ async def test_cancel_before_executor_admission_can_release_turn_without_new_exe
 
 
 @run_async
+async def test_collect_does_not_block_another_sessions_connect(
+    manager: Manager, mounted_request: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = await manager.provision_mounted(mounted_request)
+    second = await manager.provision_mounted(
+        {**mounted_request, "session_id": "c" * 32, "workspace_ref": "d" * 32}
+    )
+    run_id = "f" * 32
+
+    def control(environment: dict) -> dict:
+        return {
+            **{
+                key: environment[key]
+                for key in ("version", "project_id", "session_id", "handle")
+            },
+            "run_id": run_id,
+        }
+
+    async def spawn(args: list[str]) -> Any:
+        process = SimpleNamespace(stdout=asyncio.StreamReader())
+        process.stdout.feed_data(bytes.fromhex(args[-2]))
+        return process
+
+    async def stop(_process: Any, *, timeout: float) -> bool:
+        return True
+
+    collector_started = asyncio.Event()
+    collector_can_finish = asyncio.Event()
+    writer_control = manager._writer_control
+
+    async def wait_on_first(record: dict, sandbox_id: str, action: str) -> None:
+        if record["run_id"] == first["session_id"] and action == "kill_frozen":
+            collector_started.set()
+            await collector_can_finish.wait()
+        await writer_control(record, sandbox_id, action)
+
+    monkeypatch.setattr(manager.docker, "spawn", spawn, raising=False)
+    monkeypatch.setattr(manager_module, "stop_group", stop)
+    monkeypatch.setattr(manager, "_writer_control", wait_on_first)
+    for environment in (first, second):
+        await manager.reserve_mounted_run(
+            {**control(environment), "timeout_s": 25}, environment["handle"]
+        )
+    first_link = await manager.connect_mounted(
+        first["handle"], run_id, "test", first["session_id"]
+    )
+    await manager.close_mounted_executor(first_link)
+    collect = asyncio.create_task(
+        manager.collect_mounted_run(control(first), first["handle"])
+    )
+    try:
+        async with asyncio.timeout(2):
+            await collector_started.wait()
+            second_link = await manager.connect_mounted(
+                second["handle"], run_id, "test", second["session_id"]
+            )
+            assert second_link.entered.is_set() and not collect.done()
+    finally:
+        collector_can_finish.set()
+        result = await collect
+    assert result["writers_stopped"]
+    await manager.shutdown()
+    assert not manager.mounted_executors
+    assert not manager.docker.containers and not manager.docker.volumes
+
+
+@pytest.mark.parametrize(
+    "closure", ["manager_stop", "broken_pipe", "client_eof", "both_eof", "executor_eof"]
+)
+@run_async
 async def test_collect_drains_connected_executor_before_freezing(
     manager: Manager,
     mounted_request: dict,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    closure: str,
 ) -> None:
     opened = await manager.provision_mounted(mounted_request)
     session_id, handle = opened["session_id"], opened["handle"]
@@ -544,11 +768,15 @@ async def test_collect_drains_connected_executor_before_freezing(
     await manager.reserve_mounted_run({**control, "timeout_s": 10}, handle)
 
     class Sink:
-        def __init__(self) -> None:
+        def __init__(self, fail_on_write: bool = False) -> None:
             self.connected = asyncio.Event()
             self.closed = asyncio.Event()
+            self.eof = asyncio.Event()
+            self.fail_on_write = fail_on_write
 
         def write(self, chunk: bytes) -> None:
+            if self.fail_on_write:
+                raise BrokenPipeError("private pipe details")
             if chunk.startswith(b"HTTP/1.1 200 "):
                 self.connected.set()
 
@@ -556,7 +784,10 @@ async def test_collect_drains_connected_executor_before_freezing(
             return None
 
         def can_write_eof(self) -> bool:
-            return False
+            return True
+
+        def write_eof(self) -> None:
+            self.eof.set()
 
         def close(self) -> None:
             self.closed.set()
@@ -566,7 +797,7 @@ async def test_collect_drains_connected_executor_before_freezing(
 
     finished = asyncio.Event()
     process = SimpleNamespace(
-        stdin=Sink(),
+        stdin=Sink(fail_on_write=closure == "broken_pipe"),
         stdout=asyncio.StreamReader(),
         stderr=asyncio.StreamReader(),
         returncode=None,
@@ -601,10 +832,83 @@ async def test_collect_drains_connected_executor_before_freezing(
     tunnel = asyncio.create_task(connection(reader, writer, manager, token))
     async with asyncio.timeout(2):
         await writer.connected.wait()
+        if closure == "broken_pipe":
+            reader.feed_data(b"request bytes after CONNECT")
+            await tunnel
+        elif closure in {"client_eof", "both_eof", "executor_eof"}:
+            if closure == "client_eof":
+                reader.feed_eof()
+                await process.stdin.eof.wait()
+            process.returncode = 0
+            process.stdout.feed_eof()
+            process.stderr.feed_eof()
+            finished.set()
+            if closure == "executor_eof":
+                await writer.eof.wait()
+                # Фиксируем обрыв, пока клиент ещё держит свой вход открытым.
+                status = await manager.lookup_mounted(session_id, "test")
+                assert [error["code"] for error in status["errors"]] == [
+                    "transport_error"
+                ]
+            if closure != "client_eof":
+                reader.feed_eof()
+            await tunnel
         result = await manager.collect_mounted_run(control, handle)
         await tunnel
-    assert result["writers_stopped"] and result["errors"] == []
+    assert result["writers_stopped"]
+    if closure == "broken_pipe":
+        assert [error["code"] for error in result["errors"]] == ["transport_error"]
+        assert "direction=client_to_docker operation=write" in caplog.text
+        assert "error_type=BrokenPipeError returncode=None" in caplog.text
+        assert "private pipe details" not in caplog.text
+    elif closure == "executor_eof":
+        assert [error["code"] for error in result["errors"]] == ["transport_error"]
+        assert (
+            "exec_server_unexpected_eof" in caplog.text
+            and "returncode=0" in caplog.text
+        )
+    else:
+        assert result["errors"] == []
+        assert "exec_server_unexpected_eof" not in caplog.text
+        assert "exec_server_bridge_failed" not in caplog.text
     assert writer.closed.is_set() and not manager.mounted_executors
+
+
+@pytest.mark.parametrize("operation", ["reserve", "connect"])
+@run_async
+async def test_new_execution_refuses_a_peer_storage_failure_during_readiness_check(
+    manager: Manager,
+    mounted_request: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    opened = await manager.provision_mounted(mounted_request)
+    session_id, handle, run_id = opened["session_id"], opened["handle"], "c" * 32
+    control = {
+        **{
+            key: opened[key]
+            for key in ("version", "project_id", "session_id", "handle")
+        },
+        "run_id": run_id,
+        "timeout_s": 25,
+    }
+    if operation == "connect":
+        await manager.reserve_mounted_run(control, handle)
+    ready = manager._ready_sandbox_id
+
+    async def peer_storage_failure(record: dict) -> str | None:
+        sandbox_id = await ready(record)
+        manager.persistence_failed = True
+        return sandbox_id
+
+    monkeypatch.setattr(manager, "_ready_sandbox_id", peer_storage_failure)
+    before = manager._load(session_id)
+    with pytest.raises(ManagerError, match="storage_budget_exceeded"):
+        if operation == "reserve":
+            await manager.reserve_mounted_run(control, handle)
+        else:
+            await manager.connect_mounted(handle, run_id, "test", session_id)
+    assert manager._load(session_id) == before
 
 
 @run_async

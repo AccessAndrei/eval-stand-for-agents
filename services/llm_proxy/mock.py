@@ -18,39 +18,23 @@ from services.llm_proxy.profiles import MOCK_BUDGET, mock_input_tokens
 
 MAX_RECORDING_BYTES = 65_536
 MAX_RECORDING_ENTRIES = 32
-PLAYLIST_ERRORS = frozenset({"playlist_prompt_unmatched", "playlist_prompt_ambiguous"})
-Script = tuple[dict[str, Any], ...]
-ScriptSource = Sequence[dict[str, Any]] | Mapping[str, Sequence[dict[str, Any]]]
-
-DEFAULT_SCRIPT = (
+PLAYLIST_ERRORS = frozenset(
     {
-        "type": "function_call",
-        "name": "exec_command",
-        "arguments": json.dumps(
-            {
-                "cmd": "cat /work/container-marker.txt; env",
-                "yield_time_ms": 1000,
-            }
-        ),
-    },
-    {
-        "type": "custom_tool_call",
-        "name": "apply_patch",
-        "input": (
-            "*** Begin Patch\n*** Add File: /work/route-proof.txt\n+из сандбокса\n*** End Patch"
-        ),
-    },
-    {
-        "type": "function_call",
-        "name": "exec_command",
-        "arguments": json.dumps(
-            {
-                "cmd": "cat /work/route-proof.txt",
-                "yield_time_ms": 1000,
-            }
-        ),
-    },
+        "playlist_prompt_unmatched",
+        "playlist_prompt_ambiguous",
+        "playlist_history_missing",
+    }
 )
+Script = tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class Recording:
+    script: Script
+    previous_prompt: str | None = None
+
+
+ScriptSource = Sequence[dict[str, Any]] | Mapping[str, Recording]
 
 
 def _read_recording(path: Path) -> object:
@@ -85,7 +69,7 @@ def _validate_script(value: object) -> Script:
     return tuple(value)
 
 
-def load_recording(path: Path) -> Script | dict[str, Script]:
+def load_recording(path: Path) -> Script | dict[str, Recording]:
     value = _read_recording(path)
     if isinstance(value, list):
         return _validate_script(value)
@@ -98,12 +82,20 @@ def load_recording(path: Path) -> Script | dict[str, Script]:
         or not 1 <= len(value["entries"]) <= MAX_RECORDING_ENTRIES
     ):
         raise ValueError("invalid_mock_playlist")
-    scripts: dict[str, Script] = {}
+    scripts: dict[str, Recording] = {}
     for entry in value["entries"]:
-        if not isinstance(entry, dict) or set(entry) != {"prompt", "script"}:
+        if not isinstance(entry, dict) or set(entry) - {"previous_prompt"} != {
+            "prompt",
+            "script",
+        }:
             raise ValueError("invalid_mock_playlist_entry")
         prompt, name = entry["prompt"], entry["script"]
         if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("invalid_mock_playlist_entry")
+        previous = entry.get("previous_prompt")
+        if "previous_prompt" in entry and (
+            not isinstance(previous, str) or not previous.strip()
+        ):
             raise ValueError("invalid_mock_playlist_entry")
         if prompt in scripts:
             raise ValueError("duplicate_mock_playlist_prompt")
@@ -117,8 +109,22 @@ def load_recording(path: Path) -> Script | dict[str, Script]:
         script_path = path.parent / name
         if script_path.is_symlink():
             raise ValueError("invalid_mock_playlist_script_path")
-        scripts[prompt] = _validate_script(_read_recording(script_path))
+        scripts[prompt] = Recording(
+            _validate_script(_read_recording(script_path)), previous
+        )
     return scripts
+
+
+def _input_texts(content: object) -> list[str]:
+    if not isinstance(content, list):
+        return []
+    return [
+        text
+        for part in content
+        if isinstance(part, dict)
+        and part.get("type") == "input_text"
+        and isinstance(text := part.get("text"), str)
+    ]
 
 
 def encode_event(event: dict[str, Any]) -> bytes:
@@ -133,27 +139,11 @@ class ReplaySession:
 
 class MockProvider:
     def __init__(self, script: ScriptSource, models: tuple[str, ...]) -> None:
-        self.script = (
-            {prompt: tuple(items) for prompt, items in script.items()}
-            if isinstance(script, Mapping)
-            else tuple(script)
-        )
+        self.script = dict(script) if isinstance(script, Mapping) else tuple(script)
         self.models = models
         self.sessions: dict[str, ReplaySession] = {}
         self.calls = 0
         self.received: dict[str, int] = {}
-
-    async def stats(self, request: web.Request) -> web.Response:
-        run_id = request.match_info["run_id"]
-        if len(run_id) > 64:
-            raise web.HTTPBadRequest()
-        session = self.sessions.get(run_id)
-        return web.json_response(
-            {
-                "requests_received": self.received.get(run_id, 0),
-                "tool_calls": len(session.issued) if session else 0,
-            }
-        )
 
     async def capabilities(self, request: web.Request) -> web.Response:
         return web.json_response(
@@ -167,28 +157,28 @@ class MockProvider:
     def _initial_script(self, inputs: Sequence[object]) -> Script:
         if isinstance(self.script, tuple):
             return self.script
-        matches = []
-        for item in inputs:
-            if (
-                not isinstance(item, dict)
-                or item.get("type") != "message"
-                or item.get("role") != "user"
-                or not isinstance(item.get("content"), list)
-            ):
-                continue
-            for part in item["content"]:
-                if (
-                    isinstance(part, dict)
-                    and part.get("type") == "input_text"
-                    and isinstance(text := part.get("text"), str)
-                    and text in self.script
-                ):
-                    matches.append(self.script[text])
+        messages = [
+            _input_texts(item.get("content"))
+            for item in inputs
+            if isinstance(item, dict)
+            and item.get("type") == "message"
+            and item.get("role") == "user"
+        ]
+        matches = [
+            self.script[text]
+            for text in (messages[-1] if messages else ())
+            if text in self.script
+        ]
         if not matches:
             raise ValueError("playlist_prompt_unmatched")
         if len(matches) != 1:
             raise ValueError("playlist_prompt_ambiguous")
-        return matches[0]
+        [recording] = matches
+        if recording.previous_prompt is not None and not any(
+            recording.previous_prompt in message for message in messages[:-1]
+        ):
+            raise ValueError("playlist_history_missing")
+        return recording.script
 
     def next_item(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         session = self.sessions.get(run_id)
@@ -352,15 +342,14 @@ MOCK_KEY = web.AppKey("mock", MockProvider)
 
 
 def create_mock_app(
-    script: ScriptSource = DEFAULT_SCRIPT,
-    models: tuple[str, ...] = ("mock-codex", "mock-codex-alt"),
+    script: ScriptSource,
+    models: tuple[str, ...] = ("mock-codex",),
 ) -> web.Application:
     provider = MockProvider(script, models)
     app = web.Application(client_max_size=1_048_576)
     app[MOCK_KEY] = provider
     app.router.add_get("/budget-capabilities", provider.capabilities)
     app.router.add_post("/responses", provider.responses)
-    app.router.add_get("/stats/{run_id}", provider.stats)
     return app
 
 
@@ -368,11 +357,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Офлайн Responses-провайдер")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
-    parser.add_argument(
-        "--script", type=Path, default=os.getenv("MOCK_SCRIPT_PATH") or None
-    )
     args = parser.parse_args()
-    script = load_recording(args.script) if args.script is not None else DEFAULT_SCRIPT
+    path = os.environ.get("MOCK_SCRIPT_PATH", "")
+    if not path.strip():
+        parser.error("Укажите путь к записи в MOCK_SCRIPT_PATH")
+    try:
+        script = load_recording(Path(path))
+    except OSError:
+        parser.error("Не удалось прочитать запись по MOCK_SCRIPT_PATH")
+    except (ValueError, RecursionError) as error:
+        parser.error(f"Некорректная запись MOCK_SCRIPT_PATH ({error})")
     web.run_app(
         create_mock_app(script), host=args.host, port=args.port, access_log=None
     )

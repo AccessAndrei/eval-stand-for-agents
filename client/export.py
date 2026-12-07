@@ -2,6 +2,7 @@
 
 import asyncio
 import ctypes
+import logging
 import os
 import stat
 import sys
@@ -15,7 +16,13 @@ from weakref import WeakSet
 
 import asyncssh
 
+from services.common import (
+    WORKSPACE_SSH_KEEPALIVE_INTERVAL_S,
+    WORKSPACE_SSH_KEEPALIVE_MISSES,
+)
+
 WriteReservation = Callable[[int], AbstractContextManager[None]]
+LOGGER = logging.getLogger(__name__)
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
@@ -106,7 +113,7 @@ class _Tree:
 
     @contextmanager
     def writing(self) -> Iterator[None]:
-        """После ошибки файловой системы чекер не может доверять дереву."""
+        """После ошибки файловой системы состояние рабочей папки не подтверждено."""
         try:
             yield
         except OSError:
@@ -560,6 +567,14 @@ class _Auth(asyncssh.SSHServer):
     def connection_lost(self, exc: Exception | None) -> None:
         if self._connection is not None:
             self._export._connections.discard(self._connection)
+        if exc is not None and not self._export._revoked:
+            LOGGER.warning(
+                "workspace_export_ssh_lost error_type=%s disconnect_code=%s keepalive_timeout=%s",
+                type(exc).__name__,
+                exc.code if isinstance(exc, asyncssh.DisconnectError) else None,
+                isinstance(exc, asyncssh.ConnectionLost)
+                and exc.reason == "Client not responding to keepalive",
+            )
 
     def begin_auth(self, username: str) -> bool:
         return True
@@ -678,8 +693,8 @@ class WorkspaceExport:
                     agent_forwarding=False,
                     connect_timeout=timeout,
                     login_timeout=timeout,
-                    keepalive_interval=5,
-                    keepalive_count_max=3,
+                    keepalive_interval=WORKSPACE_SSH_KEEPALIVE_INTERVAL_S,
+                    keepalive_count_max=WORKSPACE_SSH_KEEPALIVE_MISSES,
                 )
             except BaseException as error:
                 self._tree.live = False

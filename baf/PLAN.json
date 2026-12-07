@@ -1,0 +1,55 @@
+{
+  "pairs": [
+    {
+      "id": "codex-terra",
+      "gateway": "http://127.0.0.1:8080",
+      "profile": "terra",
+      "harness": "codex",
+      "harness_commit": "01fc69f4026735edfdf6789820549727a4867b11",
+      "model_evidence": {
+        "model_version": "gpt-6.1-terra",
+        "intelligence_index": 51,
+        "checked_at": "2026-12-06T20:30:27Z",
+        "source": "https://artificialanalysis.ai/models/gpt-6-1-terra",
+        "comparison": "exact",
+        "baseline_model_version": "DeepSeek V4.1 Flash 1017 (Max)",
+        "baseline_intelligence_index": 32,
+        "baseline_source": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017"
+      }
+    },
+    {
+      "id": "codex-luna",
+      "gateway": "http://127.0.0.1:8080",
+      "profile": "luna",
+      "harness": "codex",
+      "harness_commit": "01fc69f4026735edfdf6789820549727a4867b11",
+      "model_evidence": {
+        "model_version": "gpt-6-luna",
+        "intelligence_index": 28,
+        "checked_at": "2026-12-06T20:07:15Z",
+        "source": "https://artificialanalysis.ai/models/gpt-6-luna",
+        "comparison": "exact",
+        "baseline_model_version": "DeepSeek V4.1 Flash 1017 (Max)",
+        "baseline_intelligence_index": 32,
+        "baseline_source": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017"
+      }
+    },
+    {
+      "id": "codex-deepseek",
+      "gateway": "http://127.0.0.1:8080",
+      "profile": "deepseek",
+      "harness": "codex",
+      "harness_commit": "01fc69f4026735edfdf6789820549727a4867b11",
+      "model_evidence": {
+        "model_version": "deepseek/deepseek-v4.1-flash-1017",
+        "intelligence_index": 32,
+        "checked_at": "2026-12-06T19:07:18Z",
+        "source": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017",
+        "comparison": "exact",
+        "baseline_model_version": "DeepSeek V4.1 Flash 1017 (Max)",
+        "baseline_intelligence_index": 32,
+        "baseline_source": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017"
+      }
+    }
+  ]
+}

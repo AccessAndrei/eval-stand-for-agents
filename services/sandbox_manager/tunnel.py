@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import secrets
+from collections.abc import Awaitable, Callable
 
 from contracts.mounted import validate_mounted
 from services.common.processes import read_bounded
@@ -13,12 +14,38 @@ from .manager import Manager, ManagerError, MountedExecutor
 LOG = logging.getLogger(__name__)
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    while chunk := await reader.read(65536):
-        writer.write(chunk)
-        await writer.drain()
-    if writer.can_write_eof():
-        writer.write_eof()
+class PipeError(ConnectionError):
+    def __init__(self, direction: str, operation: str, error: Exception) -> None:
+        self.direction = direction
+        self.operation = operation
+        self.error_type = type(error).__name__
+        super().__init__(f"{direction}:{operation}:{self.error_type}")
+
+
+async def _pipe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    direction: str,
+    *,
+    on_eof: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    operation = "read"
+    try:
+        while chunk := await reader.read(65536):
+            operation = "write"
+            writer.write(chunk)
+            await writer.drain()
+            operation = "read"
+        if on_eof is not None:
+            operation = "observe_eof"
+            await on_eof()
+        operation = "write_eof"
+        if writer.can_write_eof():
+            writer.write_eof()
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError) as error:
+        raise PipeError(direction, operation, error) from error
 
 
 async def _request(
@@ -76,14 +103,45 @@ async def connection(
         await writer.drain()
         connected = True
 
+        async def executor_output_eof() -> None:
+            # Проверяем вход до отправки EOF клиенту. Иначе тот закроет свой
+            # конец в ответ, и ранний выход исполнителя будет выглядеть штатным.
+            if reader.at_eof() or executor.stop_requested.is_set() or executor.failure:
+                return
+            returncode = process.returncode
+            await manager.mounted_transport_failure(
+                executor, returncode=returncode or None
+            )
+            if executor.failure:
+                LOG.warning(
+                    "exec_server_unexpected_eof session_id=%s run_id=%s returncode=%s",
+                    executor.session_id,
+                    executor.run_id,
+                    returncode,
+                )
+
         async def monitor_executor() -> None:
             returncode = await process.wait()
-            if returncode != 0:
+            if returncode != 0 and not executor.failure:
                 await manager.mounted_transport_failure(executor, returncode=returncode)
+                if executor.failure:
+                    LOG.warning(
+                        "exec_server_exited session_id=%s run_id=%s returncode=%d",
+                        executor.session_id,
+                        executor.run_id,
+                        returncode,
+                    )
 
         tasks = [
-            asyncio.create_task(_pipe(reader, process.stdin)),
-            asyncio.create_task(_pipe(process.stdout, writer)),
+            asyncio.create_task(_pipe(reader, process.stdin, "client_to_docker")),
+            asyncio.create_task(
+                _pipe(
+                    process.stdout,
+                    writer,
+                    "docker_to_client",
+                    on_eof=executor_output_eof,
+                )
+            ),
             asyncio.create_task(read_bounded(process.stderr, 16384)),
             asyncio.create_task(monitor_executor()),
         ]
@@ -111,8 +169,24 @@ async def connection(
     except Exception as error:
         if connected and link is not None:
             timed_out = isinstance(error, TimeoutError)
-            if timed_out or link.process.returncode != 0:
-                await manager.mounted_transport_failure(link, timed_out=timed_out)
+            returncode = link.process.returncode
+            if not link.stop_requested.is_set() and (timed_out or returncode != 0):
+                await manager.mounted_transport_failure(
+                    link, timed_out=timed_out, returncode=returncode
+                )
+                if not timed_out and link.failure:
+                    LOG.warning(
+                        "exec_server_bridge_failed session_id=%s run_id=%s "
+                        "direction=%s operation=%s error_type=%s returncode=%s",
+                        link.session_id,
+                        link.run_id,
+                        error.direction if isinstance(error, PipeError) else "bridge",
+                        error.operation if isinstance(error, PipeError) else "unknown",
+                        error.error_type
+                        if isinstance(error, PipeError)
+                        else type(error).__name__,
+                        returncode,
+                    )
         elif not connected:
             if isinstance(error, ManagerError):
                 status = error.http_status

@@ -9,6 +9,8 @@
     "provider_profile": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/profile"},
     "mode": {"const": "smoke"},
     "interrupted": {"const": true},
+    "jobs": {"type": "integer", "minimum": 2, "maximum": 4},
+    "stopped_after": {"type": "integer", "minimum": 0},
     "started_at": {"$ref": "#/$defs/timestamp"},
     "finished_at": {"$ref": "#/$defs/timestamp"},
     "tasks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/task"}},
@@ -23,8 +25,12 @@
     "evaluated", "wrong_answers", "technical_skips", "success", "course_model_status"
   ],
   "additionalProperties": false,
+  "dependentRequired": {"stopped_after": ["jobs"]},
   "if": {"required": ["mode"]},
-  "then": {"properties": {"tasks": {"items": {"required": ["smoke_status"]}}}},
+  "then": {
+    "not": {"required": ["jobs"]},
+    "properties": {"tasks": {"items": {"required": ["smoke_status"]}}}
+  },
   "else": {"properties": {"tasks": {"items": {"not": {"required": ["smoke_status"]}}}}},
   "$defs": {
     "timestamp": {"type": "string", "format": "date-time"},
@@ -191,25 +197,21 @@
     },
     "result": {
       "allOf": [
-        {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/run_result"},
+        {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/run_result_fields"},
         {
           "type": "object",
           "properties": {
             "trace_id": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/id"},
             "task_id": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/task_id"},
             "provider_profile": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/profile"},
-            "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+            "model": {"type": "string", "minLength": 1, "maxLength": 128},
             "observed_model": {"$ref": "https://eval-stand.local/contracts/mounted-v1#/$defs/observed_model"},
-            "provider_snapshot": {
-              "anyOf": [
-                {"type": "null"},
-                {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/provider_snapshot"}
-              ]
-            },
+            "provider_snapshot": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/provider_snapshot"},
             "execution_status": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/execution_status"},
             "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}},
             "tokens": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/tokens"},
             "provenance": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/provenance"},
+            "harness_provenance": {"$ref": "urn:eval-stand-for-agents:contracts:common#/$defs/harness_provenance"},
             "evidence": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/evidence"}]},
             "started_at": {"$ref": "#/$defs/timestamp"},
             "finished_at": {"$ref": "#/$defs/timestamp"},

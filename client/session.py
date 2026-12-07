@@ -1,4 +1,4 @@
-"""Общий клиент v1 для headless-режима, GUI и раннера БАФ."""
+"""Общий клиент v1 для GUI, headless-режима и автоматизированных запусков."""
 
 from __future__ import annotations
 
@@ -17,13 +17,14 @@ import aiohttp
 import asyncssh
 
 from contracts import ContractError
-from contracts.mounted import validate_mounted
+from contracts.mounted import VERSION, validate_mounted
 
 from .export import WorkspaceExport, WriteReservation
 
 _IDENTIFIER = re.compile(r"[0-9a-f]{32}")
 _MAX_RESPONSE_BYTES = 4_000_000
 _MAX_EVENT_BYTES = 1_048_576
+DEFAULT_RUN_TIMEOUT_S = 180
 PARTIAL_WRITE_WARNING = "Обнаружена неполная запись в локальной рабочей папке."
 _ERROR_CODES = frozenset(
     {
@@ -33,20 +34,32 @@ _ERROR_CODES = frozenset(
         "cleanup_failed",
         "cleanup_unconfirmed",
         "conflict",
+        "empty_prompt",
         "history_unavailable",
+        "invalid_cursor",
         "invalid_request",
+        "invalid_session_id",
+        "invalid_ssh_key",
         "mount_failed",
         "mount_lost",
         "not_found",
         "profile_incompatible",
         "profile_incomplete",
+        "previous_run_unconfirmed",
+        "request_body_timeout",
+        "request_too_large",
+        "run_active",
+        "run_conflict",
         "session_not_ready",
         "session_conflict",
         "session_inactive",
         "session_not_found",
         "storage_budget_exceeded",
+        "tunnel_conflict",
         "tunnel_not_ready",
         "unauthorized",
+        "unexpected_request_body",
+        "workspace_not_ready",
     }
 )
 
@@ -131,34 +144,28 @@ async def _require_success(response: aiohttp.ClientResponse, stage: str) -> None
         return
     if 300 <= status < 400:
         raise ClientError(stage, "redirect_rejected", status)
-    if status in (401, 403):
-        raise ClientError("authorization", "unauthorized", status)
     code = {404: "not_found", 409: "conflict", 507: "storage_budget_exceeded"}.get(
         status, "gateway_rejected"
     )
     try:
         payload = _object(await _read(response, stage), stage, "invalid_response")
-    except ClientError:
-        payload = {}
-    candidate = payload.get("error")
-    if isinstance(candidate, str) and candidate in _ERROR_CODES:
-        code = candidate
-    earliest = payload.get("earliest_seq")
-    seq = (
-        earliest
-        if code == "history_unavailable" and type(earliest) is int and earliest >= 0
-        else None
-    )
-    run_status = payload.get("run_status")
-    raise ClientError(
-        stage,
-        code,
-        status,
-        earliest_seq=seq,
-        run_status=run_status
-        if code == "history_unavailable" and isinstance(run_status, dict)
-        else None,
-    )
+        validate_mounted("gateway_error", payload)
+        candidate = payload["error"]
+        if candidate == "history_unavailable":
+            validate_mounted("history_unavailable", payload)
+    except (ClientError, ContractError):
+        raise ClientError(stage, "invalid_response", status) from None
+    if status in (401, 403):
+        raise ClientError("authorization", "unauthorized", status)
+    if candidate == "history_unavailable":
+        raise ClientError(
+            stage,
+            candidate,
+            status,
+            earliest_seq=payload["earliest_seq"],
+            run_status=payload["run_status"],
+        )
+    raise ClientError(stage, candidate if candidate in _ERROR_CODES else code, status)
 
 
 class MountedClient:
@@ -327,7 +334,7 @@ class MountedSession:
             async with self._client._connection().request(
                 method,
                 path,
-                json=payload,
+                json=None if payload is None else {**payload, "version": VERSION},
                 headers=self._headers,
                 allow_redirects=False,
             ) as response:
@@ -344,14 +351,13 @@ class MountedSession:
             raise ClientError(stage, "gateway_transport_error") from None
 
     def _session_state(self, value: dict[str, Any], stage: str) -> str:
-        state = value.get("state")
-        if (
-            value.get("version") != "v1"
-            or value.get("session_id") != self.session_id
-            or not isinstance(state, str)
-        ):
+        try:
+            validate_mounted("session_status", value)
+        except ContractError:
+            raise ClientError(stage, "invalid_session_response") from None
+        if value["session_id"] != self.session_id:
             raise ClientError(stage, "invalid_session_response")
-        return state
+        return value["state"]
 
     async def mount(self) -> dict[str, Any]:
         """Открыть сессию и подтвердить mount до запуска сообщения."""
@@ -406,8 +412,12 @@ class MountedSession:
             stage="prepare",
             payload={"export_host_public_key": host_key},
         )
-        port = registration.get("ssh_port")
-        if type(port) is not int or not 1 <= port <= 65_535:
+        try:
+            validate_mounted("session_tunnel_status", registration)
+        except ContractError:
+            raise ClientError("prepare", "invalid_tunnel_registration") from None
+        port = registration["ssh_port"]
+        if type(port) is not int:
             raise ClientError("prepare", "invalid_tunnel_registration")
         export_key = self._ssh_public_key(registration.get("export_client_key"))
         try:
@@ -449,11 +459,21 @@ class MountedSession:
 
     def _check_run(self, response: dict[str, Any], run_id: str, stage: str) -> None:
         if (
-            response.get("version") != "v1"
-            or response.get("session_id") != self.session_id
+            response.get("session_id") != self.session_id
             or response.get("run_id") != run_id
         ):
             raise ClientError(stage, "invalid_run_response")
+
+    def _check_run_status(
+        self, response: dict[str, Any], run_id: str, stage: str
+    ) -> None:
+        try:
+            validate_mounted("run_status", response)
+        except ContractError:
+            raise ClientError(stage, "invalid_run_response") from None
+        self._check_run(response, run_id, stage)
+        if (result := response.get("result")) is not None:
+            self._check_run(result, run_id, stage)
 
     async def start_run(
         self,
@@ -478,19 +498,19 @@ class MountedSession:
         result = await self._request(
             "POST", f"{self._path}/runs", stage="execution", payload=body
         )
-        self._check_run(result, run_id, "execution")
+        self._check_run_status(result, run_id, "execution")
         return result
 
     async def run_status(self, run_id: str) -> dict[str, Any]:
         response = await self._request("GET", self._run_path(run_id), stage="execution")
-        self._check_run(response, run_id, "execution")
+        self._check_run_status(response, run_id, "execution")
         return response
 
     async def cancel_run(self, run_id: str) -> dict[str, Any]:
         response = await self._request(
             "POST", f"{self._run_path(run_id)}/cancel", stage="execution", payload={}
         )
-        self._check_run(response, run_id, "execution")
+        self._check_run_status(response, run_id, "execution")
         return response
 
     async def events(
@@ -535,7 +555,7 @@ class MountedSession:
                         yield event
             except ClientError as error:
                 if error.run_status is not None:
-                    self._check_run(error.run_status, run_id, "events")
+                    self._check_run_status(error.run_status, run_id, "events")
                 raise
             except (aiohttp.ClientError, TimeoutError, OSError):
                 pass

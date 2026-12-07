@@ -13,13 +13,12 @@ x-build-with-codex: &build-with-codex
     codex-source: service:codex-source
 
 x-service: &service
-  platform: ${DOCKER_PLATFORM:-linux/arm64}
+  platform: ${DOCKER_PLATFORM:-}
   init: true
   restart: "no"
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  # Общий потолок задаёт Docker Engine с одной vCPU.
   cpus: 1
   mem_limit: 192000000
   memswap_limit: 192000000
@@ -29,6 +28,9 @@ x-service: &service
     driver: local
     options: {max-size: "1m", max-file: "2"}
 
+x-mounted-capacity: &mounted-capacity
+  MOUNTED_SESSION_SLOTS: ${MOUNTED_SESSION_SLOTS:-2}
+
 x-health: &health
   interval: 20s
   timeout: 20s
@@ -37,30 +39,23 @@ x-health: &health
 
 services:
   codex-source:
-    <<: *service
+    scale: 0
+    network_mode: none
+    platform: ${DOCKER_PLATFORM:-}
     build:
       context: .
       dockerfile: docker/Dockerfile.codex
       target: runtime
     image: eval-stand-codex:0.159.3
     pull_policy: never
-    network_mode: none
-    mem_limit: 64000000
-    memswap_limit: 64000000
-    command: ["--version"]
 
-  # Одноразовая проверка образа сандбокса.
   sandbox-image:
-    <<: *service
+    scale: 0
+    network_mode: none
+    platform: ${DOCKER_PLATFORM:-}
     build: {<<: *build-with-codex, target: sandbox}
     image: eval-stand-sandbox:0.159.3
     pull_policy: never
-    network_mode: none
-    mem_limit: 64000000
-    memswap_limit: 64000000
-    command: ["/usr/local/bin/codex", "--version"]
-    depends_on:
-      codex-source: {condition: service_completed_successfully}
 
   gateway:
     <<: *service
@@ -103,14 +98,15 @@ services:
     <<: *service
     build: {<<: *build-with-codex, target: harness}
     networks: [control]
-    mem_limit: 512000000
-    memswap_limit: 512000000
+    mem_limit: ${HARNESS_MEMORY_BYTES:-512000000}
+    memswap_limit: ${HARNESS_MEMORY_BYTES:-512000000}
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=${HARNESS_TMPFS_BYTES:-8000000},mode=1777"]
     environment:
+      <<: *mounted-capacity
       HARNESS_TOKEN: ${HARNESS_TOKEN:-}
       MANAGER_TOKEN: ${MANAGER_TOKEN:-}
       MANAGER_TUNNEL_URL: http://sandbox-manager:8082
       HARNESS_STATE: /state
-      CODEX_BINARY: /usr/local/bin/codex
     volumes: [harness-state:/state]
     depends_on:
       sandbox-manager: {condition: service_healthy}
@@ -118,7 +114,7 @@ services:
     stop_grace_period: 100s
     healthcheck:
       <<: *health
-      test: [CMD, python, /app/scripts/healthcheck.py, "http://127.0.0.1:8083/health", --token-env, HARNESS_TOKEN, --codex]
+      test: [CMD, python, /app/scripts/healthcheck.py, "http://127.0.0.1:8083/health", --token-env, HARNESS_TOKEN]
 
   workspace-broker:
     <<: *service
@@ -145,6 +141,8 @@ services:
     build: {<<: *build, target: manager}
     networks: [control]
     environment:
+      <<: *mounted-capacity
+      SANDBOX_NANO_CPUS: ${SANDBOX_NANO_CPUS:-120000000}
       MANAGER_TOKEN: ${MANAGER_TOKEN:-}
       PROJECT_ID: ${PROJECT_ID:-eval-stand}
       MANAGER_STATE: /state
@@ -164,8 +162,6 @@ services:
         target: /var/run/docker.sock
         bind: {create_host_path: false}
     depends_on:
-      codex-source: {condition: service_completed_successfully}
-      sandbox-image: {condition: service_completed_successfully}
       workspace-broker: {condition: service_healthy}
     stop_grace_period: 110s
     healthcheck:

@@ -1,38 +1,43 @@
 name: Mounted CI
 
-on: push
+on:
+  push:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: [self-hosted, Linux, X64, eval-stand-ci]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       COMPOSE_PROJECT_NAME: eval-stand-ci
       PROJECT_ID: eval-stand-ci
-      COMPOSE_DISABLE_ENV_FILE: "1"
-      COMPOSE_ENV_FILES: /dev/null
-      COMPOSE_PARALLEL_LIMIT: "1"
       DOCKER_PLATFORM: linux/amd64
       DOCKER_DEFAULT_PLATFORM: linux/amd64
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Prepare Python and images from this commit
-        env:
-          COMPOSE_FILE: docker-compose.yml:docker/compose.mock.yml
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.1"
+          enable-cache: false
+      - name: Prepare Python and FUSE
         run: |
-          uv sync --locked
-          make _build-stack
+          uv sync --locked --python 3.13.2
+          if [ ! -c /dev/fuse ]; then
+            sudo modprobe fuse
+          fi
+      - name: Build images from the selected revision
+        run: make test-images
       - name: Run offline suites
         run: make test-ci
       - name: Save reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mounted-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          name: final-ci-${{ github.sha }}-${{ github.run_attempt }}
           path: results/offline-suite-*/
           if-no-files-found: ignore

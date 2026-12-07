@@ -12,8 +12,15 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from services.llm_proxy.app import Proxy, create_app
 from services.llm_proxy.budget import BudgetError, Ledger, RunBinding
-from services.llm_proxy.mock import MOCK_KEY, create_mock_app, encode_event
+from services.llm_proxy.mock import (
+    MOCK_KEY,
+    create_mock_app,
+    encode_event,
+    load_recording,
+)
 from services.llm_proxy.profiles import load_profiles
+
+ROUTE_RECORDING = Path(__file__).parent / "infra" / "mock-scripts" / "route.json"
 
 TOKEN = "mounted-proxy-test-management-token"
 UPSTREAM_KEY = "mounted-proxy-fixture-only-key"
@@ -72,7 +79,7 @@ def test_reference_and_binding_are_single_owner_across_restart(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        upstream = create_mock_app()
+        upstream = create_mock_app(load_recording(ROUTE_RECORDING))
         async with TestServer(upstream) as origin:
             path = _profiles(tmp_path / "profiles.json", str(origin.make_url("")))
             state = tmp_path / "proxy"
@@ -95,7 +102,7 @@ def test_reference_and_binding_are_single_owner_across_restart(
                 for route, body in (
                     ("/v1/runs/opaque-a", _binding(session_id=SESSION_B)),
                     ("/v1/runs/opaque-a", _binding(run_id=RUN_B)),
-                    ("/v1/runs/opaque-a", _binding(profile="mock-alt")),
+                    ("/v1/runs/opaque-a", _binding(profile="api")),
                     ("/v1/runs/opaque-unbound", _binding()),
                 ):
                     assert (
@@ -118,15 +125,17 @@ def test_reference_and_binding_are_single_owner_across_restart(
                 assert set(upstream[MOCK_KEY].received) == {"opaque-a"}
                 closed = await client.post("/v1/runs/opaque-a/close", headers=AUTH)
                 terminal = await closed.json()
+                [trace] = terminal.pop("request_trace")
+                assert trace["outcome"] == "success"
+                assert trace["tokens"]["actual"] == terminal["tokens"]["actual"]
                 assert terminal["closed"] is True
                 assert (
                     terminal["tokens"]["input"] > 0 and terminal["tokens"]["output"] > 0
                 )
-            interrupted = Ledger(
+            interrupted = Ledger.create(
                 state / "crashed.json",
-                "mock",
-                profile_snapshot=grant["provider_snapshot"],
-                binding=RunBinding(SESSION_A, RUN_B),
+                grant["provider_snapshot"],
+                RunBinding(SESSION_A, RUN_B),
             )
             old_crashed_grant = interrupted.inference_token
             assert old_crashed_grant is not None and not interrupted.data["closed"]
@@ -217,6 +226,9 @@ def test_new_turn_counts_inputs_and_outputs_independently_and_denies_stale_grant
                 old = await (
                     await client.post("/v1/runs/opaque-a/close", headers=AUTH)
                 ).json()
+                [trace] = old.pop("request_trace")
+                assert trace["outcome"] == "success"
+                assert trace["tokens"]["actual"] == 30_020
                 second = await _open(
                     client, "opaque-b", _binding(run_id=RUN_B, profile="api")
                 )
@@ -285,7 +297,7 @@ def test_close_revokes_active_upstream_and_prevents_delayed_open(
         verifying, release_verify = asyncio.Event(), asyncio.Event()
         entered, disconnected = asyncio.Event(), asyncio.Event()
         count = 0
-        mock = create_mock_app()[MOCK_KEY]
+        mock = create_mock_app(load_recording(ROUTE_RECORDING))[MOCK_KEY]
 
         async def capabilities(request: web.Request) -> web.Response:
             if not release_verify.is_set():
@@ -343,6 +355,8 @@ def test_close_revokes_active_upstream_and_prevents_delayed_open(
                 await asyncio.wait_for(entered.wait(), 2)
                 closed = await client.post("/v1/runs/active/close", headers=AUTH)
                 state_after = await closed.json()
+                [trace] = state_after.pop("request_trace")
+                assert trace["outcome"] == "cancelled" and trace["tokens"] is None
                 assert (
                     state_after["closed"] is True
                     and state_after["error"] == "cancelled"
@@ -371,11 +385,8 @@ def test_body_arriving_after_close_cannot_mutate_terminal_ledger(
     async def scenario() -> None:
         proxy = Proxy(load_profiles(Path("config/profiles.json")), tmp_path, TOKEN)
         profile = proxy.profiles["mock"]
-        ledger = Ledger(
-            tmp_path / "opaque.json",
-            "mock",
-            binding=RunBinding(SESSION_A, RUN_A),
-            profile_snapshot=profile.snapshot(),
+        ledger = Ledger.create(
+            tmp_path / "opaque.json", profile.snapshot(), RunBinding(SESSION_A, RUN_A)
         )
         proxy.ledgers["opaque"] = ledger
         grant = ledger.inference_token
@@ -418,7 +429,9 @@ def test_ambiguous_ledger_write_cannot_issue_a_second_grant_or_change_version(
                 raise OSError("Ошибка подтверждения записи после её публикации")
 
         monkeypatch.setattr(Ledger, "save", fail_after_publish)
-        async with TestServer(create_mock_app()) as origin:
+        async with TestServer(
+            create_mock_app(load_recording(ROUTE_RECORDING))
+        ) as origin:
             path = _profiles(tmp_path / "profiles.json", str(origin.make_url("")))
             state = tmp_path / "proxy"
             async with TestClient(TestServer(create_app(path, state, TOKEN))) as client:

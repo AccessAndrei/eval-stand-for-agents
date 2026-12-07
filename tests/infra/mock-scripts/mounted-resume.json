@@ -1,0 +1,7 @@
+[
+  {
+    "type": "function_call",
+    "name": "exec_command",
+    "arguments": "{\"cmd\": \"cp /work/heartbeat.txt /work/resume-proof.txt\", \"yield_time_ms\": 1000}"
+  }
+]

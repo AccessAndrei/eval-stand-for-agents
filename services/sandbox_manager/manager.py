@@ -8,19 +8,22 @@ import json
 import re
 import secrets
 import stat
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from contracts import ContractError
-from contracts.mounted import validate_mounted
+from contracts.mounted import VERSION, validate_mounted
 from contracts.validation import validate_fingerprint, validate_storage_id
+from services.common import MOUNTED_SESSION_SLOTS, mounted_session_slots
 from services.common.processes import stop_group
 from services.common.storage import StorageBudgetExceeded, atomic_json
 
 from .capacity import (
     DOCKER_MIN_FREE_BYTES,
-    MOUNTED_SESSION_SLOTS,
     SESSION_RESERVE_BYTES,
     TURN_RESERVE_BYTES,
     MountedCapacity,
@@ -80,10 +83,12 @@ class Manager:
         *,
         ipc_volume: str,
         minimum_free: int = DOCKER_MIN_FREE_BYTES,
+        session_slots: int | str = MOUNTED_SESSION_SLOTS,
     ) -> None:
         validate_storage_id(project)
         if not image or image.startswith("-"):
             raise ValueError("invalid_image")
+        self.session_slots = mounted_session_slots(session_slots)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root, self.project, self.image = root, project, image
         self.docker, self.limits = docker or Docker(), limits or Limits()
@@ -94,12 +99,32 @@ class Manager:
             project,
             ipc_volume,
         )
-        self.lock = asyncio.Lock()
+        self.lifecycle = asyncio.Lock()
+        self.session_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         self.mounted_executors: dict[tuple[str, str], MountedExecutor] = {}
         self.helper = Path(__file__).with_name("helpers.py").read_text()
         self.closing = False
         self.persistence_failed = False
         self.unclean_workspaces: set[str] = set()
+
+    @asynccontextmanager
+    async def _session(self, session_id: str) -> AsyncIterator[None]:
+        async with self.lifecycle:
+            lock = self.session_locks.get(session_id)
+            if lock is None:
+                lock = self.session_locks[session_id] = asyncio.Lock()
+        async with lock:
+            yield
+
+    @asynccontextmanager
+    async def _exclusive_lifecycle(self) -> AsyncIterator[None]:
+        # Закрываем вход новых операций и дожидаемся уже принятых.
+        async with self.lifecycle, AsyncExitStack() as stack:
+            for lock in tuple(self.session_locks.values()):
+                await stack.enter_async_context(lock)
+            yield
 
     def _path(self, run_id: str) -> Path:
         validate_storage_id(run_id)
@@ -232,7 +257,7 @@ class Manager:
         timed_out: bool = False,
         returncode: int | None = None,
     ) -> None:
-        async with self.lock:
+        async with self._session(link.session_id):
             pair = (link.session_id, link.run_id)
             if (
                 self.mounted_executors.get(pair) is not link
@@ -312,7 +337,7 @@ class Manager:
                 raise ManagerError("busy")
             if previous.get("admission_held") or cleanup != "success":
                 active += 1
-        if active >= MOUNTED_SESSION_SLOTS:
+        if active >= self.session_slots:
             raise ManagerError("busy")
         name = self.capacity.session(session_id)
         try:
@@ -338,24 +363,24 @@ class Manager:
     async def admit_mounted(self, request: dict[str, Any]) -> dict[str, str]:
         normalized, workspace = self._mounted_provision_request(request)
         self._check_project(normalized["project_id"])
-        async with self.lock:
+        async with self._session(normalized["session_id"]):
             if self.closing:
                 raise ManagerError("manager_stopping", 503)
             record = self._admit_locked(normalized, workspace, hold_slot=True)
             if record["state"] == "released":
                 raise ManagerError("workspace_already_closed")
-            return {"status": "reserved"}
+            return {"version": VERSION, "status": "reserved"}
 
     async def return_mounted_admission(self, request: dict[str, Any]) -> dict[str, str]:
         normalized, workspace = self._mounted_provision_request(request)
         self._check_project(normalized["project_id"])
-        async with self.lock:
+        async with self._session(normalized["session_id"]):
             try:
                 record = self._load(normalized["run_id"])
             except ManagerError as error:
                 if error.code != "unknown_run":
                     raise
-                return {"status": "released"}
+                return {"version": VERSION, "status": "released"}
             if record["request"] != normalized or record.get("workspace") != workspace:
                 raise ManagerError("run_conflict")
             if record["cleanup_status"] != "success":
@@ -364,7 +389,7 @@ class Manager:
                 record["admission_held"] = False
                 self._save(record, finalizing=True)
             self.capacity.release(self.capacity.session(record["run_id"]))
-            return {"status": "released"}
+            return {"version": VERSION, "status": "released"}
 
     @staticmethod
     def _validate_session_identity(request: dict[str, Any]) -> None:
@@ -386,7 +411,7 @@ class Manager:
 
     def _mounted_status(self, record: dict) -> dict:
         status = {
-            "version": "v1",
+            "version": VERSION,
             "session_id": record["run_id"],
             **{
                 key: record[key]
@@ -455,7 +480,7 @@ class Manager:
             {"session_id": session_id, "project_id": project}
         )
         self._check_project(project)
-        async with self.lock:
+        async with self._session(session_id):
             record = self._load(session_id)
             if not record.get("workspace"):
                 raise ManagerError("unknown_workspace", 404)
@@ -480,7 +505,7 @@ class Manager:
         if normalized["session_id"] != session_id:
             raise ManagerError("invalid_workspace_request", 400)
         self._check_project(normalized["project_id"])
-        async with self.lock:
+        async with self._session(session_id):
             if self._path(session_id).exists():
                 record = self._load(session_id)
                 if (
@@ -527,7 +552,7 @@ class Manager:
 
     async def reserve_mounted_run(self, request: dict[str, Any], handle: str) -> dict:
         self._mounted_run_request(request, handle, reserve=True)
-        async with self.lock:
+        async with self._session(request["session_id"]):
             record = self._by_handle(
                 handle, request["session_id"], request["project_id"]
             )
@@ -564,6 +589,8 @@ class Manager:
             if not await self._ready_sandbox_id(record):
                 await self._fail_mounted(record, "workspace_mount_lost")
                 raise ManagerError("workspace_mount_lost", 502)
+            if self.persistence_failed:
+                raise ManagerError("storage_budget_exceeded", 507)
             name = self.capacity.turn(record["run_id"], run_id)
             try:
                 self.capacity.reserve(name, TURN_RESERVE_BYTES)
@@ -617,7 +644,7 @@ class Manager:
     async def collect_mounted_run(self, request: dict[str, Any], handle: str) -> dict:
         self._mounted_run_request(request, handle)
         pair = (request["session_id"], request["run_id"])
-        async with self.lock:
+        async with self._session(request["session_id"]):
             record, cached = self._mounted_collect_record(request, handle)
             if cached is not None:
                 return cached
@@ -631,7 +658,7 @@ class Manager:
                 link.stop_requested.set()
 
         # CONNECT подтверждает завершение канала через callback, который сам
-        # берёт lock менеджера. Нельзя ждать этот callback внутри lock.
+        # берёт lock той же сессии. Нельзя ждать этот callback внутри lock.
         if link is not None and link.entered.is_set():
             try:
                 async with asyncio.timeout(10):
@@ -639,7 +666,7 @@ class Manager:
             except TimeoutError:
                 pass  # Подтверждение проверяется под lock перед сбором.
 
-        async with self.lock:
+        async with self._session(request["session_id"]):
             record, cached = self._mounted_collect_record(request, handle)
             if cached is not None:
                 return cached
@@ -703,7 +730,7 @@ class Manager:
         if request["handle"] != handle:
             raise ManagerError("invalid_workspace_request", 400)
         self._validate_session_identity(request)
-        async with self.lock:
+        async with self._session(request["session_id"]):
             record = self._by_handle(
                 handle, request["session_id"], request["project_id"]
             )
@@ -716,7 +743,7 @@ class Manager:
         self, request: dict[str, Any], *, workspace: dict[str, str]
     ) -> dict:
         self._check_project(request["project_id"])
-        async with self.lock:
+        async with self._session(request["session_id"]):
             record = self._admit_locked(request, workspace, hold_slot=False)
             if record["state"] != "reserved":
                 if record["state"] == "ready" and not await self._ready_sandbox_id(
@@ -896,7 +923,7 @@ class Manager:
     async def connect_mounted(
         self, handle: str, run_id: str, project: str, session_id: str
     ) -> MountedExecutor:
-        async with self.lock:
+        async with self._session(session_id):
             record = self._mounted_run_record(handle, session_id, run_id, project)
             if self.persistence_failed:
                 raise ManagerError("storage_budget_exceeded", 507)
@@ -909,6 +936,8 @@ class Manager:
             sandbox_id = await self._ready_sandbox_id(record)
             if sandbox_id is None:
                 raise ManagerError("workspace_mount_lost", 502)
+            if self.persistence_failed:
+                raise ManagerError("storage_budget_exceeded", 507)
             marker = secrets.token_bytes(24)
             process = await self._start_executor(
                 record,
@@ -955,7 +984,7 @@ class Manager:
         )
 
     async def close_mounted_executor(self, link: MountedExecutor) -> None:
-        async with self.lock:
+        async with self._session(link.session_id):
             if (
                 self.mounted_executors.get((link.session_id, link.run_id)) is link
                 and not link.drained.is_set()
@@ -1067,7 +1096,7 @@ class Manager:
 
     async def shutdown(self) -> None:
         self.closing = True
-        async with asyncio.timeout(90), self.lock:
+        async with asyncio.timeout(90), self._exclusive_lifecycle():
             pending = await self._cleanup_resources()
             if self.persistence_failed or pending:
                 raise ManagerError("cleanup_failed", 503)
@@ -1138,5 +1167,5 @@ class Manager:
 
     async def recover(self) -> None:
         """Найти и удалить оставшиеся ресурсы проекта."""
-        async with asyncio.timeout(90), self.lock:
+        async with asyncio.timeout(90), self._exclusive_lifecycle():
             await self._cleanup_resources()

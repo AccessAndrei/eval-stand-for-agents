@@ -4,19 +4,17 @@
 !services/**
 !contracts/
 !contracts/**
-!baf/
-!baf/**
 !config/
 !config/profiles.json
+!config/codex-requirements.toml
+!config/codex-models.json
 !scripts/
 !scripts/healthcheck.py
 !scripts/build_codex.py
-!docker/
-!docker/**
 !pyproject.toml
 !uv.lock
 !.python-version
-!.env.example
+**/*.md
 **/__pycache__
 **/*.pyc
 **/*.pyo
@@ -30,7 +28,6 @@ openspec
 .codex
 .env
 .env.*
-!.env.example
 results
 
 # Credentials never enter any image or build context

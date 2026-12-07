@@ -9,6 +9,8 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+DEFAULT_TOKEN_LIMIT = 30_000
+
 
 class ContractError(ValueError):
     """Сообщение не соответствует контракту; текст не раскрывает его содержимое."""
@@ -68,16 +70,23 @@ def validate_provenance(value: object) -> None:
     _validate("provenance", value)
 
 
+def validate_harness_provenance(value: object) -> None:
+    _validate("harness_provenance", value)
+
+
 def validate_provider_snapshot(snapshot: Any, profile: str) -> None:
     """Проверить полный снимок профиля нового запуска."""
     _validate("provider_snapshot", snapshot)
     _require(
         snapshot["name"] == profile
-        and "budget_mode" in snapshot
-        and "api_key_env" in snapshot
         and (snapshot["auth"] != "api_key" or snapshot["api_key_env"] is not None),
         "Неполный или чужой снимок профиля",
     )
+
+
+def provider_token_limit(snapshot: dict[str, Any]) -> int:
+    """Вернуть токенный предел из проверенного снимка профиля."""
+    return snapshot.get("token_limit", DEFAULT_TOKEN_LIMIT)
 
 
 def _validate_tokens(tokens: dict[str, Any]) -> None:
@@ -86,8 +95,14 @@ def _validate_tokens(tokens: dict[str, Any]) -> None:
         (actual is None) == (tokens["unknown_reason"] is not None),
         "Неизвестный расход требует причины; известный её исключает",
     )
-    mode = tokens.get("mode", "strict")
-    if mode == "strict":
+    mode = tokens["mode"]
+    output_limit = tokens["output_limit"]
+    if output_limit is None:
+        _require(
+            mode == "observed_usage" and tokens["reserved"] == 0,
+            "Без ограничения выхода нет отдельного резерва выходных токенов",
+        )
+    elif mode == "strict":
         known = (
             actual
             if actual is not None
@@ -99,15 +114,13 @@ def _validate_tokens(tokens: dict[str, Any]) -> None:
         )
     else:
         _require(
-            tokens["reserved"] <= tokens["output_limit"],
+            tokens["reserved"] <= output_limit,
             "Наблюдаемый режим резервирует только выход одного запроса",
         )
-    if "over_target" in tokens:
-        _require(
-            tokens["over_target"]
-            == (None if actual is None else actual > tokens["limit"]),
-            "Неверная отметка превышения целевого расхода",
-        )
+    _require(
+        tokens["over_target"] == (None if actual is None else actual > tokens["limit"]),
+        "Неверная отметка превышения целевого расхода",
+    )
     if actual is not None:
         _require(
             tokens["input"] is not None and tokens["output"] is not None,

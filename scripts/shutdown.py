@@ -1,16 +1,13 @@
-"""Удалять тома можно только после подтверждённой очистки динамических сред."""
+"""Вручную завершить очистку после сбоя, сохранив журналы при ошибке."""
 
 import argparse
-import os
 import subprocess
 
 
-def shutdown(files: list[str], remove_volumes: bool) -> int:
+def shutdown(files: list[str]) -> int:
     command = ["docker", "compose"]
     for path in files:
         command.extend(["-f", path])
-    env = os.environ.copy()
-    env.setdefault("DOCKER_DEFAULT_PLATFORM", env.get("DOCKER_PLATFORM", "linux/arm64"))
     cleanup = command + [
         "run",
         "--rm",
@@ -22,44 +19,17 @@ def shutdown(files: list[str], remove_volumes: bool) -> int:
         "-m",
         "services.sandbox_manager.cleanup",
     ]
-    if remove_volumes:
-        # Compose останавливает менеджер раньше брокера, пока доступен канал SFTP.
-        subprocess.run(command + ["stop"], timeout=420, check=True, env=env)
-    else:
-        running = subprocess.run(
-            command + ["ps", "--status", "running", "--services"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=True,
-            env=env,
-        ).stdout.splitlines()
-        if "sandbox-manager" in running:
-            source = (
-                "import os,urllib.request;"
-                "r=urllib.request.Request('http://127.0.0.1:8081/v1/shutdown',method='POST',"
-                "headers={'Authorization':'Bearer '+os.environ['MANAGER_TOKEN']});"
-                "urllib.request.urlopen(r,timeout=95).close()"
-            )
-            cleanup = command + [
-                "exec",
-                "-T",
-                "sandbox-manager",
-                "python",
-                "-c",
-                source,
-            ]
-    checked = subprocess.run(cleanup, capture_output=True, timeout=110, env=env)
+    # Compose останавливает менеджер раньше брокера, пока доступен канал SFTP.
+    subprocess.run(command + ["stop"], timeout=420, check=True)
+    checked = subprocess.run(cleanup, capture_output=True, timeout=110)
     if checked.returncode:
         print("Очистка не подтверждена. Тома и журнал сохранены.")
         return 2
-    if remove_volumes:
-        subprocess.run(
-            command + ["down", "--volumes", "--remove-orphans"],
-            check=True,
-            timeout=150,
-            env=env,
-        )
+    subprocess.run(
+        command + ["down", "--volumes", "--remove-orphans"],
+        check=True,
+        timeout=150,
+    )
     print("Очистка подтверждена")
     return 0
 
@@ -67,14 +37,9 @@ def shutdown(files: list[str], remove_volumes: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compose-file", action="append")
-    parser.add_argument(
-        "--down",
-        action="store_true",
-        help="Остановить Compose-проект, подтвердить очистку и удалить его тома и контейнеры",
-    )
     args = parser.parse_args()
     try:
-        return shutdown(args.compose_file or [], args.down)
+        return shutdown(args.compose_file or [])
     except (OSError, subprocess.SubprocessError):
         print("Остановка не подтверждена. История сохранена.")
         return 2

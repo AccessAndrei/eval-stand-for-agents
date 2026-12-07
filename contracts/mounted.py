@@ -9,6 +9,8 @@ from jsonschema import Draft202012Validator
 
 from .validation import ContractError
 
+VERSION = "v1"
+
 
 @lru_cache(maxsize=16)
 def mounted_validator(kind: str) -> Draft202012Validator:

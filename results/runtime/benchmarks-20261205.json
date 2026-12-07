@@ -1,0 +1,281 @@
+{
+  "original_validation_sha256": "0cad39a3dc4b7cc5934851ec5a044b3a58bb831296694ca03bbe6783e33d125f",
+  "fs": {
+    "benchmark": "fs",
+    "environment": {
+      "client_architecture": "arm64",
+      "client_system": "Darwin",
+      "engine_architecture": "aarch64",
+      "engine_cpu_count": 1,
+      "engine_kernel": "7.0.14-linuxkit",
+      "engine_memory_bytes": 8291328000,
+      "engine_os": "Docker Desktop",
+      "engine_version": "29.9.2"
+    },
+    "error": null,
+    "passed": true,
+    "quantile": "nearest_rank",
+    "repeats_requested": 10,
+    "samples": [
+      {
+        "read_large_ns": 84735209,
+        "read_small_ns": 567248917,
+        "repeat": 1,
+        "stat_ns": 9810750,
+        "walk_ns": 125943583,
+        "write_ns": 13573750
+      },
+      {
+        "read_large_ns": 83774833,
+        "read_small_ns": 757626334,
+        "repeat": 2,
+        "stat_ns": 3188125,
+        "walk_ns": 52469875,
+        "write_ns": 13638709
+      },
+      {
+        "read_large_ns": 103289500,
+        "read_small_ns": 703865834,
+        "repeat": 3,
+        "stat_ns": 3277917,
+        "walk_ns": 69191250,
+        "write_ns": 11743959
+      },
+      {
+        "read_large_ns": 81726125,
+        "read_small_ns": 758444875,
+        "repeat": 4,
+        "stat_ns": 3367959,
+        "walk_ns": 58331625,
+        "write_ns": 15959417
+      },
+      {
+        "read_large_ns": 76876417,
+        "read_small_ns": 470100542,
+        "repeat": 5,
+        "stat_ns": 3334959,
+        "walk_ns": 71458375,
+        "write_ns": 11244458
+      },
+      {
+        "read_large_ns": 78706166,
+        "read_small_ns": 524749250,
+        "repeat": 6,
+        "stat_ns": 3235958,
+        "walk_ns": 56837709,
+        "write_ns": 14922041
+      },
+      {
+        "read_large_ns": 78429958,
+        "read_small_ns": 479002084,
+        "repeat": 7,
+        "stat_ns": 3281958,
+        "walk_ns": 57118917,
+        "write_ns": 10988833
+      },
+      {
+        "read_large_ns": 80326292,
+        "read_small_ns": 395086251,
+        "repeat": 8,
+        "stat_ns": 3189125,
+        "walk_ns": 52742083,
+        "write_ns": 15078709
+      },
+      {
+        "read_large_ns": 82457333,
+        "read_small_ns": 572280959,
+        "repeat": 9,
+        "stat_ns": 3177042,
+        "walk_ns": 52581125,
+        "write_ns": 12767125
+      },
+      {
+        "read_large_ns": 98510584,
+        "read_small_ns": 676809042,
+        "repeat": 10,
+        "stat_ns": 3222083,
+        "walk_ns": 57442625,
+        "write_ns": 30037750
+      }
+    ],
+    "sandbox_image_id": "sha256:db579ee7c9347270b75b61a132a46146f2107ac6cdfe9e4cd5136fcad1ca5a67",
+    "started_at": "2026-12-05T14:10:14.149235+00:00",
+    "summary": {
+      "read_large": {
+        "median": 82.091729,
+        "n": 10,
+        "p95": 103.2895,
+        "unit": "ms"
+      },
+      "read_small": {
+        "median": 569.764938,
+        "n": 10,
+        "p95": 758.444875,
+        "unit": "ms"
+      },
+      "stat": {
+        "median": 3.2569375,
+        "n": 10,
+        "p95": 9.81075,
+        "unit": "ms"
+      },
+      "walk": {
+        "median": 57.280771,
+        "n": 10,
+        "p95": 125.943583,
+        "unit": "ms"
+      },
+      "write": {
+        "median": 13.6062295,
+        "n": 10,
+        "p95": 30.03775,
+        "unit": "ms"
+      }
+    },
+    "workload": {
+      "large_file_bytes": 8388608,
+      "small_file_bytes": 4096,
+      "small_file_count": 64,
+      "tree_directories": 9,
+      "write_bytes": 1048576,
+      "write_fsync": true
+    }
+  },
+  "sandbox": {
+    "benchmark": "sandbox",
+    "environment": {
+      "client_architecture": "arm64",
+      "client_system": "Darwin",
+      "engine_architecture": "aarch64",
+      "engine_cpu_count": 1,
+      "engine_kernel": "7.0.14-linuxkit",
+      "engine_memory_bytes": 8291328000,
+      "engine_os": "Docker Desktop",
+      "engine_version": "29.9.2"
+    },
+    "error": null,
+    "passed": true,
+    "quantile": "nearest_rank",
+    "repeats_requested": 10,
+    "samples": [
+      {
+        "cold_start_ns": 296597125,
+        "engine_available_before_bytes": 7357988864,
+        "engine_available_ready_bytes": 7309750272,
+        "engine_increment_bytes": 48238592,
+        "exec_ns": 105546000,
+        "repeat": 1,
+        "sandbox_cgroup_bytes": 9728000
+      },
+      {
+        "cold_start_ns": 303317959,
+        "engine_available_before_bytes": 7336071168,
+        "engine_available_ready_bytes": 7318183936,
+        "engine_increment_bytes": 17887232,
+        "exec_ns": 7927875,
+        "repeat": 2,
+        "sandbox_cgroup_bytes": 9592832
+      },
+      {
+        "cold_start_ns": 287674500,
+        "engine_available_before_bytes": 7347134464,
+        "engine_available_ready_bytes": 7333720064,
+        "engine_increment_bytes": 13414400,
+        "exec_ns": 6015625,
+        "repeat": 3,
+        "sandbox_cgroup_bytes": 9740288
+      },
+      {
+        "cold_start_ns": 284016166,
+        "engine_available_before_bytes": 7280635904,
+        "engine_available_ready_bytes": 7279439872,
+        "engine_increment_bytes": 1196032,
+        "exec_ns": 7701792,
+        "repeat": 4,
+        "sandbox_cgroup_bytes": 9555968
+      },
+      {
+        "cold_start_ns": 290280292,
+        "engine_available_before_bytes": 7291924480,
+        "engine_available_ready_bytes": 7274000384,
+        "engine_increment_bytes": 17924096,
+        "exec_ns": 13469000,
+        "repeat": 5,
+        "sandbox_cgroup_bytes": 9617408
+      },
+      {
+        "cold_start_ns": 291872042,
+        "engine_available_before_bytes": 7341195264,
+        "engine_available_ready_bytes": 7319121920,
+        "engine_increment_bytes": 22073344,
+        "exec_ns": 85018250,
+        "repeat": 6,
+        "sandbox_cgroup_bytes": 9752576
+      },
+      {
+        "cold_start_ns": 261423083,
+        "engine_available_before_bytes": 7354593280,
+        "engine_available_ready_bytes": 7336964096,
+        "engine_increment_bytes": 17629184,
+        "exec_ns": 5770167,
+        "repeat": 7,
+        "sandbox_cgroup_bytes": 9633792
+      },
+      {
+        "cold_start_ns": 276578709,
+        "engine_available_before_bytes": 7355793408,
+        "engine_available_ready_bytes": 7334256640,
+        "engine_increment_bytes": 21536768,
+        "exec_ns": 6739500,
+        "repeat": 8,
+        "sandbox_cgroup_bytes": 9515008
+      },
+      {
+        "cold_start_ns": 287276375,
+        "engine_available_before_bytes": 7342403584,
+        "engine_available_ready_bytes": 7329046528,
+        "engine_increment_bytes": 13357056,
+        "exec_ns": 102895708,
+        "repeat": 9,
+        "sandbox_cgroup_bytes": 9662464
+      },
+      {
+        "cold_start_ns": 279173333,
+        "engine_available_before_bytes": 7351775232,
+        "engine_available_ready_bytes": 7334342656,
+        "engine_increment_bytes": 17432576,
+        "exec_ns": 5097333,
+        "repeat": 10,
+        "sandbox_cgroup_bytes": 9560064
+      }
+    ],
+    "sandbox_image_id": "sha256:db579ee7c9347270b75b61a132a46146f2107ac6cdfe9e4cd5136fcad1ca5a67",
+    "started_at": "2026-12-05T14:10:27.298628+00:00",
+    "summary": {
+      "cold_start": {
+        "median": 287.4754375,
+        "n": 10,
+        "p95": 303.317959,
+        "unit": "ms"
+      },
+      "engine_increment": {
+        "median": 16.935546875,
+        "n": 10,
+        "p95": 46.00390625,
+        "unit": "MiB"
+      },
+      "exec": {
+        "median": 7.8148335,
+        "n": 10,
+        "p95": 105.546,
+        "unit": "ms"
+      },
+      "sandbox_cgroup": {
+        "median": 9.1796875,
+        "n": 10,
+        "p95": 9.30078125,
+        "unit": "MiB"
+      }
+    }
+  }
+}

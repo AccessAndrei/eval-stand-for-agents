@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from baf.runner.catalog import Task
-from baf.runner.evidence import validate_evidence
+from baf.runner.evidence import validate_command_evidence
 
 # Docker работает только на стороне доверенного чекера. Его клиенту нужны
 # путь к CLI, каталог конфигурации и выбранный оператором локальный контекст.
@@ -69,9 +69,10 @@ def run_checker(
     timeout_s: float = 90,
 ) -> dict:
     """Запустить доверенный чекер после подтверждения файлов в раннере."""
-    if task.evidence_required:
-        proof = validate_evidence(
-            evidence, run_id=run_id, input_manifest=task.input_manifest
+    rule = task.command_evidence_rule
+    if rule is not None:
+        proof = validate_command_evidence(
+            evidence, rule, run_id=run_id, input_manifest=task.input_manifest
         )
         if not proof.complete:
             return _outcome("not_run_evidence_incomplete", proof.reason)
@@ -87,7 +88,7 @@ def run_checker(
         str(task.checker_path),
         str(workdir.resolve()),
     ]
-    if task.evidence_required:
+    if rule is not None:
         command.append(run_id)
     env = {key: os.environ[key] for key in _CHECKER_ENV_KEYS if key in os.environ}
     env.setdefault("PATH", os.defpath)
