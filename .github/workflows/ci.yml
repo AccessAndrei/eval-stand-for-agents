@@ -18,7 +18,7 @@ jobs:
         timeout-minutes: 3
         run: |
           df -Pk "$PWD"
-          docker info --format 'root={{.DockerRootDir}} cgroup={{.CgroupVersion}} memory={{.MemoryLimit}} swap={{.SwapLimit}} cpu={{.CpuCfsQuota}}'
+          docker info --format '{{json .}}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join("{}={}".format(k,d.get(k,"unavailable")) for k in ("DockerRootDir","CgroupVersion","MemoryLimit","SwapLimit","CpuCfsQuota")))'
           docker system df
           docker pull debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
           docker run --rm --network none --read-only --cap-drop ALL \
@@ -59,7 +59,7 @@ jobs:
         timeout-minutes: 3
         run: |
           df -Pk "$PWD"
-          docker info --format 'root={{.DockerRootDir}} cgroup={{.CgroupVersion}} memory={{.MemoryLimit}} swap={{.SwapLimit}} cpu={{.CpuCfsQuota}}'
+          docker info --format '{{json .}}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join("{}={}".format(k,d.get(k,"unavailable")) for k in ("DockerRootDir","CgroupVersion","MemoryLimit","SwapLimit","CpuCfsQuota")))'
           docker system df
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --cpus 0.05 \
